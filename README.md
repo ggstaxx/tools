@@ -4,6 +4,17 @@ Lightweight Go developer & CI acceleration tools for large multi-package Go repo
 
 ## Install
 
+### GitHub Actions (Recommended for CI)
+Downloads the matching prebuilt binary archive (`linux`/`darwin`/`windows`, `amd64`/`arm64`), verifies its SHA-256 against `checksums.txt`, and puts `testfast` and `testimpact` on `PATH`:
+
+```yaml
+- uses: ggstaxx/tools@v0.2.0
+# Optional inputs:
+#   with:
+#     version: v0.2.0   # defaults to the action ref tag (if v*), otherwise latest
+#     token: ${{ github.token }}
+```
+
 ### Prebuilt Release Binaries (Linux, macOS, Windows — `amd64` & `arm64`)
 Download the archive for your platform from [GitHub Releases](https://github.com/ggstaxx/tools/releases):
 - `ggstaxx-tools_<version>_linux_{amd64,arm64}.tar.gz`

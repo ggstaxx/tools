@@ -34,3 +34,15 @@ jobs:
           go test -fuzz=FuzzParseNameStatusZ -fuzztime=5s ./cmd/testimpact
           go test -fuzz=FuzzParseTextfmtProfile -fuzztime=5s ./cmd/testimpact
           go test -fuzz=FuzzDecodeConfig -fuzztime=5s ./cmd/testimpact
+
+  action-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - id: setup
+        uses: ./
+        with:
+          version: latest
+      - run: |
+          testfast -version
+          testimpact version

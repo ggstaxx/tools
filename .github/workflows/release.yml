@@ -123,3 +123,24 @@ jobs:
               --title "$tag" \
               --generate-notes
           fi
+
+  verify-action:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: setup
+        uses: ./
+        with:
+          version: ${{ inputs.tag || github.ref_name }}
+      - name: Verify installed binaries on PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          testfast -version
+          testimpact version
+          echo "installed=${{ steps.setup.outputs.version }} dir=${{ steps.setup.outputs.bin-dir }}"
