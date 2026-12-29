@@ -99,7 +99,14 @@ runs:
         fi
 
         if [ "$archive_ext" = "zip" ]; then
-          unzip -qo "${work_dir}/${archive}" -d "$bin_dir"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -qo "${work_dir}/${archive}" -d "$bin_dir"
+          else
+            win_archive=$(cygpath -w "${work_dir}/${archive}")
+            win_dest=$(cygpath -w "$bin_dir")
+            powershell.exe -NoProfile -NonInteractive -Command \
+              "Expand-Archive -LiteralPath '${win_archive}' -DestinationPath '${win_dest}' -Force"
+          fi
         else
           tar -xzf "${work_dir}/${archive}" -C "$bin_dir"
           chmod +x "${bin_dir}/testfast" "${bin_dir}/testimpact"
