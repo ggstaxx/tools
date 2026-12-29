@@ -33,3 +33,4 @@ jobs:
           go test -fuzz=FuzzParseTestOutput -fuzztime=5s ./internal/planfmt
           go test -fuzz=FuzzParseNameStatusZ -fuzztime=5s ./cmd/testimpact
           go test -fuzz=FuzzParseTextfmtProfile -fuzztime=5s ./cmd/testimpact
+          go test -fuzz=FuzzDecodeConfig -fuzztime=5s ./cmd/testimpact

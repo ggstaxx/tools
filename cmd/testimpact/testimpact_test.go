@@ -16,21 +16,35 @@ func TestConfigResolution(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, ".github", "testimpact.json")
-	writeFile(t, cfgPath, `{
-  "unindexed_packages": [".", "e2e/core"],
-  "executable_consumers": [{"binary": "cmd/helper", "consumers": ["pkg/consumer"]}],
-  "non_import_assets": [{"exact": "docs/guide.md", "consumers": ["pkg/docs"]}],
-  "global_invalidation_exact": ["toolchain.env"],
-  "global_invalidation_prefixes": [".github/actions/"],
-  "doc_only_exact": ["README.md"],
-  "doc_only_prefixes": ["docs/"],
-  "uncertain_test_substrings": ["Homun", "Property"]
-}`)
+	yamlPath := filepath.Join(dir, ".github", "testimpact.yaml")
+	writeFile(t, yamlPath, `# Repository testimpact configuration
+unindexed_packages:
+  - .
+  - e2e/core
+executable_consumers:
+  - binary: cmd/helper
+    consumers:
+      - pkg/consumer
+non_import_assets:
+  - exact: docs/guide.md
+    consumers:
+      - pkg/docs
+global_invalidation_exact:
+  - toolchain.env
+global_invalidation_prefixes:
+  - .github/actions/
+doc_only_exact:
+  - README.md
+doc_only_prefixes:
+  - docs/
+uncertain_test_substrings:
+  - Homun
+  - Property
+`)
 
-	cfg, err := loadConfig(cfgPath, dir)
+	cfg, err := loadConfig(yamlPath, dir)
 	if err != nil {
-		t.Fatalf("loadConfig: %v", err)
+		t.Fatalf("loadConfig(yaml): %v", err)
 	}
 	if !cfg.isUnindexedPackage("example.com/m", "example.com/m") {
 		t.Fatal("expected root package '.' to be unindexed")
@@ -38,7 +52,7 @@ func TestConfigResolution(t *testing.T) {
 	if !cfg.isUnindexedPackage("example.com/m/e2e/core", "example.com/m") {
 		t.Fatal("expected e2e/core to be unindexed")
 	}
-	if !cfg.isGlobalInvalidationFile(".github/testimpact.json") {
+	if !cfg.isGlobalInvalidationFile(".github/testimpact.yaml") {
 		t.Fatal("expected config file itself to trigger global invalidation")
 	}
 	if !cfg.isGlobalInvalidationFile("go.mod") || !cfg.isGlobalInvalidationFile("toolchain.env") || !cfg.isGlobalInvalidationFile(".github/actions/go/action.yml") {
@@ -46,6 +60,24 @@ func TestConfigResolution(t *testing.T) {
 	}
 	if !cfg.isUncertainTestName("FuzzParser") || !cfg.isUncertainTestName("TestWidgetProperty") || cfg.isUncertainTestName("TestNormal") {
 		t.Fatal("unexpected uncertain test matching")
+	}
+
+	// JSON configs must also decode cleanly.
+	jsonCfg, err := decodeConfigBytes([]byte(`{"unindexed_packages":["e2e/core"]}`))
+	if err != nil || !jsonCfg.isUnindexedPackage("example.com/m/e2e/core", "example.com/m") {
+		t.Fatalf("decodeConfigBytes(json): cfg=%+v err=%v", jsonCfg, err)
+	}
+
+	// Unknown keys and invalid rules must fail loudly.
+	for name, bad := range map[string]string{
+		"unknown_field":    "unknown_key: true\n",
+		"missing_binary":   "executable_consumers:\n  - consumers: [pkg/a]\n",
+		"missing_consumer": "executable_consumers:\n  - binary: cmd/foo\n",
+		"empty_asset":      "non_import_assets:\n  - consumers: [pkg/a]\n",
+	} {
+		if _, err := decodeConfigBytes([]byte(bad)); err == nil {
+			t.Fatalf("decodeConfigBytes(%s) unexpectedly succeeded", name)
+		}
 	}
 }
 
@@ -288,14 +320,15 @@ func TestEndToEndIndexAndPlanMutations(t *testing.T) {
 	}
 
 	writeFile(t, filepath.Join(repo, "go.mod"), "module example.com/tiademo\n\ngo 1.24\n")
-	writeFile(t, filepath.Join(repo, ".github", "testimpact.json"), `{
-  "executable_consumers": [
-    {"binary": "cmd/helper", "consumers": ["pkg/c"]}
-  ],
-  "non_import_assets": [
-    {"exact": "docs/spec.md", "consumers": ["pkg/c"]}
-  ]
-}`)
+	writeFile(t, filepath.Join(repo, ".github", "testimpact.yaml"), `executable_consumers:
+  - binary: cmd/helper
+    consumers:
+      - pkg/c
+non_import_assets:
+  - exact: docs/spec.md
+    consumers:
+      - pkg/c
+`)
 	writeFile(t, filepath.Join(repo, "docs", "spec.md"), "# spec\n")
 	writeFile(t, filepath.Join(repo, "cmd/helper/main.go"), "package main\nfunc main() {}\n")
 	writeFile(t, filepath.Join(repo, "pkg/a/a.go"), `package a
@@ -370,7 +403,7 @@ func TestConditional(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
-	cfgPath := filepath.Join(repo, ".github", "testimpact.json")
+	cfgPath := filepath.Join(repo, ".github", "testimpact.yaml")
 	idxPath := filepath.Join(t.TempDir(), "index.json.gz")
 	err = buildIndex(context.Background(), indexOptions{
 		outPath:        idxPath,
@@ -498,6 +531,16 @@ func FuzzParseTextfmtProfile(f *testing.F) {
 	spans := newASTSpanIndex(root)
 	f.Fuzz(func(t *testing.T, data string) {
 		_, _, _ = parseTextfmtProfile(strings.NewReader(data), "example.com/m", spans)
+	})
+}
+
+func FuzzDecodeConfig(f *testing.F) {
+	f.Add("unindexed_packages:\n  - e2e/core\n")
+	f.Add(`{"doc_only_prefixes":["docs/"]}`)
+	f.Add("unknown_field: 123\n")
+	f.Add("")
+	f.Fuzz(func(t *testing.T, data string) {
+		_, _ = decodeConfigBytes([]byte(data))
 	})
 }
 

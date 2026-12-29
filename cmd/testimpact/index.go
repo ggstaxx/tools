@@ -65,7 +65,7 @@ func runIndexCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("index", flag.ContinueOnError)
 	var o indexOptions
 	fs.StringVar(&o.outPath, "out", "tia-index.json.gz", "output path for gzipped JSON index")
-	fs.StringVar(&o.configPath, "config", "", "optional repository testimpact.json config path")
+	fs.StringVar(&o.configPath, "config", "", "optional repository config path (.yaml, .yml, or .json)")
 	fs.StringVar(&o.shard, "shard", "all", "shard label recorded in index metadata")
 	fs.IntVar(&o.jobs, "j", max(runtime.NumCPU()/2, 2), "concurrent cohort processes")
 	fs.IntVar(&o.maxCohortTests, "max-cohort-tests", defaultMaxCohortTests, "maximum tests per deterministic cohort")

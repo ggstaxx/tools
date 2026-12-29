@@ -30,7 +30,7 @@ func runPlanCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	var o planOptions
 	fs.StringVar(&o.indexPath, "index", "", "path to gzipped tia-index.json.gz")
-	fs.StringVar(&o.configPath, "config", "", "optional repository testimpact.json config path")
+	fs.StringVar(&o.configPath, "config", "", "optional repository config path (.yaml, .yml, or .json)")
 	fs.StringVar(&o.baseRef, "base", "HEAD^1", "base git ref (exact match against index.base_commit)")
 	fs.StringVar(&o.headRef, "head", "HEAD", "head git ref")
 	fs.StringVar(&o.outPath, "out", "plan.json", "output plan JSON path")

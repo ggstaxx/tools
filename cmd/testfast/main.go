@@ -35,6 +35,9 @@ import (
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
+// version is stamped at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 // newTest is the assumed duration for a test with no recorded timing yet.
 const newTest = 300 * time.Millisecond
 
@@ -77,7 +80,12 @@ func main() {
 	flag.BoolVar(&o.noCache, "no-cache", false, "disable reading and writing the timing cache")
 	flag.StringVar(&o.noSplit, "no-split", "", "regexp matching package import paths that should stay in a single process")
 	flag.BoolVar(&o.strictWait, "strict-wait", false, "fail when a test leaves subprocesses holding stdio open past WaitDelay")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("testfast %s\n", version)
+		return
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()

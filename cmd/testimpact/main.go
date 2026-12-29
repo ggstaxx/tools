@@ -16,6 +16,9 @@ import (
 	"os/signal"
 )
 
+// version is stamped at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -35,6 +38,9 @@ func main() {
 		err = runPlanCmd(ctx, os.Args[2:])
 	case "shadow":
 		err = runShadowCmd(os.Args[2:])
+	case "version", "-version", "--version":
+		fmt.Printf("testimpact %s\n", version)
+		return
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -50,5 +56,5 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: testimpact <index|merge|plan|shadow> [flags] [args...]")
+	fmt.Fprintln(os.Stderr, "usage: testimpact <index|merge|plan|shadow|version> [flags] [args...]")
 }
