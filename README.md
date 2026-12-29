@@ -8,10 +8,10 @@ Lightweight Go developer & CI acceleration tools for large multi-package Go repo
 Downloads the matching prebuilt binary archive (`linux`/`darwin`/`windows`, `amd64`/`arm64`), verifies its SHA-256 against `checksums.txt`, and puts `testfast` and `testimpact` on `PATH`:
 
 ```yaml
-- uses: ggstaxx/tools@v0.2.0
+- uses: ggstaxx/tools@v0.2.1
 # Optional inputs:
 #   with:
-#     version: v0.2.0   # defaults to the action ref tag (if v*), otherwise latest
+#     version: v0.2.1   # defaults to the action ref tag (if v*), otherwise latest
 #     token: ${{ github.token }}
 ```
 
