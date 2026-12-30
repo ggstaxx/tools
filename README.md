@@ -40,7 +40,7 @@ Key flags:
 - `-j <N>`: concurrent test processes (default `max(NumCPU/2, 2)`)
 - `-part <duration>`: target duration per process partition (default `8s`)
 - `-no-split <regexp>`: keep matching packages (e.g. heavy GPU/EGL `TestMain` suites) in a single process
-- `-race`, `-short`, `-tags`, `-count`, `-timeout`, `-run`, `-version`
+- `-race`, `-short`, `-tags`, `-count`, `-timeout`, `-run`, `-slowest`, `-strict-wait`, `-version`
 - `-summary <path>` / `-title <heading>`: append Markdown timing & failure table (e.g. `$GITHUB_STEP_SUMMARY`)
 - `-plan <plan.json>`: execute an impact plan (`all` / `select` / `build_only`, failing open to `all` on any mismatch)
 - `-events <jsonl>`: emit structured per-test events (`pass`, `fail`, `skip`, `build_fail`, `panic`, `timeout`, `no_event`)
@@ -62,7 +62,7 @@ Subcommands:
 - `testimpact version`
 
 ### Repository Configuration (`-config testimpact.yaml`)
-Repository-specific rules are configured via YAML (or JSON) powered by [`goccy/go-yaml`](https://github.com/goccy/go-yaml) with strict unknown-field checking. Omitting `-config` applies universal Go defaults.
+Repository-specific rules are configured via YAML (or JSON) powered by [`goccy/go-yaml`](https://github.com/goccy/go-yaml) with strict unknown-field checking. Omitting `-config` applies universal Go defaults (`doc_only_exact`: `README.md`, `CHANGELOG.md`, `LICENSE`, `SECURITY.md`, `AGENTS.md`; `uncertain_test_substrings`: `["Homun"]`). Specifying a list field in the config file overrides that field's default list.
 
 ```yaml
 # .github/testimpact.yaml

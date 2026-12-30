@@ -238,6 +238,19 @@ func Bar() int {
 			}
 		})
 	}
+
+	t.Run("var_referencing_edited_test_detected", func(t *testing.T) {
+		sources := map[string][]byte{
+			"pkg/p_test.go": []byte(`package p
+import "testing"
+var ref = TestA
+func TestA(t *testing.T) {}
+`),
+		}
+		if !isTestSymbolReferencedElsewhere(sources, []string{"TestA"}) {
+			t.Fatalf("expected package-level var reference to TestA to be detected")
+		}
+	})
 }
 
 func TestMergeIndexes(t *testing.T) {
@@ -386,6 +399,21 @@ func TestConditional(t *testing.T) {
 	t.Skip("platform dependent")
 }
 `)
+	writeFile(t, filepath.Join(repo, "pkg/c/testdata/fixture.go"), "package fixture\nconst V = 1\n")
+	writeFile(t, filepath.Join(repo, "pkg/d/uncertain_test.go"), `package d
+
+import (
+	"testing"
+
+	"example.com/tiademo/pkg/b"
+)
+
+func TestDownstreamConditional(t *testing.T) {
+	t.Skip("downstream uncertain cohort")
+	_ = b.CallFoo(1)
+}
+`)
+	writeFile(t, filepath.Join(repo, "orphan/testdata/shared.json"), `{"v":1}`)
 
 	runGit("init", "-b", "main")
 	runGit("config", "user.email", "test@example.com")
@@ -451,8 +479,14 @@ func Bar(x int) int {
 	}
 	pp := plan1.Packages["example.com/tiademo/pkg/c"]
 	if pp.Mode != "select" || !slices.Equal(pp.Tests, []string{"TestConditional", "TestFooFlow"}) {
-		t.Fatalf("mutation 1: got %+v", pp)
+		t.Fatalf("mutation 1 (pkg/c): got %+v", pp)
 	}
+	// Downstream pkg/d only has an uncertain cohort; it must still be selected when pkg/a changes.
+	ppD := plan1.Packages["example.com/tiademo/pkg/d"]
+	if ppD.Mode != "select" || !slices.Equal(ppD.Tests, []string{"TestDownstreamConditional"}) {
+		t.Fatalf("mutation 1 (downstream uncertain pkg/d): got %+v", ppD)
+	}
+	mutation1SHA := runGit("rev-parse", "HEAD")
 
 	// Mutation 2: external binary (cmd/helper) edit -> executable_consumers widens pkg/c to mode: "all".
 	runGit("reset", "--hard", baseSHA)
@@ -502,6 +536,76 @@ func Bar(x int) int {
 	}
 	if got := plan3.Packages["example.com/tiademo/pkg/c"].Mode; got != "all" {
 		t.Fatalf("mutation 3 (non-import asset): expected all, got %q", got)
+	}
+
+	// Mutation 4: .go file inside pkg/c/testdata/ must widen pkg/c to mode: "all".
+	runGit("reset", "--hard", baseSHA)
+	writeFile(t, filepath.Join(repo, "pkg/c/testdata/fixture.go"), "package fixture\nconst V = 2\n")
+	runGit("add", "pkg/c/testdata/fixture.go")
+	runGit("commit", "-m", "edit testdata go file")
+
+	plan4Path := filepath.Join(t.TempDir(), "plan4.json")
+	if err := generatePlan(context.Background(), planOptions{
+		indexPath:  idxPath,
+		configPath: cfgPath,
+		baseRef:    baseSHA,
+		headRef:    "HEAD",
+		outPath:    plan4Path,
+		mode:       "impact",
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("generatePlan mutation 4: %v", err)
+	}
+	plan4, err := planfmt.ReadPlan(plan4Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plan4.Packages["example.com/tiademo/pkg/c"].Mode; got != "all" {
+		t.Fatalf("mutation 4 (testdata .go): expected all, got %q", got)
+	}
+
+	// Mutation 5: testdata under non-package directory must fall back to full.
+	runGit("reset", "--hard", baseSHA)
+	writeFile(t, filepath.Join(repo, "orphan/testdata/shared.json"), `{"v":2}`)
+	runGit("add", "orphan/testdata/shared.json")
+	runGit("commit", "-m", "edit unowned testdata")
+
+	plan5Path := filepath.Join(t.TempDir(), "plan5.json")
+	if err := generatePlan(context.Background(), planOptions{
+		indexPath:  idxPath,
+		configPath: cfgPath,
+		baseRef:    baseSHA,
+		headRef:    "HEAD",
+		outPath:    plan5Path,
+		mode:       "impact",
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("generatePlan mutation 5: %v", err)
+	}
+	plan5, err := planfmt.ReadPlan(plan5Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan5.Mode != "full" {
+		t.Fatalf("mutation 5 (unowned testdata): expected full fallback, got %+v", plan5)
+	}
+
+	// Mutation 6: -head pointing to a commit other than current HEAD uses worktree cleanly.
+	plan6Path := filepath.Join(t.TempDir(), "plan6.json")
+	if err := generatePlan(context.Background(), planOptions{
+		indexPath:  idxPath,
+		configPath: cfgPath,
+		baseRef:    baseSHA,
+		headRef:    mutation1SHA,
+		outPath:    plan6Path,
+		mode:       "impact",
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("generatePlan mutation 6 (non-HEAD headRef): %v", err)
+	}
+	plan6, err := planfmt.ReadPlan(plan6Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plan6.Packages["example.com/tiademo/pkg/c"]; got.Mode != "select" || !slices.Equal(got.Tests, []string{"TestConditional", "TestFooFlow"}) {
+		t.Fatalf("mutation 6 (non-HEAD headRef): got %+v", got)
 	}
 }
 

@@ -57,17 +57,25 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	if err != nil {
 		return err
 	}
-	targetPkgs, err := listPackagesWithTests(ctx, repoRoot, o.tags, patterns)
+	listDir, err := os.Getwd()
+	if err != nil {
+		listDir = repoRoot
+	}
+	targetPkgs, err := listPackagesWithTests(ctx, listDir, o.tags, patterns)
 	if err != nil {
 		return err
 	}
-	targetSet := make(map[string]listedPkg, len(targetPkgs))
-	targetOrder := make([]string, 0, len(targetPkgs))
-	for _, lp := range targetPkgs {
-		targetSet[lp.ImportPath] = lp
-		targetOrder = append(targetOrder, lp.ImportPath)
+	setTargets := func(pkgs []listedPkg) (map[string]listedPkg, []string) {
+		set := make(map[string]listedPkg, len(pkgs))
+		order := make([]string, 0, len(pkgs))
+		for _, lp := range pkgs {
+			set[lp.ImportPath] = lp
+			order = append(order, lp.ImportPath)
+		}
+		slices.Sort(order)
+		return set, order
 	}
-	slices.Sort(targetOrder)
+	targetSet, targetOrder := setTargets(targetPkgs)
 
 	writeFallback := func(baseSHA, headSHA, reason string) error {
 		p := &planfmt.Plan{
@@ -116,7 +124,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		return writeFallback(baseSHA, headSHA, fmt.Sprintf("failed to load index: %v", err))
 	}
 
-	ident, err := currentBuildIdentity(ctx, o.tags)
+	ident, err := currentBuildIdentity(ctx, repoRoot, o.tags)
 	if err != nil {
 		return writeFallback(baseSHA, headSHA, fmt.Sprintf("failed to determine build identity: %v", err))
 	}
@@ -138,9 +146,33 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		return writeFallback(baseSHA, headSHA, fmt.Sprintf("parse git diff: %v", err))
 	}
 
-	graph, err := loadPkgGraph(ctx, repoRoot, modPath, o.tags, cfg)
-	if err != nil {
-		return writeFallback(baseSHA, headSHA, fmt.Sprintf("load HEAD package graph: %v", err))
+	currentHeadSHA, _ := gitOutput(ctx, repoRoot, "rev-parse", "HEAD")
+	var graph *pkgGraph
+	if currentHeadSHA != "" && headSHA != currentHeadSHA {
+		headDir, cleanupHead, err := checkoutWorktree(ctx, repoRoot, headSHA, "testimpact-head-")
+		if err != nil {
+			return writeFallback(baseSHA, headSHA, fmt.Sprintf("checkout HEAD worktree: %v", err))
+		}
+		defer cleanupHead()
+		headListDir := headDir
+		if relCwd, err := filepath.Rel(repoRoot, listDir); err == nil && relCwd != "." && !strings.HasPrefix(relCwd, "..") {
+			candidateDir := filepath.Join(headDir, relCwd)
+			if fi, err := os.Stat(candidateDir); err == nil && fi.IsDir() {
+				headListDir = candidateDir
+			}
+		}
+		if headPkgs, err := listPackagesWithTests(ctx, headListDir, o.tags, patterns); err == nil {
+			targetSet, targetOrder = setTargets(headPkgs)
+		}
+		graph, err = loadPkgGraph(ctx, headDir, modPath, o.tags, cfg)
+		if err != nil {
+			return writeFallback(baseSHA, headSHA, fmt.Sprintf("load HEAD package graph: %v", err))
+		}
+	} else {
+		graph, err = loadPkgGraph(ctx, repoRoot, modPath, o.tags, cfg)
+		if err != nil {
+			return writeFallback(baseSHA, headSHA, fmt.Sprintf("load HEAD package graph: %v", err))
+		}
 	}
 	if o.baseDir != "" {
 		baseGraph, err := loadPkgGraph(ctx, o.baseDir, modPath, o.tags, cfg)
@@ -194,6 +226,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 
 	var wideClosureSeeds []string
 	var touchedPkgs []string
+	var isolatedProdPkgs []string
 
 	for _, ch := range changes {
 		rel := filepath.ToSlash(ch.Path)
@@ -218,6 +251,18 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 			}
 		}
 
+		if isTestdataPath(rel) {
+			if ownerPkg := enclosingTestdataPkg(modPath, rel, graph); ownerPkg != "" {
+				touchedPkgs = append(touchedPkgs, ownerPkg)
+				markAll(ownerPkg, "testdata changed: "+rel)
+				continue
+			}
+			if matchedAsset {
+				continue
+			}
+			return writeFallback(baseSHA, headSHA, "unowned testdata file changed: "+rel)
+		}
+
 		pkgPath := importPathForFile(modPath, rel)
 		if pkgPath != "" {
 			touchedPkgs = append(touchedPkgs, pkgPath)
@@ -225,10 +270,6 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 
 		if !strings.HasSuffix(rel, ".go") {
 			if matchedAsset {
-				continue
-			}
-			if ownerPkg := enclosingTestdataPkg(modPath, rel, graph); ownerPkg != "" {
-				markAll(ownerPkg, "testdata changed: "+rel)
 				continue
 			}
 			if cfg.isDocOnlyPath(rel) {
@@ -272,7 +313,11 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 
 		if diffRes.TestOnly {
 			if lp, ok := targetSet[pkgPath]; ok && len(diffRes.ChangedFuncs) > 0 {
-				sources := loadHeadTestSources(ctx, repoRoot, headSHA, lp, modPath)
+				sources, err := loadHeadTestSources(ctx, repoRoot, headSHA, lp, modPath)
+				if err != nil {
+					markAll(pkgPath, fmt.Sprintf("%s: failed to inspect test references (%v)", rel, err))
+					continue
+				}
 				if isTestSymbolReferencedElsewhere(sources, diffRes.ChangedFuncs) {
 					markAll(pkgPath, fmt.Sprintf("%s: edited test referenced by another test", rel))
 					continue
@@ -296,6 +341,9 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 			continue
 		}
 
+		if len(diffRes.ChangedFuncs) > 0 {
+			isolatedProdPkgs = append(isolatedProdPkgs, pkgPath)
+		}
 		for _, symKey := range diffRes.ChangedFuncs {
 			cohortIDs, ok := idx.Symbols[symKey]
 			if !ok || len(cohortIDs) == 0 {
@@ -309,11 +357,6 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 				c := idx.Cohorts[cid]
 				cPkg := idx.Packages[c.PkgID]
 				addTests(cPkg, c.Tests, "dynamic hit: "+symKey)
-			}
-		}
-		for _, c := range pkgToCohorts[pkgPath] {
-			if c.Uncertain {
-				addTests(pkgPath, c.Tests, "uncertain cohort: "+c.UncertainReason)
 			}
 		}
 	}
@@ -337,13 +380,26 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		}
 		if triggered {
 			for _, consumer := range ec.Consumers {
-				markAll(resolvePkgSpec(modPath, consumer), "external test binary input changed: "+ec.Binary)
+				consumerPkg := resolvePkgSpec(modPath, consumer)
+				wideClosureSeeds = append(wideClosureSeeds, consumerPkg)
+				markAll(consumerPkg, "external test binary input changed: "+ec.Binary)
 			}
 		}
 	}
 
 	for _, pkg := range graph.transitiveReverseClosure(wideClosureSeeds) {
 		markAll(pkg, "transitive reverse closure of structural/unindexed change")
+	}
+
+	// Any package that transitively depends on an isolated production change
+	// must run its uncertain cohorts (Fuzz, property, skipped) even when none of
+	// its other cohorts recorded a dynamic hit on the edited symbol.
+	for _, pkg := range graph.transitiveReverseClosure(isolatedProdPkgs) {
+		for _, c := range pkgToCohorts[pkg] {
+			if c.Uncertain {
+				addTests(pkg, c.Tests, "uncertain cohort in reverse-dependent package")
+			}
+		}
 	}
 
 	for pkg := range selectedTests {
@@ -417,26 +473,36 @@ func gitShowFile(ctx context.Context, repoRoot, commit, relPath string) ([]byte,
 	return cmd.Output()
 }
 
-func loadBasePkgGraphViaWorktree(ctx context.Context, repoRoot, baseSHA, modPath, tags string, cfg *Config) (*pkgGraph, error) {
-	tmpDir, err := os.MkdirTemp("", "testimpact-base-")
+func checkoutWorktree(ctx context.Context, repoRoot, sha, prefix string) (string, func(), error) {
+	tmpDir, err := os.MkdirTemp("", prefix)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	defer func() {
+	cleanup := func() {
 		rm := exec.Command("git", "worktree", "remove", "--force", tmpDir)
 		rm.Dir = repoRoot
 		_ = rm.Run()
 		_ = os.RemoveAll(tmpDir)
-	}()
-	add := exec.CommandContext(ctx, "git", "worktree", "add", "--detach", "--quiet", tmpDir, baseSHA)
+	}
+	add := exec.CommandContext(ctx, "git", "worktree", "add", "--detach", "--quiet", tmpDir, sha)
 	add.Dir = repoRoot
 	if out, err := add.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("git worktree add %s: %w (%s)", shortSHA(baseSHA), err, strings.TrimSpace(string(out)))
+		cleanup()
+		return "", nil, fmt.Errorf("git worktree add %s: %w (%s)", shortSHA(sha), err, strings.TrimSpace(string(out)))
 	}
+	return tmpDir, cleanup, nil
+}
+
+func loadBasePkgGraphViaWorktree(ctx context.Context, repoRoot, baseSHA, modPath, tags string, cfg *Config) (*pkgGraph, error) {
+	tmpDir, cleanup, err := checkoutWorktree(ctx, repoRoot, baseSHA, "testimpact-base-")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
 	return loadPkgGraph(ctx, tmpDir, modPath, tags, cfg)
 }
 
-func loadHeadTestSources(ctx context.Context, repoRoot, headSHA string, lp listedPkg, modPath string) map[string][]byte {
+func loadHeadTestSources(ctx context.Context, repoRoot, headSHA string, lp listedPkg, modPath string) (map[string][]byte, error) {
 	pkgRel := strings.TrimPrefix(lp.ImportPath, modPath)
 	pkgRel = strings.TrimPrefix(pkgRel, "/")
 	out := make(map[string][]byte, len(lp.TestGoFiles)+len(lp.XTestGoFiles))
@@ -446,11 +512,12 @@ func loadHeadTestSources(ctx context.Context, repoRoot, headSHA string, lp liste
 			rel = path.Join(pkgRel, name)
 		}
 		src, err := gitShowFile(ctx, repoRoot, headSHA, rel)
-		if err == nil {
-			out[rel] = src
+		if err != nil {
+			return nil, fmt.Errorf("git show %s:%s: %w", shortSHA(headSHA), rel, err)
 		}
+		out[rel] = src
 	}
-	return out
+	return out, nil
 }
 
 func importPathForFile(modPath, relPath string) string {
@@ -461,17 +528,28 @@ func importPathForFile(modPath, relPath string) string {
 	return modPath + "/" + dir
 }
 
+func isTestdataPath(relPath string) bool {
+	return strings.HasPrefix(relPath, "testdata/") || strings.Contains(relPath, "/testdata/")
+}
+
+// enclosingTestdataPkg returns the owning package import path for a testdata/
+// file only when that package exists in the BASE∪HEAD graph and contains tests.
+// Otherwise it returns "" so callers fail open to global fallback.
 func enclosingTestdataPkg(modPath, relPath string, g *pkgGraph) string {
-	idx := strings.Index(relPath, "/testdata/")
-	if idx < 0 {
-		if strings.HasPrefix(relPath, "testdata/") {
-			return modPath
-		}
+	var candidate string
+	if strings.HasPrefix(relPath, "testdata/") {
+		candidate = modPath
+	} else if idx := strings.Index(relPath, "/testdata/"); idx >= 0 {
+		candidate = modPath + "/" + relPath[:idx]
+	} else {
 		return ""
 	}
-	candidate := modPath + "/" + relPath[:idx]
-	if g != nil && g.nodes[candidate] != nil {
-		return candidate
+	if g == nil {
+		return ""
+	}
+	node := g.nodes[candidate]
+	if node == nil || len(node.TestGoFiles)+len(node.XTestGoFiles) == 0 {
+		return ""
 	}
 	return candidate
 }

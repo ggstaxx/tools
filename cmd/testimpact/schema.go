@@ -26,10 +26,13 @@ type BuildIdentity struct {
 	GoWork       string `json:"gowork"`
 }
 
-func currentBuildIdentity(ctx context.Context, buildTags string) (BuildIdentity, error) {
+func currentBuildIdentity(ctx context.Context, dir, buildTags string) (BuildIdentity, error) {
 	cmd := exec.CommandContext(ctx, "go", "env", "-json",
 		"GOVERSION", "GOOS", "GOARCH", "CGO_ENABLED", "GOEXPERIMENT", "GOWORK",
 	)
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return BuildIdentity{}, fmt.Errorf("go env -json: %w", err)
@@ -116,7 +119,11 @@ func writeIndexGzip(path string, idx *Index) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func readIndexGzip(path string) (*Index, error) {

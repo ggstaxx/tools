@@ -13,8 +13,8 @@ import (
 	"path"
 	"slices"
 	"strings"
-
-	"github.com/ggstaxx/tools/internal/planfmt"
+	"unicode"
+	"unicode/utf8"
 )
 
 // FileChange represents one entry from `git diff -z --name-status --no-renames`.
@@ -95,7 +95,7 @@ func classifyGoFileChange(baseSrc, headSrc []byte, relPath string) GoDiffResult 
 	if baseFile.Name.Name != headFile.Name.Name {
 		return GoDiffResult{Isolated: false, Reason: "package name changed", TestOnly: isTest}
 	}
-	if !slices.Equal(extractSemanticComments(baseFile, isTest), extractSemanticComments(headFile, isTest)) {
+	if !slices.Equal(extractSemanticComments(baseFset, baseFile, isTest), extractSemanticComments(headFset, headFile, isTest)) {
 		return GoDiffResult{Isolated: false, Reason: "semantic directive/build/embed/output comment changed", TestOnly: isTest}
 	}
 	if !slices.Equal(canonicalImports(baseFile), canonicalImports(headFile)) {
@@ -115,12 +115,13 @@ func classifyGoFileChange(baseSrc, headSrc []byte, relPath string) GoDiffResult 
 }
 
 type funcEntry struct {
-	name      string
-	sig       string
-	body      string
-	symbolKey string
-	isInit    bool
-	isBlank   bool
+	name           string
+	sig            string
+	body           string
+	symbolKey      string
+	isInit         bool
+	isBlank        bool
+	standaloneTest bool
 }
 
 func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
@@ -230,7 +231,7 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 		}
 		bf, existed := baseBySig[hf.sig]
 		if !existed {
-			if isStandaloneTestEntry(hf.name, hf.sig) {
+			if hf.standaloneTest {
 				addedTests = append(addedTests, hf.name)
 				continue
 			}
@@ -238,7 +239,7 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 		}
 		seen[hf.sig] = struct{}{}
 		if bf.body != hf.body {
-			if !isStandaloneTestEntry(hf.name, hf.sig) {
+			if !hf.standaloneTest {
 				return GoDiffResult{Isolated: false, Reason: "shared test helper or TestMain body changed: " + hf.name, TestOnly: true}
 			}
 			changedTests = append(changedTests, hf.name)
@@ -258,34 +259,145 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 	}
 }
 
-func isStandaloneTestEntry(name, sig string) bool {
+func isStandaloneTestDecl(fn *ast.FuncDecl) bool {
+	if fn.Recv != nil {
+		return false
+	}
+	if fn.Type.TypeParams != nil && len(fn.Type.TypeParams.List) > 0 {
+		return false
+	}
+	if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+		return false
+	}
+	name := fn.Name.Name
 	if name == "TestMain" {
 		return false
 	}
-	if !planfmt.IsRunnableTestName(name) {
+	switch {
+	case hasGoTestPrefix(name, "Test"):
+		return hasSinglePointerParam(fn.Type.Params, "T")
+	case hasGoTestPrefix(name, "Fuzz"):
+		return hasSinglePointerParam(fn.Type.Params, "F")
+	case strings.HasPrefix(name, "Example"):
+		return fn.Type.Params == nil || len(fn.Type.Params.List) == 0
+	default:
 		return false
 	}
-	return strings.HasPrefix(sig, "func "+name+"(")
 }
 
-func extractSemanticComments(file *ast.File, isTest bool) []string {
+// hasGoTestPrefix matches cmd/go's isTest rule: name starts with prefix and
+// the rune immediately following prefix (if any) is not a lowercase letter.
+func hasGoTestPrefix(name, prefix string) bool {
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	if len(name) == len(prefix) {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(name[len(prefix):])
+	return !unicode.IsLower(r)
+}
+
+func hasSinglePointerParam(params *ast.FieldList, typeName string) bool {
+	if params == nil || len(params.List) != 1 {
+		return false
+	}
+	f := params.List[0]
+	if len(f.Names) > 1 {
+		return false
+	}
+	star, ok := f.Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	return sel.Sel.Name == typeName
+}
+
+type declAnchor struct {
+	pos   token.Pos
+	end   token.Pos
+	label string
+}
+
+func buildDeclAnchors(fset *token.FileSet, file *ast.File) []declAnchor {
+	anchors := make([]declAnchor, 0, len(file.Decls))
+	for _, decl := range file.Decls {
+		var label string
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			sigDecl := &ast.FuncDecl{Recv: d.Recv, Name: d.Name, Type: d.Type}
+			label = "func:" + formatNodeNoComments(fset, sigDecl)
+		case *ast.GenDecl:
+			label = "decl:" + formatNodeNoComments(fset, d)
+		default:
+			label = "other"
+		}
+		anchors = append(anchors, declAnchor{pos: decl.Pos(), end: decl.End(), label: label})
+	}
+	return anchors
+}
+
+func anchorForPos(anchors []declAnchor, pos token.Pos) string {
+	for _, a := range anchors {
+		if pos >= a.pos && pos <= a.end {
+			return "in:" + a.label
+		}
+		if pos < a.pos {
+			return "before:" + a.label
+		}
+	}
+	return "eof"
+}
+
+func isDirectiveComment(t string) bool {
+	return strings.HasPrefix(t, "//go:") ||
+		strings.HasPrefix(t, "// +build") ||
+		strings.HasPrefix(t, "//+build") ||
+		strings.HasPrefix(t, "//line ") ||
+		strings.HasPrefix(t, "/*line ") ||
+		strings.HasPrefix(t, "//export ") ||
+		strings.Contains(t, "#cgo")
+}
+
+func isExampleOutputHeader(t string) bool {
+	var body string
+	switch {
+	case strings.HasPrefix(t, "//"):
+		body = strings.TrimSpace(t[2:])
+	case strings.HasPrefix(t, "/*"):
+		body = strings.TrimSpace(t[2:])
+	default:
+		return false
+	}
+	lower := strings.ToLower(body)
+	return strings.HasPrefix(lower, "output:") || strings.HasPrefix(lower, "unordered output:")
+}
+
+func extractSemanticComments(fset *token.FileSet, file *ast.File, isTest bool) []string {
+	anchors := buildDeclAnchors(fset, file)
 	var out []string
 	for _, cg := range file.Comments {
-		for _, c := range cg.List {
+		for i, c := range cg.List {
 			t := strings.TrimSpace(c.Text)
 			switch {
-			case strings.HasPrefix(t, "//go:"),
-				strings.HasPrefix(t, "// +build"),
-				strings.HasPrefix(t, "//+build"),
-				strings.HasPrefix(t, "//line "),
-				strings.HasPrefix(t, "/*line "),
-				strings.HasPrefix(t, "//export "),
-				strings.Contains(t, "#cgo"):
-				out = append(out, t)
-			case isTest && (strings.HasPrefix(t, "// Output:") || strings.HasPrefix(t, "// Unordered output:")):
-				out = append(out, t)
+			case isDirectiveComment(t):
+				out = append(out, anchorForPos(anchors, c.Pos())+"|"+t)
+			case isTest && isExampleOutputHeader(t):
+				// Capture the entire output comment block (including continuation
+				// lines) and bind it to its enclosing Example declaration.
+				lines := make([]string, 0, len(cg.List)-i)
+				for _, rest := range cg.List[i:] {
+					lines = append(lines, strings.TrimSpace(rest.Text))
+				}
+				out = append(out, anchorForPos(anchors, c.Pos())+"|example_output|"+strings.Join(lines, "\n"))
+				goto nextGroup
 			}
 		}
+	nextGroup:
 	}
 	return out
 }
@@ -303,6 +415,9 @@ func canonicalImports(file *ast.File) []string {
 	return out
 }
 
+// canonicalNonFuncDecls formats non-import declarations intact and in source
+// order so iota progression, omitted const expressions, and var initialization
+// order changes are never hidden.
 func canonicalNonFuncDecls(fset *token.FileSet, file *ast.File) []string {
 	var out []string
 	for _, decl := range file.Decls {
@@ -310,11 +425,8 @@ func canonicalNonFuncDecls(fset *token.FileSet, file *ast.File) []string {
 		if !ok || gd.Tok == token.IMPORT {
 			continue
 		}
-		for _, spec := range gd.Specs {
-			out = append(out, formatNodeNoComments(fset, &ast.GenDecl{Tok: gd.Tok, Specs: []ast.Spec{spec}}))
-		}
+		out = append(out, formatNodeNoComments(fset, gd))
 	}
-	slices.Sort(out)
 	return out
 }
 
@@ -337,12 +449,13 @@ func extractFuncEntries(fset *token.FileSet, file *ast.File, relPath string) []f
 		}
 		pos := fset.PositionFor(fn.Pos(), false)
 		out = append(out, funcEntry{
-			name:      fn.Name.Name,
-			sig:       sig,
-			body:      body,
-			symbolKey: funcSymbolKey(relPath, fn, pos),
-			isInit:    fn.Recv == nil && fn.Name.Name == "init",
-			isBlank:   fn.Recv == nil && fn.Name.Name == "_",
+			name:           fn.Name.Name,
+			sig:            sig,
+			body:           body,
+			symbolKey:      funcSymbolKey(relPath, fn, pos),
+			isInit:         fn.Recv == nil && fn.Name.Name == "init",
+			isBlank:        fn.Recv == nil && fn.Name.Name == "_",
+			standaloneTest: isStandaloneTestDecl(fn),
 		})
 	}
 	return out
@@ -369,25 +482,54 @@ func isTestSymbolReferencedElsewhere(testFileSources map[string][]byte, editedTe
 			return true
 		}
 		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			enclosing := fn.Name.Name
-			referenced := false
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				id, ok := n.(*ast.Ident)
-				if !ok {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Body == nil {
+					continue
+				}
+				enclosing := d.Name.Name
+				referenced := false
+				ast.Inspect(d.Body, func(n ast.Node) bool {
+					id, ok := n.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					if _, match := targets[id.Name]; match && (d.Recv != nil || id.Name != enclosing) {
+						referenced = true
+						return false
+					}
+					return true
+				})
+				if referenced {
 					return true
 				}
-				if _, match := targets[id.Name]; match && id.Name != enclosing {
-					referenced = true
-					return false
+			case *ast.GenDecl:
+				if d.Tok != token.VAR && d.Tok != token.CONST {
+					continue
 				}
-				return true
-			})
-			if referenced {
-				return true
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, val := range vs.Values {
+						referenced := false
+						ast.Inspect(val, func(n ast.Node) bool {
+							id, ok := n.(*ast.Ident)
+							if !ok {
+								return true
+							}
+							if _, match := targets[id.Name]; match {
+								referenced = true
+								return false
+							}
+							return true
+						})
+						if referenced {
+							return true
+						}
+					}
+				}
 			}
 		}
 	}
@@ -397,6 +539,8 @@ func isTestSymbolReferencedElsewhere(testFileSources map[string][]byte, editedTe
 type pkgGraphNode struct {
 	ImportPath      string   `json:"ImportPath"`
 	Dir             string   `json:"Dir"`
+	TestGoFiles     []string `json:"TestGoFiles"`
+	XTestGoFiles    []string `json:"XTestGoFiles"`
 	Imports         []string `json:"Imports"`
 	TestImports     []string `json:"TestImports"`
 	XTestImports    []string `json:"XTestImports"`
@@ -415,7 +559,7 @@ type pkgGraph struct {
 func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *Config) (*pkgGraph, error) {
 	args := []string{
 		"list",
-		"-json=ImportPath,Dir,Imports,TestImports,XTestImports,EmbedFiles,TestEmbedFiles,XTestEmbedFiles",
+		"-json=ImportPath,Dir,TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports,EmbedFiles,TestEmbedFiles,XTestEmbedFiles",
 	}
 	if tags != "" {
 		args = append(args, "-tags", tags)
@@ -449,7 +593,7 @@ func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *Config) (
 			}
 			extraArgs := []string{
 				"list",
-				"-json=ImportPath,Dir,Imports,TestImports,XTestImports,EmbedFiles,TestEmbedFiles,XTestEmbedFiles",
+				"-json=ImportPath,Dir,TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports,EmbedFiles,TestEmbedFiles,XTestEmbedFiles",
 			}
 			if tags != "" {
 				extraArgs = append(extraArgs, "-tags", tags)

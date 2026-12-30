@@ -102,12 +102,16 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	if err != nil {
 		return err
 	}
-	ident, err := currentBuildIdentity(ctx, o.tags)
+	ident, err := currentBuildIdentity(ctx, repoRoot, o.tags)
 	if err != nil {
 		return err
 	}
 
-	pkgs, err := listPackagesWithTests(ctx, repoRoot, o.tags, patterns)
+	listDir, err := os.Getwd()
+	if err != nil {
+		listDir = repoRoot
+	}
+	pkgs, err := listPackagesWithTests(ctx, listDir, o.tags, patterns)
 	if err != nil {
 		return err
 	}
@@ -449,14 +453,16 @@ func verifyCoverDir(dir string) error {
 	return nil
 }
 
-func listPackagesWithTests(ctx context.Context, repoRoot, tags string, patterns []string) ([]listedPkg, error) {
+func listPackagesWithTests(ctx context.Context, dir, tags string, patterns []string) ([]listedPkg, error) {
 	args := []string{"list", "-json=ImportPath,Dir,TestGoFiles,XTestGoFiles"}
 	if tags != "" {
 		args = append(args, "-tags", tags)
 	}
 	args = append(args, patterns...)
 	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = repoRoot
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {

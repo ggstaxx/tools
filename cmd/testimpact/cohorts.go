@@ -57,7 +57,12 @@ func buildStableCohorts(pkgDir string, testFiles, xtestFiles, discovered []strin
 	}
 
 	byFile := make(map[string][]string)
+	seen := make(map[string]struct{}, len(discovered))
 	for _, tname := range discovered {
+		if _, dup := seen[tname]; dup {
+			continue
+		}
+		seen[tname] = struct{}{}
 		fileName := testToFile[tname]
 		if fileName == "" {
 			fileName = "_other"

@@ -109,9 +109,10 @@ type pkg struct {
 
 type part struct {
 	*pkg
-	tests    []string
-	cost     time.Duration
-	allTests bool // true when this single part runs the entire package unfiltered
+	tests     []string
+	cost      time.Duration
+	allTests  bool // true when this single part runs the entire package unfiltered
+	subSuffix string
 }
 
 type runStats struct {
@@ -163,7 +164,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 		binExt = ".test.exe"
 	}
 	for i, p := range pkgs {
-		p.bin = filepath.Join(dir, fmt.Sprintf("%04d_%s%s", i, strings.ReplaceAll(p.ImportPath, "/", "_"), binExt))
+		p.bin = filepath.Join(dir, fmt.Sprintf("pkg_%04d%s", i, binExt))
 	}
 
 	var plan *planfmt.Plan
@@ -175,14 +176,16 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			plan = loaded
 		}
 	}
+	hasImpactPlan := plan != nil && plan.Mode == "impact"
+	topRunExpr, subSuffix := splitRunFilter(o.run)
 
 	ok := true
 	failedSet := map[string]struct{}{}
 	var allEvents []planfmt.TestEvent
 	var mu sync.Mutex
 	each(min(o.jobs, 4), pkgs, func(p *pkg) {
-		buildOnly := plan != nil && plan.Mode == "impact" && plan.Packages[p.ImportPath].Mode == "build_only"
-		if err := p.build(ctx, o, buildOnly); err != nil {
+		buildOnly := hasImpactPlan && plan.Packages[p.ImportPath].Mode == "build_only"
+		if err := p.build(ctx, o, buildOnly, hasImpactPlan, topRunExpr); err != nil {
 			mu.Lock()
 			defer mu.Unlock()
 			ok = false
@@ -196,14 +199,32 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			return
 		}
 		mode, selected, filtered, warn := planfmt.ApplyPackagePlan(plan, p.ImportPath, p.tests)
-		p.planMode = mode
-		p.tests = selected
-		p.filtered = filtered
 		if warn != "" {
 			mu.Lock()
 			fmt.Fprintf(os.Stderr, "testfast: %s\n", warn)
 			mu.Unlock()
 		}
+		if hasImpactPlan && o.run != "" && mode != "build_only" && len(selected) > 0 {
+			matched, err := p.listTests(ctx, cmp.Or(topRunExpr, "."))
+			if err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				ok = false
+				failedSet[p.ImportPath] = struct{}{}
+				allEvents = append(allEvents, planfmt.TestEvent{
+					Package: p.ImportPath,
+					Status:  "build_fail",
+					Detail:  err.Error(),
+				})
+				fmt.Printf("FAIL\t%s [list failed]\n%v\n", p.ImportPath, err)
+				return
+			}
+			selected = intersectTests(selected, matched)
+			filtered = true
+		}
+		p.planMode = mode
+		p.tests = selected
+		p.filtered = filtered
 	})
 	built := time.Since(began)
 
@@ -220,11 +241,13 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			continue
 		}
 		filtered := o.run != "" || p.filtered
+		var pkgParts []part
 		if noSplitRe != nil && noSplitRe.MatchString(p.ImportPath) {
-			parts = append(parts, p.singlePart(took[p.key(o)], filtered)...)
-			continue
+			pkgParts = p.singlePart(took[p.key(o)], filtered, subSuffix)
+		} else {
+			pkgParts = p.split(took[p.key(o)], o.part, filtered, subSuffix)
 		}
-		parts = append(parts, p.split(took[p.key(o)], o.part, filtered)...)
+		parts = append(parts, pkgParts...)
 	}
 	slices.SortFunc(parts, func(a, b part) int { return cmp.Compare(b.cost, a.cost) })
 
@@ -355,7 +378,7 @@ func list(ctx context.Context, o options, patterns []string) ([]*pkg, error) {
 	return pkgs, nil
 }
 
-func (p *pkg) build(ctx context.Context, o options, buildOnly bool) error {
+func (p *pkg) build(ctx context.Context, o options, buildOnly, hasImpactPlan bool, topRunExpr string) error {
 	args := append([]string{"test", "-c", "-o", p.bin}, o.build()...)
 	if out, err := exec.CommandContext(ctx, "go", append(args, p.ImportPath)...).CombinedOutput(); err != nil {
 		return errors.New(strings.TrimSpace(string(out)))
@@ -363,14 +386,85 @@ func (p *pkg) build(ctx context.Context, o options, buildOnly bool) error {
 	if buildOnly {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, p.bin, "-test.list", cmp.Or(o.run, "."))
+	listExpr := "."
+	if !hasImpactPlan && topRunExpr != "" {
+		listExpr = topRunExpr
+	}
+	tests, err := p.listTests(ctx, listExpr)
+	if err != nil {
+		return err
+	}
+	p.tests = tests
+	return nil
+}
+
+func (p *pkg) listTests(ctx context.Context, expr string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, p.bin, "-test.list", expr)
 	cmd.Dir = p.Dir
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("listing the tests: %w", err)
+		return nil, fmt.Errorf("listing the tests: %w", err)
 	}
-	p.tests = planfmt.ParseTestList(string(out))
-	return nil
+	return planfmt.ParseTestList(string(out)), nil
+}
+
+func intersectTests(selected, allowed []string) []string {
+	allowSet := make(map[string]struct{}, len(allowed))
+	for _, name := range allowed {
+		allowSet[name] = struct{}{}
+	}
+	var out []string
+	for _, name := range selected {
+		if _, ok := allowSet[name]; ok {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// splitRunFilter splits a Go -run regular expression at the first top-level
+// (unparenthesized, unbracketed, unescaped) '/' into the top-level test
+// pattern and the subtest suffix (including its leading '/'), matching
+// Go's testing.splitRegexp rules.
+func splitRunFilter(expr string) (topExpr, subSuffix string) {
+	if expr == "" {
+		return "", ""
+	}
+	paren := 0
+	inBracket := false
+	escaped := false
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if inBracket {
+			if c == ']' {
+				inBracket = false
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inBracket = true
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		case '/':
+			if paren == 0 {
+				return expr[:i], expr[i:]
+			}
+		}
+	}
+	return expr, ""
 }
 
 func (p *pkg) key(o options) string {
@@ -388,7 +482,7 @@ func (p *pkg) key(o options) string {
 
 // singlePart keeps the package in a single process unless filtered tests exceed
 // MaxRunArgBytes (in which case byte-capped splitting is still required).
-func (p *pkg) singlePart(took map[string]time.Duration, filtered bool) []part {
+func (p *pkg) singlePart(took map[string]time.Duration, filtered bool, subSuffix string) []part {
 	if len(p.tests) == 0 {
 		return nil
 	}
@@ -402,17 +496,18 @@ func (p *pkg) singlePart(took map[string]time.Duration, filtered bool) []part {
 			}
 		}
 		return []part{{
-			pkg:      p,
-			tests:    slices.Clone(p.tests),
-			cost:     total,
-			allTests: true,
+			pkg:       p,
+			tests:     slices.Clone(p.tests),
+			cost:      total,
+			allTests:  true,
+			subSuffix: subSuffix,
 		}}
 	}
 	// Filtered single-part still enforces MaxRunArgBytes.
-	return p.split(took, 24*time.Hour, true)
+	return p.split(took, 24*time.Hour, true, subSuffix)
 }
 
-func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered bool) []part {
+func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered bool, subSuffix string) []part {
 	if len(p.tests) == 0 {
 		return nil
 	}
@@ -422,6 +517,8 @@ func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered 
 		}
 		return newTest
 	}
+	overhead := 4 + len(subSuffix) // "^(" + ")$" + subSuffix
+	maxPayload := max(planfmt.MaxRunArgBytes-overhead, 1)
 	var total time.Duration
 	var totalBytes int
 	for _, test := range p.tests {
@@ -434,26 +531,31 @@ func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered 
 		n = 1
 	}
 	if n > 1 || filtered {
-		minByBytes := (totalBytes + planfmt.MaxRunArgBytes - 1) / planfmt.MaxRunArgBytes
+		minByBytes := (totalBytes + maxPayload - 1) / maxPayload
 		n = max(n, minByBytes)
 	}
 	n = min(n, len(p.tests))
 	parts := make([]part, n)
 	if n == 1 && !filtered {
 		parts[0] = part{
-			pkg:      p,
-			tests:    slices.Clone(p.tests),
-			cost:     total,
-			allTests: true,
+			pkg:       p,
+			tests:     slices.Clone(p.tests),
+			cost:      total,
+			allTests:  true,
+			subSuffix: subSuffix,
 		}
 		return parts
 	}
 	partBytes := make([]int, n)
 	for _, test := range slices.SortedStableFunc(slices.Values(p.tests), func(a, b string) int { return cmp.Compare(cost(b), cost(a)) }) {
-		testLen := len(regexp.QuoteMeta(test)) + 1
+		qLen := len(regexp.QuoteMeta(test))
 		least := -1
 		for i := range parts {
-			if partBytes[i] > 0 && partBytes[i]+testLen > planfmt.MaxRunArgBytes {
+			addLen := qLen
+			if partBytes[i] > 0 {
+				addLen++ // '|' separator
+			}
+			if partBytes[i] > 0 && overhead+partBytes[i]+addLen > planfmt.MaxRunArgBytes {
 				continue
 			}
 			if least == -1 || parts[i].cost < parts[least].cost {
@@ -461,22 +563,27 @@ func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered 
 			}
 		}
 		if least == -1 {
-			parts = append(parts, part{pkg: p})
+			parts = append(parts, part{pkg: p, subSuffix: subSuffix})
 			partBytes = append(partBytes, 0)
 			least = len(parts) - 1
 		}
+		addLen := qLen
+		if partBytes[least] > 0 {
+			addLen++
+		}
 		parts[least].tests = append(parts[least].tests, test)
 		parts[least].cost += cost(test)
-		partBytes[least] += testLen
+		partBytes[least] += addLen
 	}
 	for i := range parts {
 		parts[i].pkg = p
+		parts[i].subSuffix = subSuffix
 	}
 	return parts
 }
 
 func (p part) runRegexp() string {
-	return planfmt.AnchoredRunRegexp(p.tests)
+	return planfmt.AnchoredRunRegexp(p.tests) + p.subSuffix
 }
 
 func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []planfmt.TestEvent, string, error) {
@@ -626,7 +733,12 @@ func writeTimes(customPath, modPrefix string, times map[string]map[string]time.D
 	}
 	tmp := path + "." + strconv.Itoa(os.Getpid())
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

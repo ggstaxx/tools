@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,7 +19,7 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 
 	t.Run("zero_tests", func(t *testing.T) {
 		p := &pkg{ImportPath: "example.com/empty"}
-		if parts := p.split(nil, 8*time.Second, false); len(parts) != 0 {
+		if parts := p.split(nil, 8*time.Second, false, ""); len(parts) != 0 {
 			t.Fatalf("got %d parts for 0 tests, want 0", len(parts))
 		}
 	})
@@ -28,7 +29,7 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 			ImportPath: "example.com/small",
 			tests:      []string{"TestA", "TestB", "TestC"},
 		}
-		parts := p.split(nil, 8*time.Second, false)
+		parts := p.split(nil, 8*time.Second, false, "")
 		if len(parts) != 1 || !parts[0].allTests {
 			t.Fatalf("expected 1 part with allTests=true, got %+v", parts)
 		}
@@ -39,7 +40,7 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 			ImportPath: "example.com/small",
 			tests:      []string{"TestA", "TestB"},
 		}
-		parts := p.split(nil, 8*time.Second, true)
+		parts := p.split(nil, 8*time.Second, true, "")
 		if len(parts) != 1 || parts[0].allTests {
 			t.Fatalf("expected 1 part with allTests=false, got %+v", parts)
 		}
@@ -51,7 +52,7 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 			tests[i] = fmt.Sprintf("TestCase%03d", i)
 		}
 		p := &pkg{ImportPath: "example.com/gpu", tests: tests}
-		parts := p.singlePart(nil, false)
+		parts := p.singlePart(nil, false, "")
 		if len(parts) != 1 || !parts[0].allTests || len(parts[0].tests) != 60 {
 			t.Fatalf("unexpected singlePart: %+v", parts)
 		}
@@ -67,14 +68,18 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 		for _, name := range tests {
 			took[name] = time.Millisecond
 		}
-		parts := p.split(took, 10*time.Second, true)
+		parts := p.split(took, 10*time.Second, true, "/sub_case")
 		if len(parts) < 3 {
 			t.Fatalf("expected >= 3 parts to satisfy MaxRunArgBytes, got %d", len(parts))
 		}
 		var seen []string
 		for i, pt := range parts {
-			if n := len(pt.runRegexp()); n > planfmt.MaxRunArgBytes+8 {
+			re := pt.runRegexp()
+			if n := len(re); n > planfmt.MaxRunArgBytes {
 				t.Fatalf("part %d runRegexp length %d exceeds cap %d", i, n, planfmt.MaxRunArgBytes)
+			}
+			if !strings.HasSuffix(re, "/sub_case") {
+				t.Fatalf("part %d runRegexp missing subtest suffix: %q", i, re)
 			}
 			seen = append(seen, pt.tests...)
 		}
@@ -136,5 +141,106 @@ func TestWriteAndAppendSummary(t *testing.T) {
 	data, err := os.ReadFile(path)
 	if err != nil || !strings.Contains(string(data), "### test-core") {
 		t.Fatalf("appendSummary output invalid: err=%v data=%q", err, data)
+	}
+}
+
+func TestRunSubtestFilterAndPlanIntersection(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("go.mod", "module example.com/subfilter\n\ngo 1.25\n")
+	write("pkg/p_test.go", `package pkg
+
+import "testing"
+
+func TestAlpha(t *testing.T) {
+	t.Run("want", func(t *testing.T) {})
+	t.Run("forbidden", func(t *testing.T) {
+		t.Fatal("forbidden subtest should not run")
+	})
+}
+
+func TestBeta(t *testing.T) {
+	t.Fatal("TestBeta should not run")
+}
+`)
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. -run with subtest filter must execute only TestAlpha/want.
+	ev1 := filepath.Join(t.TempDir(), "events1.jsonl")
+	ok, err := run(context.Background(), options{
+		jobs:       2,
+		part:       8 * time.Second,
+		count:      1,
+		timeout:    time.Minute,
+		run:        "TestAlpha/want",
+		noCache:    true,
+		eventsPath: ev1,
+	}, []string{"./..."})
+	if err != nil || !ok {
+		t.Fatalf("run(-run TestAlpha/want): ok=%v err=%v", ok, err)
+	}
+	events1, err := planfmt.ReadEventsJSONL(ev1)
+	if err != nil {
+		t.Fatalf("ReadEventsJSONL(ev1): %v", err)
+	}
+	var ran1 []string
+	for _, ev := range events1 {
+		ran1 = append(ran1, ev.Test)
+	}
+	if !slices.Contains(ran1, "TestAlpha/want") || slices.Contains(ran1, "TestAlpha/forbidden") || slices.Contains(ran1, "TestBeta") {
+		t.Fatalf("unexpected subtests executed: %v", ran1)
+	}
+
+	// 2. -plan select + -run must intersect without falsely widening to TestBeta.
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := planfmt.WritePlan(planPath, &planfmt.Plan{
+		SchemaVersion: planfmt.SchemaVersion,
+		Mode:          "impact",
+		Packages: map[string]planfmt.PackagePlan{
+			"example.com/subfilter/pkg": {Mode: "select", Tests: []string{"TestAlpha", "TestBeta"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ev2 := filepath.Join(t.TempDir(), "events2.jsonl")
+	ok, err = run(context.Background(), options{
+		jobs:       2,
+		part:       8 * time.Second,
+		count:      1,
+		timeout:    time.Minute,
+		run:        "TestAlpha/want",
+		planPath:   planPath,
+		noCache:    true,
+		eventsPath: ev2,
+	}, []string{"./..."})
+	if err != nil || !ok {
+		t.Fatalf("run(-plan + -run): ok=%v err=%v", ok, err)
+	}
+	events2, err := planfmt.ReadEventsJSONL(ev2)
+	if err != nil {
+		t.Fatalf("ReadEventsJSONL(ev2): %v", err)
+	}
+	for _, ev := range events2 {
+		if ev.Test == "TestBeta" || ev.Test == "TestAlpha/forbidden" {
+			t.Fatalf("-plan + -run ran unexpected test: %+v", ev)
+		}
 	}
 }

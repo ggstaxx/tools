@@ -91,9 +91,14 @@ func WritePlan(path string, p *Plan) error {
 	data = append(data, '\n')
 	tmp := path + ".tmp." + strconv.Itoa(os.Getpid())
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // ApplyPackagePlan validates a package's plan entry against the actual tests
@@ -165,11 +170,11 @@ func ParseTestOutput(importPath, out string, wall time.Duration, execErr error) 
 	var events []TestEvent
 	hasPanic := false
 	hasTimeout := false
-	sawTopLevel := false
+	sawTopLevelFail := false
 
 	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimRight(line, "\r")
-		if strings.HasPrefix(line, "panic:") || strings.Contains(line, "fatal error:") {
+		if strings.HasPrefix(line, "panic:") || strings.HasPrefix(line, "fatal error:") {
 			hasPanic = true
 		}
 		if strings.HasPrefix(line, "panic: test timed out after ") {
@@ -192,7 +197,9 @@ func ParseTestOutput(importPath, out string, wall time.Duration, execErr error) 
 			DurationMs: secs * 1000,
 		})
 		if indent == "" {
-			sawTopLevel = true
+			if status == "fail" {
+				sawTopLevelFail = true
+			}
 			if status == "pass" || status == "fail" {
 				times[name] = d
 				rest -= d
@@ -215,7 +222,7 @@ func ParseTestOutput(importPath, out string, wall time.Duration, execErr error) 
 				Status:  "panic",
 				Detail:  execErr.Error(),
 			})
-		case !sawTopLevel:
+		case !sawTopLevelFail:
 			events = append(events, TestEvent{
 				Package: importPath,
 				Status:  "no_event",
@@ -226,12 +233,13 @@ func ParseTestOutput(importPath, out string, wall time.Duration, execErr error) 
 	return times, events
 }
 
-// WriteEventsJSONL writes structured test events as NDJSON.
+// WriteEventsJSONL atomically writes structured test events as NDJSON.
 func WriteEventsJSONL(path string, events []TestEvent) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(path)
+	tmp := path + ".tmp." + strconv.Itoa(os.Getpid())
+	f, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
@@ -239,10 +247,19 @@ func WriteEventsJSONL(path string, events []TestEvent) error {
 	for _, ev := range events {
 		if err := enc.Encode(ev); err != nil {
 			_ = f.Close()
+			_ = os.Remove(tmp)
 			return err
 		}
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // ReadEventsJSONL reads NDJSON events written by WriteEventsJSONL.
@@ -269,16 +286,21 @@ func ReadEventsJSONL(path string) ([]TestEvent, error) {
 	return events, sc.Err()
 }
 
-// ParseTestList extracts runnable top-level Test/Fuzz/Example names from
-// `pkg.test -test.list`.
+// ParseTestList extracts unique runnable top-level Test/Fuzz/Example names
+// from `pkg.test -test.list`, preserving first-seen order.
 func ParseTestList(out string) []string {
 	var tests []string
+	seen := make(map[string]struct{})
 	for line := range strings.SplitSeq(out, "\n") {
 		name := strings.TrimSpace(line)
 		if name == "" || strings.ContainsAny(name, " \t") {
 			continue
 		}
 		if IsRunnableTestName(name) {
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
 			tests = append(tests, name)
 		}
 	}
