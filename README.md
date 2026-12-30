@@ -8,10 +8,10 @@ Lightweight Go developer & CI acceleration tools for large multi-package Go repo
 Downloads the matching prebuilt binary archive (`linux`/`darwin`/`windows`, `amd64`/`arm64`), verifies its SHA-256 against `checksums.txt`, and puts `testfast` and `testimpact` on `PATH`:
 
 ```yaml
-- uses: ggstaxx/tools@v0.2.2
+- uses: ggstaxx/tools@v0.3.0
 # Optional inputs:
 #   with:
-#     version: v0.2.2   # defaults to the action ref tag (if v*), otherwise latest
+#     version: v0.3.0   # defaults to the action ref tag (if v*), otherwise latest
 #     token: ${{ github.token }}
 ```
 
@@ -38,8 +38,9 @@ Runs Go package tests across multiple OS processes in parallel, compiling each p
 
 Key flags:
 - `-j <N>`: concurrent test processes (default `max(NumCPU/2, 2)`)
-- `-part <duration>`: target duration per process partition (default `8s`)
-- `-no-split <regexp>`: keep matching packages (e.g. heavy GPU/EGL `TestMain` suites) in a single process
+- `-part <duration>`: target duration per process partition (default `8s`, overrides `tests.part` in config)
+- `-no-split <regexp>`: keep matching packages (e.g. heavy GPU/EGL `TestMain` suites) in a single process (additive with `tests.no_split` in config)
+- `-config <path>` / `-no-config`: repository config path (auto-discovers `.github/testtools.yaml` / `.testtools.yaml` if omitted)
 - `-race`, `-short`, `-tags`, `-count`, `-timeout`, `-run`, `-slowest`, `-strict-wait`, `-version`
 - `-summary <path>` / `-title <heading>`: append Markdown timing & failure table (e.g. `$GITHUB_STEP_SUMMARY`)
 - `-plan <plan.json>`: execute an impact plan (`all` / `select` / `build_only`, failing open to `all` on any mismatch)
@@ -50,50 +51,59 @@ Key flags:
 Process-level cohort dynamic coverage inverted index & Test Impact Analysis (TIA) for Go PRs.
 
 Subcommands:
-- `testimpact index [-config testimpact.yaml] [-shard <name>] [-j <N>] [-out <index.json.gz>] [pkgs...]`
-  - Builds each package once with `-cover -covermode=count -coverpkg=./...`, partitions tests deterministically by `*_test.go` file into stable cohorts, runs each cohort in its own OS process with `-test.gocoverdir` (and an isolated scratch `GOCOVERDIR` for self-reexec child processes), and decodes nonzero blocks via `covdata textfmt` into enclosing AST declarations.
+- `testimpact index [-config <path>] [-no-config] [-shard <name>] [-j <N>] [-out <index.json.gz>] [pkgs...]`
+  - Builds each package once with `-cover -covermode=count -coverpkg=./...`, partitions tests deterministically by `*_test.go` file into stable cohorts, runs each cohort in its own OS process with `-test.gocoverdir` (and an isolated scratch `GOCOVERDIR` for self-reexec child processes), and decodes nonzero blocks via `covdata textfmt` into enclosing AST declarations. Records `config_digest` over index-affecting config rules.
 - `testimpact merge -out <merged.json.gz> <shard1.json.gz> ...`
-  - Merges disjoint shard indexes for the same commit and build identity, remapping local IDs and unioning cross-shard hits.
-- `testimpact plan [-config testimpact.yaml] -index <index.json.gz> -base <ref> -head <ref> [-mode impact|shadow] -out <plan.json> [pkgs...]`
-  - Requires exact base commit + `BuildIdentity` match (`GOVERSION`, `GOOS`, `GOARCH`, `CGO_ENABLED`, `BuildTags`, `GOEXPERIMENT`, `GOWORK`); fails open to `full` on any mismatch.
+  - Merges disjoint shard indexes for the same commit, build identity, and config digest, remapping local IDs and unioning cross-shard hits.
+- `testimpact plan [-config <path>] [-no-config] -index <index.json.gz> -base <ref> -head <ref> [-mode impact|shadow] -out <plan.json> [pkgs...]`
+  - Requires exact base commit + `BuildIdentity` + `ConfigDigest` match; fails open to `full` on any mismatch.
   - Uses `git diff -z --name-status --no-renames` and the union of `BASE ∪ HEAD` package graphs (`Imports ∪ TestImports ∪ XTestImports` + `EmbedFiles`/`TestEmbedFiles`/`XTestEmbedFiles`). Only proven isolated function/method body edits consult the inverted index; structural changes widen via transitive reverse closure.
 - `testimpact shadow -plan <plan.json> -events <events.jsonl> [-fail-on-miss]`
   - Compares actual full test results from `testfast -events` against a shadow plan to detect any missed failures.
+- `testimpact check-config [-config <path>] [-no-config] [-tags <tags>]`
+  - Validates config syntax, globs, regexps, and checks that every referenced package pattern matches at least one package in the module (catching typos in CI).
 - `testimpact version`
 
-### Repository Configuration (`-config testimpact.yaml`)
-Repository-specific rules are configured via YAML (or JSON) powered by [`goccy/go-yaml`](https://github.com/goccy/go-yaml) with strict unknown-field checking. Omitting `-config` applies universal Go defaults (`doc_only_exact`: `README.md`, `CHANGELOG.md`, `LICENSE`, `SECURITY.md`, `AGENTS.md`; `uncertain_test_substrings`: `["Homun"]`). Specifying a list field in the config file overrides that field's default list.
+### Shared Repository Configuration (`.github/testtools.yaml`)
+Both `testfast` and `testimpact` auto-discover `.github/testtools.yaml` (`.yml`), then `.testtools.yaml` (`.yml`) at the repository root unless `-config <path>` or `-no-config` is passed. Both YAML and JSON are accepted via [`goccy/go-yaml`](https://github.com/goccy/go-yaml) with strict unknown-field rejection. Built-in defaults (`files.default_ignore: true`, `tests.default_uncertain: true`) are **merged** unless explicitly disabled.
+
+An editor JSON Schema is available at [`schemas/testtools.schema.json`](schemas/testtools.schema.json).
 
 ```yaml
-# .github/testimpact.yaml
-unindexed_packages:
-  - e2e/core
-  - internal/sys/makoenv
+# yaml-language-server: $schema=https://raw.githubusercontent.com/ggstaxx/tools/main/schemas/testtools.schema.json
+version: 1
 
-executable_consumers:
-  - binary: cmd/helper
-    consumers:
+files:
+  global:
+    - .github/workflows/ci.yml
+    - .github/actions/**
+  ignore:
+    - docs/**
+    - "**/*.md"
+  default_ignore: true
+
+deps:
+  binaries:
+    cmd/helper:
       - internal/app/daemon
+  assets:
+    - match:
+        - docs/plugins.md
+        - testdata/shared/**
+      packages:
+        - internal/plugin
+        - pkg/parser/...
 
-non_import_assets:
-  - exact: docs/plugins.md
-    consumers:
-      - internal/plugin
-  - prefix: testdata/shared/
-    consumers:
-      - pkg/parser
-
-global_invalidation_exact:
-  - .github/workflows/ci.yml
-global_invalidation_prefixes:
-  - .github/actions/
-
-doc_only_exact:
-  - README.md
-  - CHANGELOG.md
-doc_only_prefixes:
-  - docs/
-
-uncertain_test_substrings:
-  - Homun
+tests:
+  always_all:
+    - e2e/...
+    - internal/sys/makoenv
+  uncertain:
+    - "Homun"
+    - "^TestFlaky"
+  default_uncertain: true
+  no_split:
+    - internal/gpu/...
+  part: 8s
+  strict_wait: false
 ```

@@ -11,12 +11,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
 type planOptions struct {
 	indexPath   string
 	configPath  string
+	noConfig    bool
 	baseRef     string
 	headRef     string
 	outPath     string
@@ -30,7 +32,8 @@ func runPlanCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	var o planOptions
 	fs.StringVar(&o.indexPath, "index", "", "path to gzipped tia-index.json.gz")
-	fs.StringVar(&o.configPath, "config", "", "optional repository config path (.yaml, .yml, or .json)")
+	fs.StringVar(&o.configPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
+	fs.BoolVar(&o.noConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
 	fs.StringVar(&o.baseRef, "base", "HEAD^1", "base git ref (exact match against index.base_commit)")
 	fs.StringVar(&o.headRef, "head", "HEAD", "head git ref")
 	fs.StringVar(&o.outPath, "out", "plan.json", "output plan JSON path")
@@ -99,7 +102,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		return nil
 	}
 
-	cfg, err := loadConfig(o.configPath, repoRoot)
+	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig)
 	if err != nil {
 		return writeFallback("", "", err.Error())
 	}
@@ -130,6 +133,10 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	}
 	if idx.BuildIdentity != ident {
 		return writeFallback(baseSHA, headSHA, fmt.Sprintf("build identity mismatch (index=%+v current=%+v)", idx.BuildIdentity, ident))
+	}
+	wantDigest := cfg.IndexDigest(modPath)
+	if idx.ConfigDigest != wantDigest {
+		return writeFallback(baseSHA, headSHA, fmt.Sprintf("config digest mismatch (index=%s current=%s)", shortSHA(idx.ConfigDigest), shortSHA(wantDigest)))
 	}
 	if idx.BaseCommit != baseSHA {
 		return writeFallback(baseSHA, headSHA, fmt.Sprintf("exact base commit mismatch (index=%s base=%s)", shortSHA(idx.BaseCommit), shortSHA(baseSHA)))
@@ -224,24 +231,20 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		}
 	}
 
+	knownPkgs := graph.knownPackages()
 	var wideClosureSeeds []string
 	var touchedPkgs []string
 	var isolatedProdPkgs []string
 
 	for _, ch := range changes {
 		rel := filepath.ToSlash(ch.Path)
-		if cfg.isGlobalInvalidationFile(rel) {
+		if cfg.IsGlobalInvalidationFile(rel) {
 			return writeFallback(baseSHA, headSHA, "global invalidation file changed: "+rel)
 		}
 
-		matchedAsset := false
-		for _, rule := range cfg.NonImportAssets {
-			if (rule.Exact != "" && rel == rule.Exact) || (rule.Prefix != "" && strings.HasPrefix(rel, rule.Prefix)) {
-				matchedAsset = true
-				for _, consumer := range rule.Consumers {
-					wideClosureSeeds = append(wideClosureSeeds, resolvePkgSpec(modPath, consumer))
-				}
-			}
+		assetConsumers, matchedAsset := cfg.MatchAssetConsumers(rel, modPath, knownPkgs)
+		if matchedAsset {
+			wideClosureSeeds = append(wideClosureSeeds, assetConsumers...)
 		}
 
 		if owners := graph.embedOwner[rel]; len(owners) > 0 {
@@ -272,7 +275,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 			if matchedAsset {
 				continue
 			}
-			if cfg.isDocOnlyPath(rel) {
+			if cfg.IsIgnoredFile(rel) {
 				continue
 			}
 			return writeFallback(baseSHA, headSHA, "unclassified non-Go file changed: "+rel)
@@ -368,8 +371,8 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	for _, p := range wideClosureSeeds {
 		touchedSet[p] = struct{}{}
 	}
-	for _, ec := range cfg.ExecutableConsumers {
-		binPkg := resolvePkgSpec(modPath, ec.Binary)
+	for _, bc := range cfg.BinaryConsumers() {
+		binPkg := config.ResolvePkgSpec(modPath, bc.Binary)
 		deps := graph.transitiveForwardDeps(binPkg)
 		triggered := false
 		for dep := range deps {
@@ -379,10 +382,9 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 			}
 		}
 		if triggered {
-			for _, consumer := range ec.Consumers {
-				consumerPkg := resolvePkgSpec(modPath, consumer)
+			for _, consumerPkg := range config.ExpandPatterns(modPath, bc.Consumers, knownPkgs) {
 				wideClosureSeeds = append(wideClosureSeeds, consumerPkg)
-				markAll(consumerPkg, "external test binary input changed: "+ec.Binary)
+				markAll(consumerPkg, "external test binary input changed: "+bc.Binary)
 			}
 		}
 	}
@@ -422,7 +424,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	var selectedTotalTests, indexedTotalTests int
 
 	for _, pkg := range targetOrder {
-		if _, isUnindexed := unindexedSet[pkg]; isUnindexed || cfg.isUnindexedPackage(pkg, modPath) {
+		if _, isUnindexed := unindexedSet[pkg]; isUnindexed || cfg.IsAlwaysAllPackage(pkg, modPath) {
 			plan.Packages[pkg] = planfmt.PackagePlan{Mode: "all", Reason: "unindexed package"}
 			allCount++
 			continue
@@ -493,7 +495,7 @@ func checkoutWorktree(ctx context.Context, repoRoot, sha, prefix string) (string
 	return tmpDir, cleanup, nil
 }
 
-func loadBasePkgGraphViaWorktree(ctx context.Context, repoRoot, baseSHA, modPath, tags string, cfg *Config) (*pkgGraph, error) {
+func loadBasePkgGraphViaWorktree(ctx context.Context, repoRoot, baseSHA, modPath, tags string, cfg *config.Config) (*pkgGraph, error) {
 	tmpDir, cleanup, err := checkoutWorktree(ctx, repoRoot, baseSHA, "testimpact-base-")
 	if err != nil {
 		return nil, err

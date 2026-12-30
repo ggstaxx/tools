@@ -32,6 +32,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -42,23 +43,27 @@ var version = "dev"
 const newTest = 300 * time.Millisecond
 
 type options struct {
-	jobs       int
-	part       time.Duration
-	race       bool
-	short      bool
-	count      int
-	tags       string
-	run        string
-	timeout    time.Duration
-	slowest    int
-	summary    string
-	title      string
-	planPath   string
-	eventsPath string
-	cachePath  string
-	noCache    bool
-	noSplit    string
-	strictWait bool
+	jobs          int
+	part          time.Duration
+	partSet       bool
+	race          bool
+	short         bool
+	count         int
+	tags          string
+	run           string
+	timeout       time.Duration
+	slowest       int
+	summary       string
+	title         string
+	planPath      string
+	eventsPath    string
+	cachePath     string
+	noCache       bool
+	configPath    string
+	noConfig      bool
+	noSplit       string
+	strictWait    bool
+	strictWaitSet bool
 }
 
 func main() {
@@ -78,6 +83,8 @@ func main() {
 	flag.StringVar(&o.eventsPath, "events", "", "write structured per-test execution events as JSONL")
 	flag.StringVar(&o.cachePath, "cache", "", "custom path for the timing cache JSON file")
 	flag.BoolVar(&o.noCache, "no-cache", false, "disable reading and writing the timing cache")
+	flag.StringVar(&o.configPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
+	flag.BoolVar(&o.noConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
 	flag.StringVar(&o.noSplit, "no-split", "", "regexp matching package import paths that should stay in a single process")
 	flag.BoolVar(&o.strictWait, "strict-wait", false, "fail when a test leaves subprocesses holding stdio open past WaitDelay")
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -86,6 +93,14 @@ func main() {
 		fmt.Printf("testfast %s\n", version)
 		return
 	}
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "part":
+			o.partSet = true
+		case "strict-wait":
+			o.strictWaitSet = true
+		}
+	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -134,6 +149,20 @@ func (o *options) normalize() {
 }
 
 func run(ctx context.Context, o options, patterns []string) (bool, error) {
+	cfg, err := config.Load(o.configPath, discoverRoot(ctx), o.noConfig)
+	if err != nil {
+		return false, err
+	}
+	if !o.partSet {
+		if d, ok := cfg.PartDuration(); ok {
+			o.part = d
+		}
+	}
+	if !o.strictWaitSet {
+		if sw, ok := cfg.StrictWait(); ok {
+			o.strictWait = sw
+		}
+	}
 	o.normalize()
 	var noSplitRe *regexp.Regexp
 	if o.noSplit != "" {
@@ -242,7 +271,8 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 		}
 		filtered := o.run != "" || p.filtered
 		var pkgParts []part
-		if noSplitRe != nil && noSplitRe.MatchString(p.ImportPath) {
+		keepSingle := (noSplitRe != nil && noSplitRe.MatchString(p.ImportPath)) || cfg.IsNoSplitPackage(p.ImportPath, modPrefix)
+		if keepSingle {
 			pkgParts = p.singlePart(took[p.key(o)], filtered, subSuffix)
 		} else {
 			pkgParts = p.split(took[p.key(o)], o.part, filtered, subSuffix)
@@ -342,6 +372,21 @@ func (o options) build() []string {
 		args = append(args, "-tags", o.tags)
 	}
 	return args
+}
+
+func discoverRoot(ctx context.Context) string {
+	if out, err := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel").Output(); err == nil {
+		if root := strings.TrimSpace(string(out)); root != "" {
+			return root
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "go", "env", "GOMOD").Output(); err == nil {
+		if gomod := strings.TrimSpace(string(out)); gomod != "" && gomod != os.DevNull {
+			return filepath.Dir(gomod)
+		}
+	}
+	wd, _ := os.Getwd()
+	return wd
 }
 
 func modulePath(ctx context.Context) string {

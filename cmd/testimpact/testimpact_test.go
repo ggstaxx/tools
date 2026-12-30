@@ -12,75 +12,6 @@ import (
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
-func TestConfigResolution(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	yamlPath := filepath.Join(dir, ".github", "testimpact.yaml")
-	writeFile(t, yamlPath, `# Repository testimpact configuration
-unindexed_packages:
-  - .
-  - e2e/core
-executable_consumers:
-  - binary: cmd/helper
-    consumers:
-      - pkg/consumer
-non_import_assets:
-  - exact: docs/guide.md
-    consumers:
-      - pkg/docs
-global_invalidation_exact:
-  - toolchain.env
-global_invalidation_prefixes:
-  - .github/actions/
-doc_only_exact:
-  - README.md
-doc_only_prefixes:
-  - docs/
-uncertain_test_substrings:
-  - Homun
-  - Property
-`)
-
-	cfg, err := loadConfig(yamlPath, dir)
-	if err != nil {
-		t.Fatalf("loadConfig(yaml): %v", err)
-	}
-	if !cfg.isUnindexedPackage("example.com/m", "example.com/m") {
-		t.Fatal("expected root package '.' to be unindexed")
-	}
-	if !cfg.isUnindexedPackage("example.com/m/e2e/core", "example.com/m") {
-		t.Fatal("expected e2e/core to be unindexed")
-	}
-	if !cfg.isGlobalInvalidationFile(".github/testimpact.yaml") {
-		t.Fatal("expected config file itself to trigger global invalidation")
-	}
-	if !cfg.isGlobalInvalidationFile("go.mod") || !cfg.isGlobalInvalidationFile("toolchain.env") || !cfg.isGlobalInvalidationFile(".github/actions/go/action.yml") {
-		t.Fatal("expected global invalidation rules to match")
-	}
-	if !cfg.isUncertainTestName("FuzzParser") || !cfg.isUncertainTestName("TestWidgetProperty") || cfg.isUncertainTestName("TestNormal") {
-		t.Fatal("unexpected uncertain test matching")
-	}
-
-	// JSON configs must also decode cleanly.
-	jsonCfg, err := decodeConfigBytes([]byte(`{"unindexed_packages":["e2e/core"]}`))
-	if err != nil || !jsonCfg.isUnindexedPackage("example.com/m/e2e/core", "example.com/m") {
-		t.Fatalf("decodeConfigBytes(json): cfg=%+v err=%v", jsonCfg, err)
-	}
-
-	// Unknown keys and invalid rules must fail loudly.
-	for name, bad := range map[string]string{
-		"unknown_field":    "unknown_key: true\n",
-		"missing_binary":   "executable_consumers:\n  - consumers: [pkg/a]\n",
-		"missing_consumer": "executable_consumers:\n  - binary: cmd/foo\n",
-		"empty_asset":      "non_import_assets:\n  - consumers: [pkg/a]\n",
-	} {
-		if _, err := decodeConfigBytes([]byte(bad)); err == nil {
-			t.Fatalf("decodeConfigBytes(%s) unexpectedly succeeded", name)
-		}
-	}
-}
-
 func TestBuildStableCohorts(t *testing.T) {
 	t.Parallel()
 
@@ -333,16 +264,31 @@ func TestEndToEndIndexAndPlanMutations(t *testing.T) {
 	}
 
 	writeFile(t, filepath.Join(repo, "go.mod"), "module example.com/tiademo\n\ngo 1.24\n")
-	writeFile(t, filepath.Join(repo, ".github", "testimpact.yaml"), `executable_consumers:
-  - binary: cmd/helper
-    consumers:
+	writeFile(t, filepath.Join(repo, ".github", "testtools.yaml"), `version: 1
+
+files:
+  ignore:
+    - notes/**
+
+deps:
+  binaries:
+    cmd/helper:
       - pkg/c
-non_import_assets:
-  - exact: docs/spec.md
-    consumers:
-      - pkg/c
+  assets:
+    - match:
+        - docs/**
+      packages:
+        - pkg/c
+
+tests:
+  always_all:
+    - e2e/...
+  uncertain:
+    - "^TestMarkedUncertain"
 `)
+	writeFile(t, filepath.Join(repo, "e2e/smoke/smoke_test.go"), "package smoke\nimport \"testing\"\nfunc TestSmoke(t *testing.T) {}\n")
 	writeFile(t, filepath.Join(repo, "docs", "spec.md"), "# spec\n")
+	writeFile(t, filepath.Join(repo, "notes", "readme.txt"), "note\n")
 	writeFile(t, filepath.Join(repo, "cmd/helper/main.go"), "package main\nfunc main() {}\n")
 	writeFile(t, filepath.Join(repo, "pkg/a/a.go"), `package a
 
@@ -431,11 +377,15 @@ func TestDownstreamConditional(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
-	cfgPath := filepath.Join(repo, ".github", "testimpact.yaml")
+	// check-config should pass on valid auto-discovered .github/testtools.yaml.
+	if err := runCheckConfigCmd(context.Background(), nil); err != nil {
+		t.Fatalf("check-config failed on valid config: %v", err)
+	}
+
 	idxPath := filepath.Join(t.TempDir(), "index.json.gz")
+	// Omit configPath to verify auto-discovery of .github/testtools.yaml.
 	err = buildIndex(context.Background(), indexOptions{
 		outPath:        idxPath,
-		configPath:     cfgPath,
 		shard:          "all",
 		jobs:           2,
 		maxCohortTests: 10,
@@ -464,12 +414,11 @@ func Bar(x int) int {
 
 	plan1Path := filepath.Join(t.TempDir(), "plan1.json")
 	if err := generatePlan(context.Background(), planOptions{
-		indexPath:  idxPath,
-		configPath: cfgPath,
-		baseRef:    baseSHA,
-		headRef:    "HEAD",
-		outPath:    plan1Path,
-		mode:       "impact",
+		indexPath: idxPath,
+		baseRef:   baseSHA,
+		headRef:   "HEAD",
+		outPath:   plan1Path,
+		mode:      "impact",
 	}, []string{"./..."}); err != nil {
 		t.Fatalf("generatePlan mutation 1: %v", err)
 	}
@@ -486,9 +435,33 @@ func Bar(x int) int {
 	if ppD.Mode != "select" || !slices.Equal(ppD.Tests, []string{"TestDownstreamConditional"}) {
 		t.Fatalf("mutation 1 (downstream uncertain pkg/d): got %+v", ppD)
 	}
+	// e2e/smoke matches tests.always_all ("e2e/..."), so it must always be mode: "all".
+	if got := plan1.Packages["example.com/tiademo/e2e/smoke"].Mode; got != "all" {
+		t.Fatalf("mutation 1 (e2e/... always_all): expected all, got %q", got)
+	}
 	mutation1SHA := runGit("rev-parse", "HEAD")
 
-	// Mutation 2: external binary (cmd/helper) edit -> executable_consumers widens pkg/c to mode: "all".
+	// ConfigDigest mismatch (-no-config when index used .github/testtools.yaml) must fail open to full.
+	planMismatchPath := filepath.Join(t.TempDir(), "plan_mismatch.json")
+	if err := generatePlan(context.Background(), planOptions{
+		indexPath: idxPath,
+		noConfig:  true,
+		baseRef:   baseSHA,
+		headRef:   "HEAD",
+		outPath:   planMismatchPath,
+		mode:      "impact",
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("generatePlan config mismatch: %v", err)
+	}
+	planMismatch, err := planfmt.ReadPlan(planMismatchPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planMismatch.Mode != "full" || !strings.Contains(planMismatch.FallbackReason, "config digest mismatch") {
+		t.Fatalf("expected full fallback on config digest mismatch, got %+v", planMismatch)
+	}
+
+	// Mutation 2: external binary (cmd/helper) edit -> deps.binaries widens pkg/c to mode: "all".
 	runGit("reset", "--hard", baseSHA)
 	writeFile(t, filepath.Join(repo, "cmd/helper/main.go"), "package main\nfunc main() { _ = 1 }\n")
 	runGit("add", "cmd/helper/main.go")
@@ -496,12 +469,11 @@ func Bar(x int) int {
 
 	plan2Path := filepath.Join(t.TempDir(), "plan2.json")
 	if err := generatePlan(context.Background(), planOptions{
-		indexPath:  idxPath,
-		configPath: cfgPath,
-		baseRef:    baseSHA,
-		headRef:    "HEAD",
-		outPath:    plan2Path,
-		mode:       "impact",
+		indexPath: idxPath,
+		baseRef:   baseSHA,
+		headRef:   "HEAD",
+		outPath:   plan2Path,
+		mode:      "impact",
 	}, []string{"./..."}); err != nil {
 		t.Fatalf("generatePlan mutation 2: %v", err)
 	}
@@ -510,10 +482,10 @@ func Bar(x int) int {
 		t.Fatal(err)
 	}
 	if got := plan2.Packages["example.com/tiademo/pkg/c"].Mode; got != "all" {
-		t.Fatalf("mutation 2 (executable consumer): expected all, got %q", got)
+		t.Fatalf("mutation 2 (deps.binaries): expected all, got %q", got)
 	}
 
-	// Mutation 3: non-import asset (docs/spec.md) edit -> widens pkg/c to mode: "all".
+	// Mutation 3: glob asset (docs/spec.md matching docs/**) edit -> widens pkg/c to mode: "all".
 	runGit("reset", "--hard", baseSHA)
 	writeFile(t, filepath.Join(repo, "docs", "spec.md"), "# updated spec\n")
 	runGit("add", "docs/spec.md")
@@ -521,12 +493,11 @@ func Bar(x int) int {
 
 	plan3Path := filepath.Join(t.TempDir(), "plan3.json")
 	if err := generatePlan(context.Background(), planOptions{
-		indexPath:  idxPath,
-		configPath: cfgPath,
-		baseRef:    baseSHA,
-		headRef:    "HEAD",
-		outPath:    plan3Path,
-		mode:       "impact",
+		indexPath: idxPath,
+		baseRef:   baseSHA,
+		headRef:   "HEAD",
+		outPath:   plan3Path,
+		mode:      "impact",
 	}, []string{"./..."}); err != nil {
 		t.Fatalf("generatePlan mutation 3: %v", err)
 	}
@@ -535,7 +506,7 @@ func Bar(x int) int {
 		t.Fatal(err)
 	}
 	if got := plan3.Packages["example.com/tiademo/pkg/c"].Mode; got != "all" {
-		t.Fatalf("mutation 3 (non-import asset): expected all, got %q", got)
+		t.Fatalf("mutation 3 (deps.assets glob): expected all, got %q", got)
 	}
 
 	// Mutation 4: .go file inside pkg/c/testdata/ must widen pkg/c to mode: "all".
@@ -546,12 +517,11 @@ func Bar(x int) int {
 
 	plan4Path := filepath.Join(t.TempDir(), "plan4.json")
 	if err := generatePlan(context.Background(), planOptions{
-		indexPath:  idxPath,
-		configPath: cfgPath,
-		baseRef:    baseSHA,
-		headRef:    "HEAD",
-		outPath:    plan4Path,
-		mode:       "impact",
+		indexPath: idxPath,
+		baseRef:   baseSHA,
+		headRef:   "HEAD",
+		outPath:   plan4Path,
+		mode:      "impact",
 	}, []string{"./..."}); err != nil {
 		t.Fatalf("generatePlan mutation 4: %v", err)
 	}
@@ -571,12 +541,11 @@ func Bar(x int) int {
 
 	plan5Path := filepath.Join(t.TempDir(), "plan5.json")
 	if err := generatePlan(context.Background(), planOptions{
-		indexPath:  idxPath,
-		configPath: cfgPath,
-		baseRef:    baseSHA,
-		headRef:    "HEAD",
-		outPath:    plan5Path,
-		mode:       "impact",
+		indexPath: idxPath,
+		baseRef:   baseSHA,
+		headRef:   "HEAD",
+		outPath:   plan5Path,
+		mode:      "impact",
 	}, []string{"./..."}); err != nil {
 		t.Fatalf("generatePlan mutation 5: %v", err)
 	}
@@ -591,12 +560,11 @@ func Bar(x int) int {
 	// Mutation 6: -head pointing to a commit other than current HEAD uses worktree cleanly.
 	plan6Path := filepath.Join(t.TempDir(), "plan6.json")
 	if err := generatePlan(context.Background(), planOptions{
-		indexPath:  idxPath,
-		configPath: cfgPath,
-		baseRef:    baseSHA,
-		headRef:    mutation1SHA,
-		outPath:    plan6Path,
-		mode:       "impact",
+		indexPath: idxPath,
+		baseRef:   baseSHA,
+		headRef:   mutation1SHA,
+		outPath:   plan6Path,
+		mode:      "impact",
 	}, []string{"./..."}); err != nil {
 		t.Fatalf("generatePlan mutation 6 (non-HEAD headRef): %v", err)
 	}
@@ -606,6 +574,13 @@ func Bar(x int) int {
 	}
 	if got := plan6.Packages["example.com/tiademo/pkg/c"]; got.Mode != "select" || !slices.Equal(got.Tests, []string{"TestConditional", "TestFooFlow"}) {
 		t.Fatalf("mutation 6 (non-HEAD headRef): got %+v", got)
+	}
+
+	// check-config must fail loudly when config references a nonexistent package.
+	badCfgPath := filepath.Join(t.TempDir(), "bad.yaml")
+	writeFile(t, badCfgPath, "version: 1\ntests:\n  always_all:\n    - nonexistent/pkg\n")
+	if err := runCheckConfigCmd(context.Background(), []string{"-config", badCfgPath}); err == nil {
+		t.Fatal("check-config unexpectedly succeeded for nonexistent package")
 	}
 }
 
@@ -635,16 +610,6 @@ func FuzzParseTextfmtProfile(f *testing.F) {
 	spans := newASTSpanIndex(root)
 	f.Fuzz(func(t *testing.T, data string) {
 		_, _, _ = parseTextfmtProfile(strings.NewReader(data), "example.com/m", spans)
-	})
-}
-
-func FuzzDecodeConfig(f *testing.F) {
-	f.Add("unindexed_packages:\n  - e2e/core\n")
-	f.Add(`{"doc_only_prefixes":["docs/"]}`)
-	f.Add("unknown_field: 123\n")
-	f.Add("")
-	f.Fuzz(func(t *testing.T, data string) {
-		_, _ = decodeConfigBytes([]byte(data))
 	})
 }
 

@@ -244,3 +244,89 @@ func TestBeta(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigAutoDiscoveryNoSplitAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("go.mod", "module example.com/cfgdemo\n\ngo 1.25\n")
+	write(".github/testtools.yaml", `version: 1
+tests:
+  no_split:
+    - pkg/...
+  part: 1ms
+`)
+	// Package has 4 tests whose cold cost is 4*300ms = 1.2s >> 1ms,
+	// so without tests.no_split it would split into 4 parts; with tests.no_split it stays 1 part.
+	write("pkg/sub/s_test.go", `package sub
+
+import "testing"
+
+func TestOne(t *testing.T)   {}
+func TestTwo(t *testing.T)   {}
+func TestThree(t *testing.T) {}
+func TestFour(t *testing.T)  {}
+`)
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. Auto-discovered .github/testtools.yaml applies tests.no_split -> 1 part.
+	sum1 := filepath.Join(t.TempDir(), "sum1.md")
+	ok, err := run(context.Background(), options{
+		jobs:    2,
+		part:    8 * time.Second,
+		count:   1,
+		timeout: time.Minute,
+		noCache: true,
+		summary: sum1,
+	}, []string{"./..."})
+	if err != nil || !ok {
+		t.Fatalf("run(auto-config): ok=%v err=%v", ok, err)
+	}
+	data1, err := os.ReadFile(sum1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data1), "1 packages in 1 parts") {
+		t.Fatalf("expected tests.no_split to keep pkg/sub in 1 part, got summary:\n%s", data1)
+	}
+
+	// 2. -no-config ignores tests.no_split, so -part=1ms splits into 4 parts.
+	sum2 := filepath.Join(t.TempDir(), "sum2.md")
+	ok, err = run(context.Background(), options{
+		jobs:     2,
+		part:     time.Millisecond,
+		partSet:  true,
+		count:    1,
+		timeout:  time.Minute,
+		noCache:  true,
+		noConfig: true,
+		summary:  sum2,
+	}, []string{"./..."})
+	if err != nil || !ok {
+		t.Fatalf("run(-no-config): ok=%v err=%v", ok, err)
+	}
+	data2, err := os.ReadFile(sum2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data2), "1 packages in 4 parts") {
+		t.Fatalf("expected -no-config with -part=1ms to split into 4 parts, got summary:\n%s", data2)
+	}
+}

@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/ggstaxx/tools/main/schemas/testtools.schema.json",
+  "title": "ggstaxx/tools repository configuration",
+  "description": "Shared YAML/JSON configuration (version 1) for testfast and testimpact.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Configuration schema version (defaults to 1 if omitted)."
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Repository-relative file classification rules using glob patterns (** supported).",
+      "properties": {
+        "global": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Globs that force a full test run when changed (in addition to go.mod, go.sum, go.work, go.work.sum, and the config file itself)."
+        },
+        "ignore": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Non-Go file globs that do not trigger fallback unless matched by deps.assets or //go:embed."
+        },
+        "default_ignore": {
+          "type": "boolean",
+          "default": true,
+          "description": "Merge built-in documentation ignore defaults (README.md, CHANGELOG.md, LICENSE, SECURITY.md, AGENTS.md) with files.ignore."
+        }
+      }
+    },
+    "deps": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Implicit dependencies not visible in Go's static import graph.",
+      "properties": {
+        "binaries": {
+          "type": "object",
+          "description": "Map of external Go binary package spec to consuming test package patterns (supports '...' wildcards).",
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          }
+        },
+        "assets": {
+          "type": "array",
+          "description": "Non-Go files read directly from disk in tests mapped to their consuming package patterns.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["match", "packages"],
+            "properties": {
+              "match": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Repository-relative glob patterns (** supported)."
+              },
+              "packages": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Consuming Go package specs (exact, '.', or trailing '...')."
+              }
+            }
+          }
+        }
+      }
+    },
+    "tests": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Shared testimpact indexing/uncertainty and testfast execution policies.",
+      "properties": {
+        "always_all": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Package patterns excluded from TIA indexing and always executed in full (supports '.' and trailing '...')."
+        },
+        "uncertain": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Go regular expressions matching non-deterministic/randomized test names (Fuzz* is always uncertain)."
+        },
+        "default_uncertain": {
+          "type": "boolean",
+          "default": true,
+          "description": "Merge built-in uncertain test defaults (['Homun']) with tests.uncertain."
+        },
+        "no_split": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Package patterns that testfast keeps in a single OS process (supports '.' and trailing '...')."
+        },
+        "part": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Default testfast target duration per process partition (Go duration syntax, e.g. '8s'). Overridden by CLI -part."
+        },
+        "strict_wait": {
+          "type": "boolean",
+          "description": "Default testfast -strict-wait behavior. Overridden by CLI -strict-wait."
+        }
+      }
+    }
+  }
+}

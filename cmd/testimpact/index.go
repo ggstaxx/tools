@@ -18,12 +18,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
 type indexOptions struct {
 	outPath        string
 	configPath     string
+	noConfig       bool
 	shard          string
 	jobs           int
 	maxCohortTests int
@@ -65,7 +67,8 @@ func runIndexCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("index", flag.ContinueOnError)
 	var o indexOptions
 	fs.StringVar(&o.outPath, "out", "tia-index.json.gz", "output path for gzipped JSON index")
-	fs.StringVar(&o.configPath, "config", "", "optional repository config path (.yaml, .yml, or .json)")
+	fs.StringVar(&o.configPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
+	fs.BoolVar(&o.noConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
 	fs.StringVar(&o.shard, "shard", "all", "shard label recorded in index metadata")
 	fs.IntVar(&o.jobs, "j", max(runtime.NumCPU()/2, 2), "concurrent cohort processes")
 	fs.IntVar(&o.maxCohortTests, "max-cohort-tests", defaultMaxCohortTests, "maximum tests per deterministic cohort")
@@ -90,7 +93,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	if err != nil {
 		return fmt.Errorf("resolve repo root: %w", err)
 	}
-	cfg, err := loadConfig(o.configPath, repoRoot)
+	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig)
 	if err != nil {
 		return err
 	}
@@ -133,7 +136,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	var toBuild []*builtPkg
 
 	for _, lp := range pkgs {
-		if cfg.isUnindexedPackage(lp.ImportPath, modPath) {
+		if cfg.IsAlwaysAllPackage(lp.ImportPath, modPath) {
 			unindexedPkgs = append(unindexedPkgs, lp.ImportPath)
 			continue
 		}
@@ -228,6 +231,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	idx := &Index{
 		SchemaVersion:     planfmt.SchemaVersion,
 		BuildIdentity:     ident,
+		ConfigDigest:      cfg.IndexDigest(modPath),
 		BaseCommit:        baseCommit,
 		GeneratedAt:       time.Now().UTC().Format(time.RFC3339),
 		Shards:            []string{o.shard},
@@ -289,7 +293,7 @@ func buildCoveredBinary(ctx context.Context, repoRoot string, o indexOptions, bp
 
 var cohortResultLine = regexp.MustCompile(`^(\s*)--- (PASS|FAIL|SKIP): ([^\s/]\S*) \((\d+\.\d+)s\)`)
 
-func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin string, cfg *Config, o indexOptions, spans *astSpanIndex, job cohortJob) cohortResult {
+func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin string, cfg *config.Config, o indexOptions, spans *astSpanIndex, job cohortJob) cohortResult {
 	covDir := filepath.Join(workDir, fmt.Sprintf("cov_%05d", job.cohortID))
 	if err := os.MkdirAll(covDir, 0o755); err != nil {
 		return cohortResult{err: err}
@@ -382,7 +386,7 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 		uncertainReasons = append(uncertainReasons, "contains skipped test or subtest")
 	}
 	for _, tname := range job.spec.Tests {
-		if cfg.isUncertainTestName(tname) {
+		if cfg.IsUncertainTestName(tname) {
 			uncertainReasons = append(uncertainReasons, "contains fuzz or non-deterministic test")
 			break
 		}

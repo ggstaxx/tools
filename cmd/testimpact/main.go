@@ -3,10 +3,11 @@
 //
 // Subcommands:
 //
-//	testimpact index  [flags] [packages...]  collect cohort coverage into a gzipped JSON index
-//	testimpact merge  [flags] shard1 ...     merge disjoint shard indexes
-//	testimpact plan   [flags] [packages...]  generate a testfast plan.json from base..head
-//	testimpact shadow [flags]                evaluate missed failures against testfast -events
+//	testimpact index        [flags] [packages...]  collect cohort coverage into a gzipped JSON index
+//	testimpact merge        [flags] shard1 ...     merge disjoint shard indexes
+//	testimpact plan         [flags] [packages...]  generate a testfast plan.json from base..head
+//	testimpact shadow       [flags]                evaluate missed failures against testfast -events
+//	testimpact check-config [flags]                validate config globs, regexps, and package patterns
 package main
 
 import (
@@ -38,6 +39,8 @@ func main() {
 		err = runPlanCmd(ctx, os.Args[2:])
 	case "shadow":
 		err = runShadowCmd(os.Args[2:])
+	case "check-config":
+		err = runCheckConfigCmd(ctx, os.Args[2:])
 	case "version", "-version", "--version":
 		fmt.Printf("testimpact %s\n", version)
 		return
@@ -56,5 +59,5 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: testimpact <index|merge|plan|shadow|version> [flags] [args...]")
+	fmt.Fprintln(os.Stderr, "usage: testimpact <index|merge|plan|shadow|check-config|version> [flags] [args...]")
 }

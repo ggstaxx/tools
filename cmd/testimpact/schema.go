@@ -77,6 +77,7 @@ type Cohort struct {
 type Index struct {
 	SchemaVersion     int                 `json:"schema_version"`
 	BuildIdentity     BuildIdentity       `json:"build_identity"`
+	ConfigDigest      string              `json:"config_digest,omitempty"`
 	BaseCommit        string              `json:"base_commit"`
 	GeneratedAt       string              `json:"generated_at"`
 	Shards            []string            `json:"shards,omitempty"`

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ggstaxx/tools/internal/config"
 )
 
 // FileChange represents one entry from `git diff -z --name-status --no-renames`.
@@ -556,7 +558,7 @@ type pkgGraph struct {
 	embedOwner map[string]map[string]struct{}
 }
 
-func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *Config) (*pkgGraph, error) {
+func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *config.Config) (*pkgGraph, error) {
 	args := []string{
 		"list",
 		"-json=ImportPath,Dir,TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports,EmbedFiles,TestEmbedFiles,XTestEmbedFiles",
@@ -582,8 +584,8 @@ func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *Config) (
 	g := buildPkgGraph(modPath, nodes)
 
 	if cfg != nil {
-		for _, ec := range cfg.ExecutableConsumers {
-			binPkg := resolvePkgSpec(modPath, ec.Binary)
+		for _, bc := range cfg.BinaryConsumers() {
+			binPkg := config.ResolvePkgSpec(modPath, bc.Binary)
 			if g.nodes[binPkg] != nil {
 				continue
 			}
@@ -614,6 +616,18 @@ func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *Config) (
 		}
 	}
 	return g, nil
+}
+
+func (g *pkgGraph) knownPackages() []string {
+	if g == nil {
+		return nil
+	}
+	out := make([]string, 0, len(g.nodes))
+	for p := range g.nodes {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func buildPkgGraph(modPath string, nodes []pkgGraphNode) *pkgGraph {
