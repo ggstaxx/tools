@@ -1,0 +1,350 @@
+package main
+
+import (
+	"context"
+	"maps"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/planfmt"
+)
+
+type demoRepo struct {
+	t     *testing.T
+	dir   string
+	base  string
+	index string
+}
+
+// newDemoRepo commits files, enters the repository, and indexes patterns.
+func newDemoRepo(t *testing.T, files map[string]string, patterns ...string) *demoRepo {
+	t.Helper()
+	r := &demoRepo{t: t, dir: t.TempDir(), index: filepath.Join(t.TempDir(), "index.json.gz")}
+	r.git("init", "-q", "-b", "main")
+	r.git("config", "user.email", "test@example.com")
+	r.git("config", "user.name", "Test")
+	r.write(files)
+	r.commit()
+	r.base = r.git("rev-parse", "HEAD")
+	t.Chdir(r.dir)
+	if len(patterns) == 0 {
+		patterns = []string{"./..."}
+	}
+	if err := buildIndex(context.Background(), indexOptions{
+		outPath: r.index, shard: "all", jobs: 4, maxCohortTests: 10, timeout: time.Minute, coverPkg: "./...",
+	}, patterns); err != nil {
+		t.Fatalf("buildIndex: %v", err)
+	}
+	return r
+}
+
+func (r *demoRepo) git(args ...string) string {
+	r.t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = r.dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		r.t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (r *demoRepo) write(files map[string]string) {
+	r.t.Helper()
+	for name, content := range files {
+		writeFile(r.t, filepath.Join(r.dir, name), content)
+	}
+}
+
+func (r *demoRepo) commit() {
+	r.t.Helper()
+	r.git("add", "-A")
+	r.git("commit", "-q", "-m", "change")
+}
+
+func (r *demoRepo) reset() {
+	r.t.Helper()
+	r.git("reset", "-q", "--hard", r.base)
+	r.git("clean", "-qfd")
+}
+
+func (r *demoRepo) plan(edit func(*planOptions)) *planfmt.Plan {
+	r.t.Helper()
+	o := planOptions{indexPath: r.index, baseRef: r.base, headRef: "HEAD", outPath: filepath.Join(r.t.TempDir(), "plan.json"), mode: "impact"}
+	if edit != nil {
+		edit(&o)
+	}
+	if err := generatePlan(context.Background(), o, []string{"./..."}); err != nil {
+		r.t.Fatalf("generatePlan: %v", err)
+	}
+	p, err := planfmt.ReadPlan(o.outPath)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return p
+}
+
+// modes renders a plan as "pkg=mode" with the module prefix trimmed.
+func modes(p *planfmt.Plan) string {
+	if p.Mode == "full" {
+		return "full"
+	}
+	var out []string
+	for _, pkg := range slices.Sorted(maps.Keys(p.Packages)) {
+		pp := p.Packages[pkg]
+		s := strings.TrimPrefix(pkg, "ex.test/m/") + "=" + pp.Mode
+		if pp.Mode == "select" {
+			s += ":" + strings.Join(pp.Tests, "+")
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, " ")
+}
+
+const childTest = `package child
+
+import (
+	"os"
+	"os/exec"
+	"testing"
+
+	"ex.test/m/lib"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("DEMO_CHILD") == "1" {
+		if lib.F() != 1 {
+			os.Exit(3)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestChild(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "DEMO_CHILD=1")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+}
+`
+
+const (
+	demoGoMod = "module ex.test/m\n\ngo 1.25\n\nrequire (\n\tex.test/dep v0.0.0\n\tex.test/nested v0.0.0\n)\n\nreplace (\n\tex.test/dep => ./third/dep1\n\tex.test/nested => ./nested\n)\n"
+	demoLib   = "package lib\n\nimport \"strings\"\n\n// T is documented.\ntype T struct{ X int }\n\nfunc F() int {\n\treturn 1\n}\n\nfunc G() string {\n\treturn strings.ToUpper(\"g\")\n}\n"
+	demoOther = "package lib\n\nfunc H() int {\n\treturn 3\n}\n"
+	demoUse   = "package use\n\nimport (\n\t\"testing\"\n\n\t\"ex.test/m/lib\"\n)\n\nfunc TestF(t *testing.T) {\n\tif lib.F() != 1 {\n\t\tt.Fatal(\"F\")\n\t}\n}\n"
+	demoUse2  = "package use\n\nimport (\n\t\"testing\"\n\n\t\"ex.test/m/lib\"\n)\n\nfunc TestGH(t *testing.T) {\n\tif lib.G() != \"G\" || lib.H() != 3 {\n\t\tt.Fatal(\"GH\")\n\t}\n}\n"
+)
+
+func demoFiles() map[string]string {
+	onValue := func(pkg, imp string) string {
+		return "package " + pkg + "\n\nimport (\n\t\"testing\"\n\n\tx \"" + imp + "\"\n)\n\nfunc TestV(t *testing.T) {\n\tif x.V() != 1 {\n\t\tt.Fatal(\"V\")\n\t}\n}\n"
+	}
+	value := func(pkg string) string { return "package " + pkg + "\n\nfunc V() int {\n\treturn 1\n}\n" }
+	return map[string]string{
+		"go.mod":              demoGoMod,
+		"lib/lib.go":          demoLib,
+		"lib/other.go":        demoOther,
+		"use/f_test.go":       demoUse,
+		"use/gh_test.go":      demoUse2,
+		"child/child_test.go": childTest,
+		"usedep/d_test.go":    onValue("usedep", "ex.test/dep"),
+		"usenest/n_test.go":   onValue("usenest", "ex.test/nested/v"),
+		"nested/go.mod":       "module ex.test/nested\n\ngo 1.25\n",
+		"nested/v/v.go":       value("v"),
+		"nested/unused/u.go":  value("unused"),
+		"third/dep1/go.mod":   "module ex.test/dep\n\ngo 1.25\n",
+		"third/dep1/dep.go":   value("dep"),
+		"third/dep2/go.mod":   "module ex.test/dep\n\ngo 1.25\n",
+		"third/dep2/dep.go":   value("dep"),
+	}
+}
+
+// TestPlanEditScenarios checks what one edit selects, against a shared index.
+func TestPlanEditScenarios(t *testing.T) {
+	r := newDemoRepo(t, demoFiles())
+	const untouched = "child=build_only use=build_only usedep=build_only usenest=build_only"
+	const libWide = "child=all use=all usedep=build_only usenest=build_only"
+
+	replaced := func(file, from, to string) map[string]string {
+		src := demoFiles()[file]
+		if !strings.Contains(src, from) {
+			t.Fatalf("%s does not contain %q", file, from)
+		}
+		return map[string]string{file: strings.Replace(src, from, to, 1)}
+	}
+	for _, tc := range []struct {
+		name  string
+		edit  map[string]string
+		want  string
+		cause string
+	}{
+		{"body edit reaches in-process and child process users", replaced("lib/lib.go", "return 1", "return 2"),
+			"child=select:TestChild use=select:TestF usedep=build_only usenest=build_only", ""},
+		{"doc comment", replaced("lib/lib.go", "T is documented", "T is well documented"), untouched, ""},
+		{"comment in body", replaced("lib/lib.go", "\treturn 1", "\t// one\n\n\treturn 1"), untouched, ""},
+		{"new helper", map[string]string{"lib/lib.go": demoLib + "\nfunc helper() int { return 1 }\n"}, untouched, ""},
+		{"new helper shadowing a predeclared name", map[string]string{"lib/lib.go": demoLib + "\nfunc min(a, b int) int { return a }\n"}, libWide, "added: min"},
+		{"new method", map[string]string{"lib/lib.go": demoLib + "\nfunc (T) String() string { return \"\" }\n"}, libWide, "added: String"},
+		{"function moved with a new body", map[string]string{
+			"lib/lib.go":   strings.Replace(demoLib, "func F() int {\n\treturn 1\n}\n\n", "", 1),
+			"lib/other.go": demoOther + "\nfunc F() int {\n\treturn 2\n}\n",
+		}, libWide, "moved to another file: F"},
+		{"import already linked", map[string]string{"lib/other.go": "package lib\n\nimport \"strings\"\n\nfunc H() int {\n\treturn len(strings.Repeat(\"x\", 3))\n}\n"},
+			"child=build_only use=select:TestGH usedep=build_only usenest=build_only", ""},
+		{"import newly linked", map[string]string{"lib/other.go": "package lib\n\nimport \"net/url\"\n\nfunc H() int {\n\treturn len(url.PathEscape(\"abc\"))\n}\n"},
+			libWide, "newly links net/url"},
+		{"import name rebound", replaced("lib/lib.go", `import "strings"`, `import strings "ex.test/m/lib/fake"`), libWide, "strings now means"},
+		{"nested module package in use", replaced("nested/v/v.go", "return 1", "return 2"),
+			"child=build_only use=build_only usedep=build_only usenest=all", "outside this module"},
+		{"nested module package not in use", replaced("nested/unused/u.go", "return 1", "return 2"), untouched, ""},
+		{"dependency version", replaced("go.mod", "third/dep1", "third/dep2"),
+			"child=build_only use=build_only usedep=all usenest=build_only", "module dependency changed"},
+		{"language version", replaced("go.mod", "go 1.25", "go 1.26"), "full", "more than module requirements"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r.t = t
+			r.reset()
+			if tc.name == "import name rebound" {
+				tc.edit["lib/fake/fake.go"] = "package strings\n\nfunc ToUpper(string) string { return \"X\" }\n"
+			}
+			r.write(tc.edit)
+			r.commit()
+			p := r.plan(nil)
+			if got := modes(p); got != tc.want {
+				t.Fatalf("got  %s\nwant %s\nplan %+v", got, tc.want, p)
+			}
+			if tc.cause != "" && !strings.Contains(p.FallbackReason, tc.cause) &&
+				!slices.ContainsFunc(p.WideningCauses, func(w planfmt.WideningCause) bool { return strings.Contains(w.Reason, tc.cause) }) {
+				t.Fatalf("no cause mentions %q: %q %+v", tc.cause, p.FallbackReason, p.WideningCauses)
+			}
+		})
+	}
+
+	t.Run("worktree", func(t *testing.T) {
+		r.t = t
+		r.reset()
+		r.write(replaced("lib/lib.go", "return 1", "return 2"))
+		if got := modes(r.plan(nil)); got != untouched {
+			t.Fatalf("a commit plan must not see uncommitted edits: %s", got)
+		}
+		objects := r.git("count-objects")
+		inRepo := func(o *planOptions) { o.worktree = true; o.outPath = filepath.Join(r.dir, "plan.json") }
+		p := r.plan(inRepo)
+		if got := modes(p); got != "child=select:TestChild use=select:TestF usedep=build_only usenest=build_only" {
+			t.Fatalf("uncommitted edit: %s (%s)", got, p.FallbackReason)
+		}
+		if p.WorktreeTree == "" || !slices.Equal(p.WorktreeExclude, []string{"plan.json"}) {
+			t.Fatalf("unexpected worktree identity: %q %v", p.WorktreeTree, p.WorktreeExclude)
+		}
+		// The plan file itself must not count as a change the second time.
+		if again := r.plan(inRepo); again.WorktreeTree != p.WorktreeTree || again.Mode != "impact" {
+			t.Fatalf("replanning is not stable: %+v", again)
+		}
+		r.write(map[string]string{"lib/new.go": "package lib\n\nvar N = 1\n"})
+		if got := modes(r.plan(inRepo)); got != libWide {
+			t.Fatalf("untracked file: %s", got)
+		}
+		if after := r.git("count-objects"); after != objects {
+			t.Fatalf("planning wrote to the repository: %s -> %s", objects, after)
+		}
+	})
+
+	t.Run("incremental index keeps packages a dependency bump cannot reach", func(t *testing.T) {
+		r.t = t
+		r.reset()
+		r.write(replaced("go.mod", "third/dep1", "third/dep2"))
+		r.commit()
+		prev, err := readIndexGzip(r.index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := filepath.EvalSymlinks(r.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reuse := preparePrevReuse(context.Background(), indexOptions{prevPath: r.index, coverPkg: "./..."},
+			root, root, "", "ex.test/m", r.git("rev-parse", "HEAD"), prev.BuildIdentity, config.Default(), prev.ConfigDigest)
+		if !reuse.reusable {
+			t.Fatalf("index not reusable: %s", reuse.invalidationNote)
+		}
+		if got := slices.Sorted(maps.Keys(reuse.dirtyPkgs)); !slices.Equal(got, []string{"ex.test/m/usedep"}) {
+			t.Fatalf("dirty packages = %v", got)
+		}
+	})
+}
+
+func TestPlanRunsPackagesMissingFromIndex(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{
+		"go.mod":         "module ex.test/m\n\ngo 1.25\n",
+		"lib/lib.go":     demoLib,
+		"lib/other.go":   demoOther,
+		"use/f_test.go":  demoUse,
+		"late/f_test.go": strings.Replace(demoUse, "package use", "package late", 1),
+		// No statement to cover, and output that hides an unmarked result line.
+		"plain/p_test.go": "package plain\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nfunc TestPlain(t *testing.T) {\n\tfmt.Print(\"no newline\")\n}\n",
+	}, "./use", "./plain")
+	r.write(map[string]string{"lib/lib.go": strings.Replace(demoLib, "return 1", "return 2", 1)})
+	r.commit()
+	if got := modes(r.plan(nil)); got != "late=all plain=build_only use=select:TestF" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+func TestClassifyFunctionSetChanges(t *testing.T) {
+	t.Parallel()
+	const prod = "package p\n\nfunc A() int { return 1 }\n\nfunc B() {}\n"
+	const cgo = "package p\n\n// static int one(void) { return 1; }\nimport \"C\"\n\nfunc A() int { return int(C.one()) }\n"
+	const test = "package p\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n"
+
+	res := classifyGoFileChange([]byte(prod), []byte("package p\n\nfunc A() int { return 1 }\n\nfunc C() {}\n"), "p.go")
+	if !res.Isolated || !slices.Equal(res.AddedFuncs, []string{"C"}) || !slices.Equal(res.RemovedFuncs, []string{"B"}) || len(res.ChangedFuncs) != 0 {
+		t.Fatalf("rename of a function: %+v", res)
+	}
+	res = classifyGoFileChange([]byte(test), []byte(test+"\nfunc helper() {}\n"), "p_test.go")
+	if !res.Isolated || !slices.Equal(res.AddedFuncs, []string{"helper"}) {
+		t.Fatalf("added test helper: %+v", res)
+	}
+	for name, c := range map[string][3]string{
+		"cgo preamble":     {cgo, strings.Replace(cgo, "return 1;", "return 2;", 1), "p.go"},
+		"signature":        {prod, strings.Replace(prod, "A() int", "A() int64", 1), "p.go"},
+		"bodyless":         {prod, prod + "\nfunc D()\n", "p.go"},
+		"TestMain added":   {test, test + "\nfunc TestMain(m *testing.M) {}\n", "p_test.go"},
+		"helper shadowing": {test, test + "\nfunc len(string) int { return 0 }\n", "p_test.go"},
+	} {
+		if res := classifyGoFileChange([]byte(c[0]), []byte(c[1]), c[2]); res.Isolated {
+			t.Errorf("%s: must not be isolated: %+v", name, res)
+		}
+	}
+}
+
+func TestCheckExpectedShards(t *testing.T) {
+	t.Parallel()
+	if err := checkExpectedShards([]string{"a", "b"}, "a, b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkExpectedShards([]string{"a"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkExpectedShards([]string{"a"}, "a,b,c"); err == nil || !strings.Contains(err.Error(), "b, c") {
+		t.Fatalf("missing shards not reported: %v", err)
+	}
+}
+
+func TestConflictingSum(t *testing.T) {
+	t.Parallel()
+	base := "a v1 h1:x\na v1/go.mod h1:y\n"
+	if got := conflictingSum([]byte(base), []byte("a v2 h1:z\n"+base)); got != "" {
+		t.Fatalf("added line reported as conflict: %s", got)
+	}
+	if got := conflictingSum([]byte(base), []byte("a v1 h1:other\n")); got != "a v1" {
+		t.Fatalf("changed hash not reported: %q", got)
+	}
+}

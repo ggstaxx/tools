@@ -36,6 +36,44 @@ jobs:
           go test -fuzz=FuzzParseNameStatusZ -fuzztime=5s ./cmd/testimpact
           go test -fuzz=FuzzParseTextfmtProfile -fuzztime=5s ./cmd/testimpact
 
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go test -count=1 ./...
+
+  # Runs this repository's tests with its own tools and checks that the impact
+  # plan would have caught every failure.
+  dogfood:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build tools from this commit
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -o "$RUNNER_TEMP/bin/" ./cmd/...
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Index the parent commit
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+          cd "$RUNNER_TEMP/base"
+          testimpact index -out "$RUNNER_TEMP/index.json.gz"
+      - name: Plan
+        run: testimpact plan -mode shadow -index "$RUNNER_TEMP/index.json.gz" -base HEAD^1 -out "$RUNNER_TEMP/plan.json" -summary "$GITHUB_STEP_SUMMARY"
+      - name: Test
+        run: testfast -plan "$RUNNER_TEMP/plan.json" -events "$RUNNER_TEMP/events.jsonl" -gha-annotations -summary "$GITHUB_STEP_SUMMARY"
+      - name: Compare plan with results
+        if: ${{ !cancelled() }}
+        run: testimpact shadow -plan "$RUNNER_TEMP/plan.json" -events "$RUNNER_TEMP/events.jsonl" -summary "$GITHUB_STEP_SUMMARY" -fail-on-miss
+
   action-smoke:
     runs-on: ubuntu-24.04
     steps:

@@ -1,0 +1,236 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// depGraph is the full build graph of one checkout: module packages plus every
+// standard library and external package their builds and tests link. It is
+// slower to load than pkgGraph and answers questions pkgGraph cannot: which
+// module version provides a package, and what a package already links.
+type depGraph struct {
+	pkgs map[string]*depNode
+	rev  map[string]map[string]struct{} // package -> packages whose build or tests import it
+}
+
+type depNode struct {
+	name     string
+	module   string // identity of the providing module version; "" for std, mainModule for the main module
+	relDir   string // slash path below the checkout root; "" when outside it
+	standard bool
+	imports  []string // non-test imports
+}
+
+const mainModule = "main"
+
+type listedModule struct {
+	Path    string
+	Version string
+	Sum     string
+	Main    bool
+	Replace *struct {
+		Path    string
+		Version string
+	}
+}
+
+func (m *listedModule) identity() string {
+	if m == nil {
+		return ""
+	}
+	if m.Main {
+		return mainModule
+	}
+	id := m.Path + "@" + m.Version
+	if m.Replace != nil {
+		id += " => " + m.Replace.Path
+		if m.Replace.Version != "" {
+			id += "@" + m.Replace.Version
+		}
+	}
+	if m.Sum != "" {
+		id += " " + m.Sum
+	}
+	return id
+}
+
+// loadDepGraph lists the dependency closure of ./... (plus extraPkgs) in
+// modDir. root is the checkout root that relDir values are relative to.
+func loadDepGraph(ctx context.Context, root, modDir, tags string, extraPkgs []string) (*depGraph, error) {
+	args := []string{"list", "-deps", "-test", "-json=ImportPath,Name,Dir,Standard,ForTest,Module,Imports"}
+	if tags != "" {
+		args = append(args, "-tags", tags)
+	}
+	args = append(args, "./...")
+	args = append(args, extraPkgs...)
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Dir = modDir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go list -deps: %w (%s)", err, tailString(strings.TrimSpace(stderr.String()), 500))
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	g := &depGraph{pkgs: make(map[string]*depNode), rev: make(map[string]map[string]struct{})}
+	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
+		var p struct {
+			ImportPath, Name, Dir, ForTest string
+			Standard                       bool
+			Module                         *listedModule
+			Imports                        []string
+		}
+		if err := dec.Decode(&p); err != nil {
+			return nil, err
+		}
+		for i, imp := range p.Imports {
+			p.Imports[i] = stripTestVariant(imp)
+		}
+		// A test variant ("p [q.test]", "q_test [q.test]") only exists to
+		// test q, so q's tests are what depends on its imports.
+		importer := p.ImportPath
+		if p.ForTest != "" {
+			importer = p.ForTest
+		} else {
+			n := &depNode{name: p.Name, module: p.Module.identity(), standard: p.Standard, imports: p.Imports}
+			if dir, err := filepath.EvalSymlinks(p.Dir); err == nil {
+				if rel, err := filepath.Rel(root, dir); err == nil && filepath.IsLocal(rel) {
+					n.relDir = filepath.ToSlash(rel)
+				}
+			}
+			g.pkgs[p.ImportPath] = n
+		}
+		for _, imp := range p.Imports {
+			if imp == importer {
+				continue
+			}
+			m := g.rev[imp]
+			if m == nil {
+				m = make(map[string]struct{})
+				g.rev[imp] = m
+			}
+			m[importer] = struct{}{}
+		}
+	}
+	return g, nil
+}
+
+func stripTestVariant(importPath string) string {
+	p, _, _ := strings.Cut(importPath, " ")
+	return p
+}
+
+// dependents returns every package whose build or tests reach a seed,
+// including the seeds.
+func (g *depGraph) dependents(seeds []string) map[string]struct{} {
+	visited := make(map[string]struct{}, len(seeds))
+	queue := slices.Clone(seeds)
+	for _, s := range seeds {
+		visited[s] = struct{}{}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for importer := range g.rev[cur] {
+			if _, ok := visited[importer]; !ok {
+				visited[importer] = struct{}{}
+				queue = append(queue, importer)
+			}
+		}
+	}
+	return visited
+}
+
+// links reports whether any program linking pkg also links dep.
+func (g *depGraph) links(pkg, dep string) bool {
+	if g.pkgs[pkg] == nil {
+		return false
+	}
+	visited := map[string]struct{}{pkg: {}}
+	queue := []string{pkg}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		n := g.pkgs[cur]
+		if n == nil {
+			continue
+		}
+		for _, imp := range n.imports {
+			if imp == dep {
+				return true
+			}
+			if _, ok := visited[imp]; !ok {
+				visited[imp] = struct{}{}
+				queue = append(queue, imp)
+			}
+		}
+	}
+	return false
+}
+
+// inDir returns the packages whose source directory is relDir.
+func (g *depGraph) inDir(relDir string) []string {
+	relDir = path.Clean(relDir)
+	var out []string
+	for p, n := range g.pkgs {
+		if n.relDir == relDir {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// changedModulePackages groups the external packages that base and head get
+// from different module versions (or that only one of them links) by a
+// description of the module change.
+func changedModulePackages(base, head *depGraph) map[string][]string {
+	out := make(map[string][]string)
+	shortID := func(id string) string {
+		parts := strings.Fields(id)
+		if len(parts) > 0 && strings.HasPrefix(parts[len(parts)-1], "h1:") {
+			parts = parts[:len(parts)-1]
+		}
+		return strings.Join(parts, " ")
+	}
+	add := func(p, from, to string) {
+		reason := "module dependency changed: "
+		switch {
+		case from == "":
+			reason += "added " + shortID(to)
+		case to == "":
+			reason += "removed " + shortID(from)
+		default:
+			reason += shortID(from) + " -> " + shortID(to)
+		}
+		out[reason] = append(out[reason], p)
+	}
+	for p, b := range base.pkgs {
+		h := head.pkgs[p]
+		if h == nil {
+			if !b.standard && b.module != mainModule {
+				add(p, b.module, "")
+			}
+			continue
+		}
+		if b.module != h.module {
+			add(p, b.module, h.module)
+		}
+	}
+	for p, h := range head.pkgs {
+		if base.pkgs[p] == nil && !h.standard && h.module != mainModule {
+			add(p, "", h.module)
+		}
+	}
+	return out
+}

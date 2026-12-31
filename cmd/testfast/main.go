@@ -37,6 +37,7 @@ import (
 
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 // version is stamped at build time via -ldflags "-X main.version=...".
@@ -240,6 +241,12 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			plan = loaded
 		}
 	}
+	if plan != nil && plan.Mode == "impact" {
+		if reason := planCheckoutMismatch(ctx, repoRoot, plan); reason != "" {
+			fmt.Fprintf(os.Stderr, "testfast: plan %s does not describe this checkout (%s); failing open to full run\n", o.planPath, reason)
+			plan = nil
+		}
+	}
 	hasImpactPlan := plan != nil && plan.Mode == "impact"
 	topRunExpr, subSuffix := splitRunFilter(o.run)
 
@@ -300,14 +307,14 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 					failedSet[p.ImportPath] = struct{}{}
 					fmt.Printf("%s\nFAIL\t%s: %v\n", out, p.ImportPath, execErr)
 					if o.ghaAnnotations {
-						emitFailureAnnotations(p.ImportPath, events, execErr)
+						emitFailureAnnotations(repoRoot, p.pkg, events, execErr)
 					}
 					triggerFailFast()
 				}
 				for _, fl := range flakies {
 					flakySet[fl] = struct{}{}
 					if o.ghaAnnotations {
-						emitGHAAnnotation("warning", fmt.Sprintf("FLAKY %s %s", fl.pkg, fl.test), "passed after retry")
+						emitGHAAnnotation("warning", "", 0, fmt.Sprintf("FLAKY %s %s", fl.pkg, fl.test), "passed after retry")
 					}
 				}
 				allEvents = append(allEvents, events...)
@@ -341,7 +348,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			})
 			fmt.Printf("FAIL\t%s [build failed]\n%v\n", p.ImportPath, err)
 			if o.ghaAnnotations {
-				emitGHAAnnotation("error", "Build failed: "+p.ImportPath, firstLine(err.Error()))
+				emitGHAAnnotation("error", "", 0, "Build failed: "+p.ImportPath, err.Error())
 			}
 			triggerFailFast()
 			mu.Unlock()
@@ -467,106 +474,147 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	return ok, nil
 }
 
+// executePartWithRetry runs p and, when it fails, reruns what is not settled:
+// tests that failed plus tests a crash, timeout, or early exit kept from
+// reporting a result. A part only passes once every one of its tests has.
 func executePartWithRetry(ctx context.Context, p part, o options) (map[string]time.Duration, []planfmt.TestEvent, string, []flakyRecord, error) {
 	times, events, out, err := p.exec(ctx, o)
 	if err == nil || o.retry <= 0 || ctx.Err() != nil {
 		return times, events, out, nil, err
 	}
 
-	failedTests := failedTopLevelTests(events)
-	baseEvents := make([]planfmt.TestEvent, 0, len(events))
-	failedSet := make(map[string]struct{}, len(failedTests))
-	for _, name := range failedTests {
-		failedSet[name] = struct{}{}
-	}
-	if len(failedTests) > 0 {
-		for _, ev := range events {
-			if _, isFailed := failedSet[ev.Parent]; !isFailed && ev.Status != "panic" && ev.Status != "timeout" && ev.Status != "no_event" {
-				baseEvents = append(baseEvents, ev)
-			}
-		}
-	}
-
-	remaining := failedTests
+	var settled []planfmt.TestEvent
 	var flakies []flakyRecord
-	lastOut := out
-	lastErr := err
-	lastEvents := events
+	failedOnce := map[string]struct{}{}
+	pkgFailure := false // a failure no single test accounts for
+	cur := p
+	attempt := 0
 
-	for attempt := 1; attempt <= o.retry; attempt++ {
-		if ctx.Err() != nil {
-			break
-		}
-		retryPart := p
-		if len(remaining) > 0 {
-			retryPart = part{
-				pkg:       p.pkg,
-				tests:     slices.Clone(remaining),
-				allTests:  false,
-				subSuffix: p.subSuffix,
-			}
-		}
-		rTimes, rEvents, rOut, rErr := retryPart.exec(ctx, o)
-		maps.Copy(times, rTimes)
-		lastOut = rOut
-		lastErr = rErr
-		lastEvents = rEvents
-
-		if rErr == nil {
-			if len(remaining) > 0 {
-				for _, name := range remaining {
-					flakies = append(flakies, flakyRecord{pkg: p.ImportPath, test: name})
-					baseEvents = append(baseEvents, planfmt.TestEvent{
-						Package:    p.ImportPath,
-						Test:       name,
-						Parent:     name,
-						Status:     "flaky",
-						DurationMs: float64(rTimes[name]) / float64(time.Millisecond),
-						Detail:     fmt.Sprintf("passed on retry %d/%d", attempt, o.retry),
-					})
+	// settle records final results, marking tests that failed before as flaky.
+	settle := func(evs []planfmt.TestEvent) {
+		for _, ev := range evs {
+			if _, failed := failedOnce[ev.Test]; failed && ev.Test != "" && ev.Test == ev.Parent {
+				if ev.Status == "pass" {
+					ev.Status = "flaky"
+					ev.Detail = fmt.Sprintf("passed on retry %d/%d", attempt, o.retry)
 				}
-			} else {
-				flakies = append(flakies, flakyRecord{pkg: p.ImportPath, test: "(package)"})
-				for _, ev := range rEvents {
-					baseEvents = append(baseEvents, ev)
-				}
-				baseEvents = append(baseEvents, planfmt.TestEvent{
-					Package: p.ImportPath,
-					Status:  "flaky",
-					Detail:  fmt.Sprintf("passed on retry %d/%d", attempt, o.retry),
-				})
-			}
-			return times, baseEvents, rOut, flakies, nil
-		}
-
-		// Narrow remaining failed tests if some passed on this retry.
-		if len(remaining) > 0 {
-			stillFailed := failedTopLevelTests(rEvents)
-			if len(stillFailed) > 0 {
-				stillSet := make(map[string]struct{}, len(stillFailed))
-				for _, n := range stillFailed {
-					stillSet[n] = struct{}{}
-				}
-				for _, prev := range remaining {
-					if _, still := stillSet[prev]; !still {
-						flakies = append(flakies, flakyRecord{pkg: p.ImportPath, test: prev})
-						baseEvents = append(baseEvents, planfmt.TestEvent{
-							Package:    p.ImportPath,
-							Test:       prev,
-							Parent:     prev,
-							Status:     "flaky",
-							DurationMs: float64(rTimes[prev]) / float64(time.Millisecond),
-							Detail:     fmt.Sprintf("passed on retry %d/%d", attempt, o.retry),
-						})
+				if ev.Status == "flaky" {
+					fl := flakyRecord{pkg: p.ImportPath, test: ev.Test}
+					if !slices.Contains(flakies, fl) {
+						flakies = append(flakies, fl)
 					}
 				}
-				remaining = stillFailed
 			}
+			settled = append(settled, ev)
 		}
 	}
 
-	finalEvents := append(baseEvents, lastEvents...)
-	return times, finalEvents, lastOut, flakies, lastErr
+	for err != nil && attempt < o.retry && ctx.Err() == nil {
+		rerun := unsettledTests(cur.tests, events, o.count)
+		failed := failedTopLevelTests(events)
+		for _, name := range failed {
+			failedOnce[name] = struct{}{}
+		}
+		if len(failed) == 0 {
+			pkgFailure = true
+		}
+		next := part{pkg: p.pkg, tests: rerun, subSuffix: p.subSuffix}
+		if len(rerun) == 0 || len(rerun) == len(cur.tests) || len(next.runRegexp()) > planfmt.MaxRunArgBytes {
+			// Nothing to single out (or too much to name): repeat the same run.
+			next = cur
+		} else {
+			keep := make(map[string]struct{}, len(rerun))
+			for _, name := range rerun {
+				keep[name] = struct{}{}
+			}
+			var done []planfmt.TestEvent
+			for _, ev := range events {
+				if _, again := keep[ev.Parent]; !again && ev.Test != "" {
+					done = append(done, ev)
+				}
+			}
+			settle(done)
+		}
+		attempt++
+		cur = next
+		var rTimes map[string]time.Duration
+		rTimes, events, out, err = cur.exec(ctx, o)
+		maps.Copy(times, rTimes)
+	}
+
+	if err != nil {
+		return times, append(settled, events...), out, flakies, err
+	}
+	settle(events)
+	if pkgFailure || len(flakies) == 0 {
+		flakies = append(flakies, flakyRecord{pkg: p.ImportPath, test: "(package)"})
+		settled = append(settled, planfmt.TestEvent{
+			Package: p.ImportPath,
+			Status:  "flaky",
+			Detail:  fmt.Sprintf("passed on retry %d/%d", attempt, o.retry),
+		})
+	}
+	return times, settled, out, flakies, nil
+}
+
+// unsettledTests returns the tests of planned that failed or reported fewer
+// than count results.
+func unsettledTests(planned []string, events []planfmt.TestEvent, count int) []string {
+	results := make(map[string]int, len(planned))
+	failed := make(map[string]bool)
+	for _, ev := range events {
+		if ev.Test == "" || ev.Test != ev.Parent {
+			continue
+		}
+		results[ev.Test]++
+		if ev.Status == "fail" {
+			failed[ev.Test] = true
+		}
+	}
+	var out []string
+	for _, name := range planned {
+		if failed[name] || results[name] < count {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// planCheckoutMismatch explains why an impact plan does not apply to the
+// current checkout, or returns "" when it does. Plans without a head commit
+// (hand-written ones) cannot be checked and are taken as they are.
+func planCheckoutMismatch(ctx context.Context, repoRoot string, plan *planfmt.Plan) string {
+	if plan.HeadCommit == "" {
+		return ""
+	}
+	git := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = repoRoot
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	head, err := git("rev-parse", "HEAD")
+	if err != nil {
+		return fmt.Sprintf("cannot resolve HEAD: %v", err)
+	}
+	if head != plan.HeadCommit {
+		return fmt.Sprintf("planned for commit %.12s, HEAD is %.12s", plan.HeadCommit, head)
+	}
+	if plan.WorktreeTree != "" {
+		snap, err := worktree.Take(ctx, repoRoot, plan.WorktreeExclude)
+		if err != nil {
+			return fmt.Sprintf("cannot snapshot the working tree: %v", err)
+		}
+		defer snap.Close()
+		if snap.Tree != plan.WorktreeTree {
+			return "the working tree changed since the plan was made"
+		}
+		return ""
+	}
+	if dirty, err := git("status", "--porcelain", "--untracked-files=no"); err == nil && dirty != "" {
+		fmt.Fprintln(os.Stderr, "testfast: warning: uncommitted changes are not covered by this plan; use testimpact plan -worktree to include them")
+	}
+	return ""
 }
 
 func failedTopLevelTests(events []planfmt.TestEvent) []string {
@@ -712,27 +760,58 @@ sendLoop:
 	wg.Wait()
 }
 
-func emitFailureAnnotations(pkg string, events []planfmt.TestEvent, execErr error) {
+func emitFailureAnnotations(repoRoot string, p *pkg, events []planfmt.TestEvent, execErr error) {
 	emitted := false
 	for _, ev := range events {
 		switch ev.Status {
 		case "fail":
 			if ev.Test != "" && ev.Test == ev.Parent {
-				emitGHAAnnotation("error", fmt.Sprintf("FAIL %s %s", pkg, ev.Test), firstLine(cmp.Or(ev.Detail, execErr.Error())))
+				file := annotationFile(repoRoot, p.Dir, ev.File)
+				emitGHAAnnotation("error", file, ev.Line, fmt.Sprintf("FAIL %s %s", p.ImportPath, ev.Test), cmp.Or(ev.Detail, execErr.Error()))
 				emitted = true
 			}
 		case "panic", "timeout", "no_event":
-			emitGHAAnnotation("error", fmt.Sprintf("%s %s", strings.ToUpper(ev.Status), pkg), firstLine(cmp.Or(ev.Detail, execErr.Error())))
+			emitGHAAnnotation("error", "", 0, fmt.Sprintf("%s %s", strings.ToUpper(ev.Status), p.ImportPath), cmp.Or(ev.Detail, execErr.Error()))
 			emitted = true
 		}
 	}
 	if !emitted && execErr != nil {
-		emitGHAAnnotation("error", "FAIL "+pkg, firstLine(execErr.Error()))
+		emitGHAAnnotation("error", "", 0, "FAIL "+p.ImportPath, execErr.Error())
 	}
 }
 
-func emitGHAAnnotation(level, title, msg string) {
-	fmt.Printf("::%s title=%s::%s\n", level, escapeGHAProp(title), escapeGHAMsg(msg))
+// annotationFile turns a file name printed by package testing (a base name)
+// into a repository-relative path, or "" when it is not a file of the package.
+func annotationFile(repoRoot, pkgDir, file string) string {
+	if file == "" {
+		return ""
+	}
+	abs := file
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(pkgDir, filepath.FromSlash(file))
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(repoRoot); err == nil {
+		repoRoot = resolved
+	}
+	rel, err := filepath.Rel(repoRoot, abs)
+	if err != nil || !filepath.IsLocal(rel) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+func emitGHAAnnotation(level, file string, line int, title, msg string) {
+	props := "title=" + escapeGHAProp(title)
+	if file != "" && line > 0 {
+		props = fmt.Sprintf("file=%s,line=%d,%s", escapeGHAProp(file), line, props)
+	}
+	fmt.Printf("::%s %s::%s\n", level, props, escapeGHAMsg(firstLine(msg)))
 }
 
 func escapeGHAMsg(s string) string {
@@ -1030,7 +1109,7 @@ func (p part) runRegexp() string {
 
 func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []planfmt.TestEvent, string, error) {
 	args := []string{
-		"-test.v",
+		planfmt.VerboseFlag,
 		"-test.count", strconv.Itoa(o.count),
 		"-test.timeout", o.timeout.String(),
 		"-test.parallel", strconv.Itoa(max(2*runtime.NumCPU()/o.jobs, 2)),
@@ -1054,7 +1133,7 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 	}
 	outStr := out.String()
 	times, events := planfmt.ParseTestOutput(p.ImportPath, outStr, wall, err)
-	return times, events, outStr, err
+	return times, events, planfmt.DisplayTestOutput(outStr), err
 }
 
 type timingRow struct {

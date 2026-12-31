@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ggstaxx/tools/internal/planfmt"
@@ -13,6 +14,7 @@ import (
 func runMergeCmd(args []string) error {
 	fs := flag.NewFlagSet("merge", flag.ContinueOnError)
 	outPath := fs.String("out", "tia-index.json.gz", "output path for merged gzipped index")
+	expect := fs.String("expect-shards", "", "comma-separated shard names that must all be present")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -34,11 +36,29 @@ func runMergeCmd(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkExpectedShards(merged.Shards, *expect); err != nil {
+		return err
+	}
 	if err := writeIndexGzip(*outPath, merged); err != nil {
 		return fmt.Errorf("write merged index: %w", err)
 	}
 	fmt.Printf("testimpact merge: %d shards -> %d pkgs (%d unindexed), %d cohorts, %d symbols\n",
 		len(shards), len(merged.Packages), len(merged.UnindexedPackages), len(merged.Cohorts), len(merged.Symbols))
+	return nil
+}
+
+// checkExpectedShards fails when a shard of the comma-separated list expect is
+// missing. An empty list accepts anything.
+func checkExpectedShards(got []string, expect string) error {
+	var missing []string
+	for name := range strings.SplitSeq(expect, ",") {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(got, name) {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing shard(s) %s (have %s)", strings.Join(missing, ", "), strings.Join(got, ", "))
+	}
 	return nil
 }
 

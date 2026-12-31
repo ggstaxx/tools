@@ -482,6 +482,16 @@ func (c *Config) IsGlobalInvalidationFile(relPath string) bool {
 	if c.configRelPath != "" && relPath == c.configRelPath {
 		return true
 	}
+	return c.MatchesGlobalRule(relPath)
+}
+
+// MatchesGlobalRule reports whether relPath matches a configured files.global
+// pattern, leaving out the built-in module and config files.
+func (c *Config) MatchesGlobalRule(relPath string) bool {
+	if c == nil {
+		return false
+	}
+	relPath = normalizeRelPath(relPath)
 	for _, g := range c.globalGlobs {
 		if g.Match(relPath) {
 			return true

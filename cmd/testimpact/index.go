@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -129,106 +128,28 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 
 	dirtyPkgs := make(map[string]struct{})
 	if prev.BaseCommit != headCommit {
-		diffCmd := exec.CommandContext(ctx, "git", "diff", "-z", "--name-status", "--no-renames", prev.BaseCommit, headCommit)
-		diffCmd.Dir = repoRoot
-		diffBytes, err := diffCmd.Output()
+		c, err := openComparison(ctx, comparisonOptions{
+			cfg: cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
+			baseRev: prev.BaseCommit, headRev: headCommit, headInPlace: true,
+		})
 		if err != nil {
-			return fail(fmt.Sprintf("git diff failed: %v", err))
+			return fail(err.Error())
 		}
-		changes, err := parseNameStatusZ(diffBytes)
+		defer c.close()
+		cs, err := c.classify(ctx)
 		if err != nil {
-			return fail(fmt.Sprintf("parse diff failed: %v", err))
+			return fail(err.Error())
 		}
-		graph, err := loadPkgGraph(ctx, modRoot, modPath, modRel, o.tags, cfg)
-		if err != nil {
-			return fail(fmt.Sprintf("load HEAD graph: %v", err))
-		}
-		prevGraph, err := loadBasePkgGraphViaWorktree(ctx, repoRoot, prev.BaseCommit, modPath, modRel, o.tags, cfg)
-		if err != nil {
-			return fail(fmt.Sprintf("load prev graph: %v", err))
-		}
-		graph.union(prevGraph)
-		knownPkgs := graph.knownPackages()
-
+		// Symbol keys carry source positions, so any edit of a Go file makes
+		// every package that may have recorded hits in it stale.
 		var dirtySeeds []string
-		var touchedPkgs []string
-
-		for _, ch := range changes {
-			repoRel := filepath.ToSlash(ch.Path)
-			if cfg.IsGlobalInvalidationFile(repoRel) {
-				return fail("global invalidation file changed: " + repoRel)
-			}
-			assetConsumers, matchedAsset := cfg.MatchAssetConsumers(repoRel, modPath, knownPkgs)
-			if matchedAsset {
-				dirtySeeds = append(dirtySeeds, assetConsumers...)
-			}
-			if owners := graph.embedOwner[repoRel]; len(owners) > 0 {
-				matchedAsset = true
-				for owner := range owners {
-					dirtySeeds = append(dirtySeeds, owner)
-				}
-			}
-			modRelPath, insideMod := toModuleRelPath(repoRel, modRel)
-			if !insideMod {
-				if matchedAsset || cfg.IsIgnoredFile(repoRel) {
-					continue
-				}
-				return fail("unclassified file outside module changed: " + repoRel)
-			}
-			if isTestdataPath(modRelPath) {
-				if ownerPkg := enclosingTestdataPkg(modPath, modRelPath, graph); ownerPkg != "" {
-					dirtySeeds = append(dirtySeeds, ownerPkg)
-					touchedPkgs = append(touchedPkgs, ownerPkg)
-					continue
-				}
-				if matchedAsset {
-					continue
-				}
-				return fail("unowned testdata changed: " + repoRel)
-			}
-			pkgPath := importPathForFile(modPath, modRelPath)
-			if pkgPath != "" {
-				touchedPkgs = append(touchedPkgs, pkgPath)
-			}
-			if isPackageNativeSource(modRelPath) {
-				if graph.nodes[pkgPath] != nil {
-					dirtySeeds = append(dirtySeeds, pkgPath)
-					continue
-				}
-				if matchedAsset {
-					continue
-				}
-				return fail("unclassified native source changed: " + repoRel)
-			}
-			if strings.HasSuffix(modRelPath, ".go") {
-				dirtySeeds = append(dirtySeeds, pkgPath)
-				continue
-			}
-			if matchedAsset || cfg.IsIgnoredFile(repoRel) {
-				continue
-			}
-			return fail("unclassified non-Go file changed: " + repoRel)
+		for _, w := range slices.Concat(cs.wide, cs.local) {
+			dirtySeeds = append(dirtySeeds, w.pkg)
 		}
-
-		touchedSet := make(map[string]struct{}, len(touchedPkgs)+len(dirtySeeds))
-		for _, p := range touchedPkgs {
-			touchedSet[p] = struct{}{}
+		for _, e := range cs.edits {
+			dirtySeeds = append(dirtySeeds, e.pkg)
 		}
-		for _, p := range dirtySeeds {
-			touchedSet[p] = struct{}{}
-		}
-		for _, bc := range cfg.BinaryConsumers() {
-			binPkg := config.ResolvePkgSpec(modPath, bc.Binary)
-			deps := graph.transitiveForwardDeps(binPkg)
-			for dep := range deps {
-				if _, hit := touchedSet[dep]; hit {
-					dirtySeeds = append(dirtySeeds, config.ExpandPatterns(modPath, bc.Consumers, knownPkgs)...)
-					break
-				}
-			}
-		}
-
-		for _, dp := range graph.transitiveReverseClosure(dirtySeeds) {
+		for _, dp := range c.graph.transitiveReverseClosure(dirtySeeds) {
 			dirtyPkgs[dp] = struct{}{}
 		}
 	}
@@ -272,6 +193,9 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	baseCommit, err := gitOutput(ctx, repoRoot, "rev-parse", "HEAD")
 	if err != nil {
 		return fmt.Errorf("resolve HEAD commit: %w", err)
+	}
+	if dirty, err := gitOutput(ctx, repoRoot, "status", "--porcelain", "--untracked-files=no"); err == nil && dirty != "" {
+		fmt.Fprintf(os.Stderr, "testimpact index: warning: uncommitted changes are being indexed as commit %s; plans made from this index may miss tests\n", shortSHA(baseCommit))
 	}
 	modPath, err := modulePath(ctx, modRoot)
 	if err != nil {
@@ -508,8 +432,6 @@ func buildCoveredBinary(ctx context.Context, modRoot string, o indexOptions, bp 
 	return nil
 }
 
-var cohortResultLine = regexp.MustCompile(`^(\s*)--- (PASS|FAIL|SKIP): ([^\s/]\S*) \((\d+\.\d+)s\)`)
-
 func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin string, cfg *config.Config, o indexOptions, spans *astSpanIndex, job cohortJob) cohortResult {
 	covDir := filepath.Join(workDir, fmt.Sprintf("cov_%05d", job.cohortID))
 	if err := os.MkdirAll(covDir, 0o755); err != nil {
@@ -517,9 +439,9 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 	}
 	defer func() { _ = os.RemoveAll(covDir) }()
 
-	// Give self-reexec child processes an isolated scratch GOCOVERDIR so Go's
-	// coverage exit hook neither prints "warning: GOCOVERDIR not set" to stderr
-	// nor mixes child profiles with the parent's -test.gocoverdir.
+	// Child processes built with coverage (the test binary running itself, or
+	// binaries a test builds with -cover) write to their own GOCOVERDIR, so a
+	// child in another counter mode cannot spoil the parent's profile.
 	childCovDir := filepath.Join(workDir, fmt.Sprintf("child_%05d", job.cohortID))
 	if err := os.MkdirAll(childCovDir, 0o755); err != nil {
 		return cohortResult{err: err}
@@ -527,7 +449,7 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 	defer func() { _ = os.RemoveAll(childCovDir) }()
 
 	args := []string{
-		"-test.v",
+		planfmt.VerboseFlag,
 		"-test.count=1",
 		"-test.timeout", o.timeout.String(),
 		"-test.run", planfmt.AnchoredRunRegexp(job.spec.Tests),
@@ -547,23 +469,18 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 		if errors.Is(err, exec.ErrWaitDelay) {
 			return cohortResult{err: fmt.Errorf("test left stdio open past WaitDelay (strict collection failure): %w", err)}
 		}
-		return cohortResult{err: fmt.Errorf("cohort test failed: %w\n%s", err, tailString(out.String(), 4000))}
+		return cohortResult{err: fmt.Errorf("cohort test failed: %w\n%s", err, tailString(planfmt.DisplayTestOutput(out.String()), 4000))}
 	}
 
-	observed := make(map[string]string, len(job.spec.Tests))
+	observed := make(map[string]struct{}, len(job.spec.Tests))
 	hasSkip := false
-	for line := range strings.SplitSeq(out.String(), "\n") {
-		line = strings.TrimRight(line, "\r")
-		m := cohortResultLine.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		indent, verdict, name := m[1], m[2], m[3]
-		if verdict == "SKIP" {
+	_, events := planfmt.ParseTestOutput(job.pkg.info.ImportPath, out.String(), runDur, nil)
+	for _, ev := range events {
+		if ev.Status == "skip" {
 			hasSkip = true
 		}
-		if indent == "" {
-			observed[name] = verdict
+		if ev.Test == ev.Parent {
+			observed[ev.Test] = struct{}{}
 		}
 	}
 	for _, planned := range job.spec.Tests {
@@ -572,33 +489,34 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 		}
 	}
 
-	if err := verifyCoverDir(covDir); err != nil {
+	_, hasCounters, err := coverDirContents(covDir)
+	if err != nil {
 		return cohortResult{err: err}
 	}
 
 	decStart := time.Now()
-	profPath := filepath.Join(covDir, "profile.txt")
-	decCmd := exec.CommandContext(ctx, covdataBin, "textfmt", "-i="+covDir, "-o="+profPath)
-	var decStderr bytes.Buffer
-	decCmd.Stderr = &decStderr
-	if err := decCmd.Run(); err != nil {
-		return cohortResult{err: fmt.Errorf("covdata textfmt: %w (%s)", err, strings.TrimSpace(decStderr.String()))}
+	var syms, uncertainReasons []string
+	if hasCounters {
+		syms, uncertainReasons, err = decodeCoverDir(ctx, covdataBin, covDir, modPath, spans)
+		if err != nil {
+			return cohortResult{err: err}
+		}
+	} else {
+		// Every test reported a result, yet no instrumented function ran, as in
+		// packages without any code of their own.
+		uncertainReasons = append(uncertainReasons, "no coverage counters recorded")
 	}
-
-	pf, err := os.Open(profPath)
-	if err != nil {
-		return cohortResult{err: fmt.Errorf("open profile: %w", err)}
+	if hasMeta, hasCounters, err := coverDirContents(childCovDir); err != nil {
+		return cohortResult{err: err}
+	} else if hasMeta || hasCounters {
+		childSyms, childUncertain, err := decodeCoverDir(ctx, covdataBin, childCovDir, modPath, spans)
+		if err != nil || !hasCounters {
+			uncertainReasons = append(uncertainReasons, "incomplete child process coverage")
+		}
+		syms = append(syms, childSyms...)
+		uncertainReasons = append(uncertainReasons, childUncertain...)
 	}
-	syms, uncertainReasons, parseErr := parseTextfmtProfile(pf, modPath, spans)
-	_ = pf.Close()
 	decDur := time.Since(decStart)
-	if parseErr != nil {
-		return cohortResult{err: fmt.Errorf("parse textfmt profile: %w", parseErr)}
-	}
-
-	if warn := strings.TrimSpace(decStderr.String()); warn != "" {
-		uncertainReasons = append(uncertainReasons, "covdata warning: "+warn)
-	}
 	if hasSkip {
 		uncertainReasons = append(uncertainReasons, "contains skipped test or subtest")
 	}
@@ -712,25 +630,40 @@ func resolveCovdataBin(ctx context.Context, dir string) (string, error) {
 	return bin, nil
 }
 
-func verifyCoverDir(dir string) error {
+// decodeCoverDir converts a coverage directory into the symbols it hit.
+func decodeCoverDir(ctx context.Context, covdataBin, dir, modPath string, spans *astSpanIndex) (syms, uncertainReasons []string, err error) {
+	profPath := filepath.Join(dir, "profile.txt")
+	cmd := exec.CommandContext(ctx, covdataBin, "textfmt", "-i="+dir, "-o="+profPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, nil, fmt.Errorf("covdata textfmt: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	pf, err := os.Open(profPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open profile: %w", err)
+	}
+	defer pf.Close()
+	syms, uncertainReasons, err = parseTextfmtProfile(pf, modPath, spans)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse textfmt profile: %w", err)
+	}
+	if warn := strings.TrimSpace(stderr.String()); warn != "" {
+		uncertainReasons = append(uncertainReasons, "covdata warning: "+warn)
+	}
+	return syms, uncertainReasons, nil
+}
+
+func coverDirContents(dir string) (hasMeta, hasCounters bool, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("read cover dir: %w", err)
+		return false, false, fmt.Errorf("read cover dir: %w", err)
 	}
-	var hasMeta, hasCounters bool
 	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, "covmeta.") {
-			hasMeta = true
-		}
-		if strings.HasPrefix(name, "covcounters.") {
-			hasCounters = true
-		}
+		hasMeta = hasMeta || strings.HasPrefix(e.Name(), "covmeta.")
+		hasCounters = hasCounters || strings.HasPrefix(e.Name(), "covcounters.")
 	}
-	if !hasMeta || !hasCounters {
-		return fmt.Errorf("incomplete coverage output in %s (meta=%v, counters=%v)", dir, hasMeta, hasCounters)
-	}
-	return nil
+	return hasMeta, hasCounters, nil
 }
 
 func listPackagesWithTests(ctx context.Context, dir, tags string, patterns []string) ([]listedPkg, error) {

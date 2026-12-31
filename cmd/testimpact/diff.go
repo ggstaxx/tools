@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,9 +10,11 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"go/types"
 	"os/exec"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -73,48 +76,103 @@ type GoDiffResult struct {
 	ChangedFuncs []string
 	AddedTests   []string
 	RemovedTests []string
+	AddedFuncs   []string // new functions nothing unchanged can refer to
+	RemovedFuncs []string // functions gone from this file
 	TestOnly     bool
 }
 
-// classifyGoFileChange compares baseSrc and headSrc of relPath using Go ASTs.
-// It proves whether the edit is strictly an isolated function/method body edit
-// (or for *_test.go, isolated Test/Fuzz/Example body edits/additions). Any
-// structural, declaration, import, directive, build-tag, embed, init, or
-// signature change returns Isolated=false.
+// importSpec is one import; name is "" unless the import is named.
+type importSpec struct {
+	name, path string
+}
+
+// importJudge returns why an import change is not isolated, or "".
+type importJudge func(base, head []importSpec) string
+
+// classifyGoFileChange compares two versions of a file, treating any import
+// change as not isolated.
 func classifyGoFileChange(baseSrc, headSrc []byte, relPath string) GoDiffResult {
+	return classifyGoFileChangeWith(baseSrc, headSrc, relPath, nil)
+}
+
+// classifyGoFileChangeWith compares baseSrc and headSrc of relPath using Go
+// ASTs. It proves whether the edit is confined to function and method bodies
+// (or, for *_test.go, to Test/Fuzz/Example functions) plus new or deleted
+// functions that no unchanged code can refer to. Any other declaration,
+// directive, build-tag, embed, init, method set, or signature change returns
+// Isolated=false. judge decides about import changes; nil rejects them all.
+//
+// A function in RemovedFuncs may live on in another file of the package, where
+// unchanged callers now reach it: callers must compare removed and added names
+// across the package.
+func classifyGoFileChangeWith(baseSrc, headSrc []byte, relPath string, judge importJudge) GoDiffResult {
 	isTest := strings.HasSuffix(relPath, "_test.go")
+	reject := func(reason string) GoDiffResult {
+		return GoDiffResult{Isolated: false, Reason: reason, TestOnly: isTest}
+	}
 
-	baseFset := token.NewFileSet()
-	baseFile, err := parser.ParseFile(baseFset, relPath, baseSrc, parser.ParseComments)
+	base, err := parseGoVersion(relPath, baseSrc, isTest)
 	if err != nil {
-		return GoDiffResult{Isolated: false, Reason: fmt.Sprintf("parse base %s: %v", relPath, err), TestOnly: isTest}
+		return reject(fmt.Sprintf("parse base %s: %v", relPath, err))
 	}
-	headFset := token.NewFileSet()
-	headFile, err := parser.ParseFile(headFset, relPath, headSrc, parser.ParseComments)
+	head, err := parseGoVersion(relPath, headSrc, isTest)
 	if err != nil {
-		return GoDiffResult{Isolated: false, Reason: fmt.Sprintf("parse head %s: %v", relPath, err), TestOnly: isTest}
+		return reject(fmt.Sprintf("parse head %s: %v", relPath, err))
 	}
 
-	if baseFile.Name.Name != headFile.Name.Name {
-		return GoDiffResult{Isolated: false, Reason: "package name changed", TestOnly: isTest}
+	if base.file.Name.Name != head.file.Name.Name {
+		return reject("package name changed")
 	}
-	if !slices.Equal(extractSemanticComments(baseFset, baseFile, isTest), extractSemanticComments(headFset, headFile, isTest)) {
-		return GoDiffResult{Isolated: false, Reason: "semantic directive/build/embed/output comment changed", TestOnly: isTest}
+	if !slices.Equal(base.comments, head.comments) {
+		return reject("semantic directive/build/embed/output comment changed")
 	}
-	if !slices.Equal(canonicalImports(baseFile), canonicalImports(headFile)) {
-		return GoDiffResult{Isolated: false, Reason: "imports changed", TestOnly: isTest}
+	if bi, hi := fileImports(base.file), fileImports(head.file); !slices.Equal(bi, hi) {
+		if judge == nil || slices.Contains(bi, importSpec{path: "C"}) != slices.Contains(hi, importSpec{path: "C"}) {
+			return reject("imports changed")
+		}
+		if reason := judge(bi, hi); reason != "" {
+			return reject(reason)
+		}
 	}
-	if !slices.Equal(canonicalNonFuncDecls(baseFset, baseFile), canonicalNonFuncDecls(headFset, headFile)) {
-		return GoDiffResult{Isolated: false, Reason: "type/const/var declaration changed", TestOnly: isTest}
+	if !slices.Equal(canonicalNonFuncDecls(base.file), canonicalNonFuncDecls(head.file)) {
+		return reject("type/const/var declaration changed")
 	}
 
-	baseFuncs := extractFuncEntries(baseFset, baseFile, relPath)
-	headFuncs := extractFuncEntries(headFset, headFile, relPath)
+	baseFuncs := extractFuncEntries(base.fset, base.file, relPath)
+	headFuncs := extractFuncEntries(head.fset, head.file, relPath)
 
 	if isTest {
 		return classifyTestFuncs(baseFuncs, headFuncs)
 	}
 	return classifyProdFuncs(baseFuncs, headFuncs)
+}
+
+// goVersion is one parsed version of a file: its syntax without comments, and
+// the comments that carry meaning.
+type goVersion struct {
+	fset     *token.FileSet
+	file     *ast.File
+	comments []string
+}
+
+func parseGoVersion(relPath string, src []byte, isTest bool) (goVersion, error) {
+	commented, err := parser.ParseFile(token.NewFileSet(), relPath, src, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		return goVersion{}, err
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, relPath, src, parser.SkipObjectResolution)
+	if err != nil {
+		return goVersion{}, err
+	}
+	// Both parses use a fresh FileSet, so positions agree between them.
+	return goVersion{fset: fset, file: file, comments: extractSemanticComments(file, commented, isTest)}, nil
+}
+
+// isPredeclared reports whether name is a predeclared identifier, which a
+// package-level declaration or import of that name would shadow.
+func isPredeclared(name string) bool {
+	return types.Universe.Lookup(name) != nil
 }
 
 type funcEntry struct {
@@ -124,14 +182,22 @@ type funcEntry struct {
 	symbolKey      string
 	isInit         bool
 	isBlank        bool
+	isMethod       bool
+	hasBody        bool
 	standaloneTest bool
 }
 
+// movable reports whether adding or deleting the function cannot change what
+// unchanged code does: code naming it must be edited too, or it would not have
+// compiled on one side. Methods can satisfy interfaces, predeclared names
+// shadow, and bodyless functions are implemented elsewhere.
+func (f funcEntry) movable() bool {
+	return !f.isMethod && f.hasBody && !isPredeclared(f.name) && f.name != "main" && f.name != "TestMain"
+}
+
 func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
-	if len(baseFuncs) != len(headFuncs) {
-		return GoDiffResult{Isolated: false, Reason: "function added or removed"}
-	}
 	baseBySig := make(map[string]funcEntry, len(baseFuncs))
+	baseNames := make(map[string]struct{}, len(baseFuncs))
 	var baseInits, headInits []funcEntry
 	for _, bf := range baseFuncs {
 		if bf.isBlank {
@@ -145,6 +211,9 @@ func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 			return GoDiffResult{Isolated: false, Reason: "duplicate function signature"}
 		}
 		baseBySig[bf.sig] = bf
+		if !bf.isMethod {
+			baseNames[bf.name] = struct{}{}
+		}
 	}
 	for _, hf := range headFuncs {
 		if hf.isInit {
@@ -160,7 +229,7 @@ func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 		}
 	}
 
-	var changed []string
+	var changed, added, removed []string
 	seen := make(map[string]struct{}, len(baseBySig))
 	for _, hf := range headFuncs {
 		if hf.isInit {
@@ -171,7 +240,14 @@ func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 		}
 		bf, ok := baseBySig[hf.sig]
 		if !ok {
-			return GoDiffResult{Isolated: false, Reason: "function signature changed or renamed: " + hf.name}
+			if _, sameName := baseNames[hf.name]; sameName && !hf.isMethod {
+				return GoDiffResult{Isolated: false, Reason: "function signature changed: " + hf.name}
+			}
+			if !hf.movable() {
+				return GoDiffResult{Isolated: false, Reason: "function or method added: " + hf.name}
+			}
+			added = append(added, hf.name)
+			continue
 		}
 		if _, dup := seen[hf.sig]; dup {
 			return GoDiffResult{Isolated: false, Reason: "duplicate function signature in head"}
@@ -181,13 +257,23 @@ func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 			changed = append(changed, bf.symbolKey)
 		}
 	}
-	if len(seen) != len(baseBySig) {
-		return GoDiffResult{Isolated: false, Reason: "function removed"}
+	for sig, bf := range baseBySig {
+		if _, ok := seen[sig]; ok {
+			continue
+		}
+		if !bf.movable() {
+			return GoDiffResult{Isolated: false, Reason: "function or method removed: " + bf.name}
+		}
+		removed = append(removed, bf.name)
 	}
 	slices.Sort(changed)
+	slices.Sort(added)
+	slices.Sort(removed)
 	return GoDiffResult{
 		Isolated:     true,
 		ChangedFuncs: changed,
+		AddedFuncs:   added,
+		RemovedFuncs: removed,
 	}
 }
 
@@ -223,7 +309,13 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 
 	seen := make(map[string]struct{}, len(baseBySig))
 	var changedTests []string
-	var addedTests []string
+	var addedTests, addedFuncs []string
+	baseNames := make(map[string]struct{}, len(baseFuncs))
+	for _, bf := range baseFuncs {
+		if !bf.isMethod {
+			baseNames[bf.name] = struct{}{}
+		}
+	}
 
 	for _, hf := range headFuncs {
 		if hf.isInit {
@@ -236,6 +328,10 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 		if !existed {
 			if hf.standaloneTest {
 				addedTests = append(addedTests, hf.name)
+				continue
+			}
+			if _, sameName := baseNames[hf.name]; !sameName && hf.movable() {
+				addedFuncs = append(addedFuncs, hf.name)
 				continue
 			}
 			return GoDiffResult{Isolated: false, Reason: "test helper or TestMain added/changed: " + hf.name, TestOnly: true}
@@ -262,11 +358,13 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 	slices.Sort(changedTests)
 	slices.Sort(addedTests)
 	slices.Sort(removedTests)
+	slices.Sort(addedFuncs)
 	return GoDiffResult{
 		Isolated:     true,
 		ChangedFuncs: changedTests,
 		AddedTests:   addedTests,
 		RemovedTests: removedTests,
+		AddedFuncs:   addedFuncs,
 		TestOnly:     true,
 	}
 }
@@ -335,16 +433,16 @@ type declAnchor struct {
 	label string
 }
 
-func buildDeclAnchors(fset *token.FileSet, file *ast.File) []declAnchor {
+func buildDeclAnchors(file *ast.File) []declAnchor {
 	anchors := make([]declAnchor, 0, len(file.Decls))
 	for _, decl := range file.Decls {
 		var label string
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			sigDecl := &ast.FuncDecl{Recv: d.Recv, Name: d.Name, Type: d.Type}
-			label = "func:" + formatNodeNoComments(fset, sigDecl)
+			label = "func:" + canonicalNode(sigDecl)
 		case *ast.GenDecl:
-			label = "decl:" + formatNodeNoComments(fset, d)
+			label = "decl:" + canonicalNode(d)
 		default:
 			label = "other"
 		}
@@ -389,10 +487,30 @@ func isExampleOutputHeader(t string) bool {
 	return strings.HasPrefix(lower, "output:") || strings.HasPrefix(lower, "unordered output:")
 }
 
-func extractSemanticComments(fset *token.FileSet, file *ast.File, isTest bool) []string {
-	anchors := buildDeclAnchors(fset, file)
+// extractSemanticComments lists comments that change what a file means, each
+// bound to the declaration it belongs to. commented is file with its comments.
+func extractSemanticComments(file, commented *ast.File, isTest bool) []string {
+	anchors := buildDeclAnchors(file)
 	var out []string
-	for _, cg := range file.Comments {
+	for _, decl := range commented.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.IMPORT {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			// The comment above import "C" is C source code.
+			if is := spec.(*ast.ImportSpec); is.Path.Value == `"C"` {
+				for _, doc := range []*ast.CommentGroup{gd.Doc, is.Doc} {
+					if doc != nil {
+						for _, c := range doc.List {
+							out = append(out, "cgo|"+c.Text)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, cg := range commented.Comments {
 		for i, c := range cg.List {
 			t := strings.TrimSpace(c.Text)
 			switch {
@@ -414,30 +532,36 @@ func extractSemanticComments(fset *token.FileSet, file *ast.File, isTest bool) [
 	return out
 }
 
-func canonicalImports(file *ast.File) []string {
-	var out []string
+func fileImports(file *ast.File) []importSpec {
+	var out []importSpec
 	for _, imp := range file.Imports {
-		alias := ""
-		if imp.Name != nil {
-			alias = imp.Name.Name
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			p = imp.Path.Value
 		}
-		out = append(out, alias+" "+imp.Path.Value)
+		spec := importSpec{path: p}
+		if imp.Name != nil {
+			spec.name = imp.Name.Name
+		}
+		out = append(out, spec)
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, func(a, b importSpec) int {
+		return cmp.Or(strings.Compare(a.path, b.path), strings.Compare(a.name, b.name))
+	})
 	return out
 }
 
 // canonicalNonFuncDecls formats non-import declarations intact and in source
 // order so iota progression, omitted const expressions, and var initialization
 // order changes are never hidden.
-func canonicalNonFuncDecls(fset *token.FileSet, file *ast.File) []string {
+func canonicalNonFuncDecls(file *ast.File) []string {
 	var out []string
 	for _, decl := range file.Decls {
 		gd, ok := decl.(*ast.GenDecl)
 		if !ok || gd.Tok == token.IMPORT {
 			continue
 		}
-		out = append(out, formatNodeNoComments(fset, gd))
+		out = append(out, canonicalNode(gd))
 	}
 	return out
 }
@@ -454,10 +578,10 @@ func extractFuncEntries(fset *token.FileSet, file *ast.File, relPath string) []f
 			Name: fn.Name,
 			Type: fn.Type,
 		}
-		sig := formatNodeNoComments(fset, sigDecl)
+		sig := canonicalNode(sigDecl)
 		body := ""
 		if fn.Body != nil {
-			body = formatNodeNoComments(fset, fn.Body)
+			body = canonicalNode(fn.Body)
 		}
 		pos := fset.PositionFor(fn.Pos(), false)
 		out = append(out, funcEntry{
@@ -467,15 +591,19 @@ func extractFuncEntries(fset *token.FileSet, file *ast.File, relPath string) []f
 			symbolKey:      funcSymbolKey(relPath, fn, pos),
 			isInit:         fn.Recv == nil && fn.Name.Name == "init",
 			isBlank:        fn.Recv == nil && fn.Name.Name == "_",
+			isMethod:       fn.Recv != nil,
+			hasBody:        fn.Body != nil,
 			standaloneTest: isStandaloneTestDecl(fn),
 		})
 	}
 	return out
 }
 
-func formatNodeNoComments(fset *token.FileSet, node any) string {
+// canonicalNode prints a comment-free node without its original positions, so
+// line breaks and comments around the code never count as a difference.
+func canonicalNode(node any) string {
 	var buf bytes.Buffer
-	_ = printer.Fprint(&buf, fset, node)
+	_ = printer.Fprint(&buf, token.NewFileSet(), node)
 	return buf.String()
 }
 

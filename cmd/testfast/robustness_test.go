@@ -1,0 +1,155 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/worktree"
+)
+
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// TestRetryNeverHidesUnfinishedTests crashes a process after some tests failed
+// and checks that a retry still accounts for the tests that never reported.
+func TestRetryNeverHidesUnfinishedTests(t *testing.T) {
+	dir := t.TempDir()
+	marks := t.TempDir()
+	once := fmt.Sprintf("func first(name string) bool {\n\tp := %q + \"/\" + name\n\tif _, err := os.Stat(p); err == nil {\n\t\treturn false\n\t}\n\treturn os.WriteFile(p, nil, 0o644) == nil\n}\n", marks)
+	const flakyA = "func TestA(t *testing.T) {\n\tif first(pkgName + \"a\") {\n\t\tt.Fatal(\"flaky\")\n\t}\n}\n"
+	src := func(pkg, imports, tests string) string {
+		return "package " + pkg + "\n\nimport (\n\t\"os\"\n\t\"testing\"\n" + imports + ")\n\nconst pkgName = \"" + pkg + "\"\n\n" + once + "\n" + flakyA + "\n" + tests
+	}
+	writeFiles(t, dir, map[string]string{
+		"go.mod":           "module ex.test/retry\n\ngo 1.25\n",
+		"hidden/h_test.go": src("hidden", "", "func TestB(t *testing.T) {\n\tif first(pkgName + \"b\") {\n\t\tpanic(\"flaky\")\n\t}\n}\n\nfunc TestC(t *testing.T) { t.Fatal(\"always\") }\n"),
+		"hang/h_test.go":   src("hang", "\t\"time\"\n", "func TestHang(t *testing.T) { time.Sleep(time.Hour) }\n"),
+		"exits/e_test.go":  src("exits", "", "func TestB(t *testing.T) {\n\tif first(pkgName + \"b\") {\n\t\tos.Exit(3)\n\t}\n}\n\nfunc TestC(t *testing.T) {}\n"),
+	})
+	t.Chdir(dir)
+	evPath := filepath.Join(t.TempDir(), "events.jsonl")
+	ok, err := run(context.Background(), options{
+		jobs: 3, buildJobs: 3, part: time.Minute, count: 1, timeout: 2 * time.Second,
+		noCache: true, noConfig: true, retry: 1, eventsPath: evPath,
+	}, []string{"./..."})
+	if err != nil || ok {
+		t.Fatalf("run: ok=%v err=%v, want a failure", ok, err)
+	}
+	events, err := planfmt.ReadEventsJSONL(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]string{}
+	for _, ev := range events {
+		if ev.Test != "" {
+			pkg := strings.TrimPrefix(ev.Package, "ex.test/retry/")
+			got[pkg] = append(got[pkg], ev.Test+"="+ev.Status)
+		}
+	}
+	for pkg, want := range map[string][]string{
+		"hidden": {"TestC=fail"},
+		"hang":   {"TestHang=fail"},
+		"exits":  {"TestA=flaky", "TestB=flaky", "TestC=pass"},
+	} {
+		slices.Sort(got[pkg])
+		for _, w := range want {
+			if !slices.Contains(got[pkg], w) {
+				t.Errorf("%s: missing %s in %v", pkg, w, got[pkg])
+			}
+		}
+	}
+	if len(got["exits"]) != 3 {
+		t.Errorf("exits: want exactly one final result per test, got %v", got["exits"])
+	}
+}
+
+func TestUnsettledTestsCountsEveryRun(t *testing.T) {
+	t.Parallel()
+	ev := func(name, status string) planfmt.TestEvent {
+		return planfmt.TestEvent{Test: name, Parent: name, Status: status}
+	}
+	events := []planfmt.TestEvent{ev("TestA", "pass"), ev("TestB", "pass"), ev("TestC", "skip"), ev("TestA", "pass"), ev("TestC", "skip"), ev("TestD", "fail"), ev("TestD", "pass")}
+	if got := unsettledTests([]string{"TestA", "TestB", "TestC", "TestD", "TestE"}, events, 2); !slices.Equal(got, []string{"TestB", "TestD", "TestE"}) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestPlanCheckoutMismatch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "config", "user.email", "test@example.com")
+	gitIn(t, dir, "config", "user.name", "Test")
+	writeFiles(t, dir, map[string]string{"a.txt": "1\n", ".gitignore": "ignored\n"})
+	gitIn(t, dir, "add", ".")
+	gitIn(t, dir, "commit", "-q", "-m", "one")
+	head := gitIn(t, dir, "rev-parse", "HEAD")
+	ctx := context.Background()
+
+	check := func(name string, plan planfmt.Plan, want string) {
+		t.Helper()
+		got := planCheckoutMismatch(ctx, dir, &plan)
+		if (want == "") != (got == "") || !strings.Contains(got, want) {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+	check("same commit", planfmt.Plan{HeadCommit: head}, "")
+	check("unknown commit", planfmt.Plan{}, "")
+	check("other commit", planfmt.Plan{HeadCommit: strings.Repeat("a", 40)}, "planned for commit")
+
+	writeFiles(t, dir, map[string]string{"a.txt": "2\n", "new.txt": "n\n"})
+	snap, err := worktree.Take(ctx, dir, []string{"plan.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Close()
+	plan := planfmt.Plan{HeadCommit: head, WorktreeTree: snap.Tree, WorktreeExclude: []string{"plan.json"}}
+	writeFiles(t, dir, map[string]string{"plan.json": "{}", "ignored": "x"})
+	check("same worktree", plan, "")
+	writeFiles(t, dir, map[string]string{"new.txt": "m\n"})
+	check("edited worktree", plan, "working tree changed")
+	if status := gitIn(t, dir, "diff", "--cached", "--name-only"); status != "" {
+		t.Errorf("snapshot staged files: %s", status)
+	}
+}
+
+func TestAnnotationFile(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"pkg/a_test.go": "package pkg\n"})
+	pkgDir := filepath.Join(root, "pkg")
+	for file, want := range map[string]string{"a_test.go": "pkg/a_test.go", "helper_elsewhere.go": "", "": ""} {
+		if got := annotationFile(root, pkgDir, file); got != want {
+			t.Errorf("annotationFile(%q) = %q, want %q", file, got, want)
+		}
+	}
+}

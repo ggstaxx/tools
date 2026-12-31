@@ -78,13 +78,13 @@ jobs:
           ldflags="-s -w -X main.version=${version}"
           go build -trimpath -ldflags="$ldflags" -o "$stage/testfast${{ matrix.ext }}" ./cmd/testfast
           go build -trimpath -ldflags="$ldflags" -o "$stage/testimpact${{ matrix.ext }}" ./cmd/testimpact
-          cp README.md "$stage/"
+          cp README.md LICENSE "$stage/"
 
           base="ggstaxx-tools_${version}_${GOOS}_${GOARCH}"
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            (cd "$stage" && zip -q "$dist/${base}.zip" "testfast${{ matrix.ext }}" "testimpact${{ matrix.ext }}" README.md)
+            (cd "$stage" && zip -q "$dist/${base}.zip" "testfast${{ matrix.ext }}" "testimpact${{ matrix.ext }}" README.md LICENSE)
           else
-            tar -C "$stage" -czf "$dist/${base}.tar.gz" "testfast${{ matrix.ext }}" "testimpact${{ matrix.ext }}" README.md
+            tar -C "$stage" -czf "$dist/${base}.tar.gz" "testfast${{ matrix.ext }}" "testimpact${{ matrix.ext }}" README.md LICENSE
           fi
           ls -lh "$dist"
 

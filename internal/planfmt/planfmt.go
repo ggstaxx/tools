@@ -13,12 +13,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const (
 	// SchemaVersion is the on-disk schema version shared by plans and indexes.
-	SchemaVersion = 2
+	SchemaVersion = 3
 
 	// MaxRunArgBytes keeps each process's -test.run regular expression well
 	// below Linux's 128 KiB MAX_ARG_STRLEN and Windows' 32 KiB CreateProcess limit.
@@ -34,6 +33,8 @@ type Plan struct {
 	Mode               string                 `json:"mode"` // "impact" | "full" | "shadow"
 	BaseCommit         string                 `json:"base_commit,omitempty"`
 	HeadCommit         string                 `json:"head_commit,omitempty"`
+	WorktreeTree       string                 `json:"worktree_tree,omitempty"`    // git tree of the uncommitted state planned on top of HeadCommit
+	WorktreeExclude    []string               `json:"worktree_exclude,omitempty"` // repo-relative tool files left out of WorktreeTree
 	IndexCommit        string                 `json:"index_commit,omitempty"`
 	StaleCommits       int                    `json:"stale_commits,omitempty"`
 	FallbackReason     string                 `json:"fallback_reason,omitempty"`
@@ -68,6 +69,9 @@ type TestEvent struct {
 	Status     string  `json:"status"` // pass | fail | skip | flaky | build_fail | panic | timeout | no_event
 	DurationMs float64 `json:"duration_ms,omitempty"`
 	Detail     string  `json:"detail,omitempty"`
+	File       string  `json:"file,omitempty"`   // source file of the failure, as printed by package testing
+	Line       int     `json:"line,omitempty"`   // line in File
+	Output     string  `json:"output,omitempty"` // captured log of a failure (capped)
 }
 
 // ReadPlan loads and validates a Plan JSON file.
@@ -164,88 +168,6 @@ func ApplyPackagePlan(plan *Plan, importPath string, discovered []string) (mode 
 	default:
 		return "all", discovered, false, fmt.Sprintf("package %s has unknown plan mode %q; widening to all", importPath, pp.Mode)
 	}
-}
-
-var resultLine = regexp.MustCompile(`^(\s*)--- (PASS|FAIL|SKIP): ([^\s/]\S*) \((\d+\.\d+)s\)`)
-
-// TopLevelParent returns the top-level test name for a possibly nested subtest.
-func TopLevelParent(name string) string {
-	if i := strings.IndexByte(name, '/'); i > 0 {
-		return name[:i]
-	}
-	return name
-}
-
-// ParseTestOutput parses `go test -v` output into top-level timings and
-// structured execution events (pass, fail, skip, subtests with parent
-// normalization, panics, timeouts, and missing-event failures).
-func ParseTestOutput(importPath, out string, wall time.Duration, execErr error) (map[string]time.Duration, []TestEvent) {
-	times := map[string]time.Duration{}
-	rest := wall
-	var events []TestEvent
-	hasPanic := false
-	hasTimeout := false
-	sawTopLevelFail := false
-
-	for line := range strings.SplitSeq(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if strings.HasPrefix(line, "panic:") || strings.HasPrefix(line, "fatal error:") {
-			hasPanic = true
-		}
-		if strings.HasPrefix(line, "panic: test timed out after ") {
-			hasTimeout = true
-		}
-		m := resultLine.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		indent, verdict, name, secsStr := m[1], m[2], m[3], m[4]
-		secs, _ := strconv.ParseFloat(secsStr, 64)
-		d := time.Duration(secs * float64(time.Second))
-		status := strings.ToLower(verdict)
-		parent := TopLevelParent(name)
-		events = append(events, TestEvent{
-			Package:    importPath,
-			Test:       name,
-			Parent:     parent,
-			Status:     status,
-			DurationMs: secs * 1000,
-		})
-		if indent == "" {
-			if status == "fail" {
-				sawTopLevelFail = true
-			}
-			if status == "pass" || status == "fail" {
-				times[name] = d
-				rest -= d
-			}
-		}
-	}
-	times[SetupTimingKey] = max(rest, 0)
-
-	if execErr != nil {
-		switch {
-		case hasTimeout:
-			events = append(events, TestEvent{
-				Package: importPath,
-				Status:  "timeout",
-				Detail:  execErr.Error(),
-			})
-		case hasPanic:
-			events = append(events, TestEvent{
-				Package: importPath,
-				Status:  "panic",
-				Detail:  execErr.Error(),
-			})
-		case !sawTopLevelFail:
-			events = append(events, TestEvent{
-				Package: importPath,
-				Status:  "no_event",
-				Detail:  execErr.Error(),
-			})
-		}
-	}
-	return times, events
 }
 
 // WriteEventsJSONL atomically writes structured test events as NDJSON.
@@ -425,10 +347,14 @@ func WriteJUnitXML(path string, events []TestEvent) error {
 				if msg == "" {
 					msg = ev.Status
 				}
+				body := ev.Output
+				if body == "" {
+					body = ev.Detail
+				}
 				tc.Failure = &junitFailure{
 					Message: msg,
 					Type:    ev.Status,
-					Body:    ev.Detail,
+					Body:    body,
 				}
 			}
 			suite.Cases = append(suite.Cases, tc)

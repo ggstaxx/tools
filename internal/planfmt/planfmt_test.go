@@ -111,9 +111,9 @@ func TestReadWritePlan(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		"bad_json":    `{`,
-		"bad_version": `{"schema_version":1,"mode":"full"}`,
-		"bad_mode":    `{"schema_version":2,"mode":"bogus"}`,
-		"empty_pkgs":  `{"schema_version":2,"mode":"impact","packages":{}}`,
+		"bad_version": `{"schema_version":2,"mode":"full"}`,
+		"bad_mode":    `{"schema_version":3,"mode":"bogus"}`,
+		"empty_pkgs":  `{"schema_version":3,"mode":"impact","packages":{}}`,
 	} {
 		if _, err := ReadPlan(write(name+".json", body)); err == nil {
 			t.Fatalf("ReadPlan(%s) unexpectedly succeeded", name)
@@ -168,6 +168,8 @@ func FuzzParseTestOutput(f *testing.F) {
 	f.Add("panic: test timed out after 1s\n")
 	f.Add("random noise\n--- FAIL: TestX (1.23s)\n")
 	f.Add("--- SKIP: / (0.00s)\n")
+	f.Add("\x16=== RUN   TestA\nx\x16--- FAIL: TestA (0.00s)\n\x0f    a.go:1: e\x0e\n")
+	f.Add("\x16=== RUN   \x16--- PASS: TestA/ (9.0s)\n\x1b\x16")
 	f.Fuzz(func(t *testing.T, out string) {
 		times, events := ParseTestOutput("example.com/fuzz", out, 500*time.Millisecond, nil)
 		if times[SetupTimingKey] < 0 {

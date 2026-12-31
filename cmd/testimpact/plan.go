@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 const defaultMaxStaleCommits = 20
@@ -32,6 +34,7 @@ type planOptions struct {
 	baseDir         string
 	maxStaleCommits int
 	maxStaleSet     bool
+	worktree        bool
 }
 
 func runPlanCmd(ctx context.Context, args []string) error {
@@ -47,15 +50,23 @@ func runPlanCmd(ctx context.Context, args []string) error {
 	fs.StringVar(&o.mode, "mode", "impact", "plan mode: impact or shadow")
 	fs.StringVar(&o.tags, "tags", "", "build tags")
 	fs.StringVar(&o.baseDir, "base-dir", "", "optional checkout directory of base ref to union base package graph")
+	fs.BoolVar(&o.worktree, "worktree", false, "plan for the working tree, including uncommitted and untracked files (-base then defaults to HEAD)")
 	fs.IntVar(&o.maxStaleCommits, "max-stale-commits", defaultMaxStaleCommits, "allow reusing an ancestor index up to N commits behind -base (0 requires exact match)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	baseSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "max-stale-commits" {
+		switch f.Name {
+		case "max-stale-commits":
 			o.maxStaleSet = true
+		case "base":
+			baseSet = true
 		}
 	})
+	if o.worktree && !baseSet {
+		o.baseRef = "HEAD"
+	}
 	patterns := fs.Args()
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
@@ -76,39 +87,25 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	if err != nil {
 		listDir = modRoot
 	}
-	targetPkgs, err := listPackagesWithTests(ctx, listDir, o.tags, patterns)
+	targets, err := listTargets(ctx, listDir, o.tags, patterns)
 	if err != nil {
 		return err
 	}
-	setTargets := func(pkgs []listedPkg) (map[string]listedPkg, []string) {
-		set := make(map[string]listedPkg, len(pkgs))
-		order := make([]string, 0, len(pkgs))
-		for _, lp := range pkgs {
-			set[lp.ImportPath] = lp
-			order = append(order, lp.ImportPath)
-		}
-		slices.Sort(order)
-		return set, order
-	}
-	targetSet, targetOrder := setTargets(targetPkgs)
 
-	writeFallback := func(baseSHA, headSHA, reason string) error {
-		p := &planfmt.Plan{
-			SchemaVersion:  planfmt.SchemaVersion,
-			Mode:           "full",
-			BaseCommit:     baseSHA,
-			HeadCommit:     headSHA,
-			FallbackReason: reason,
-			Packages:       make(map[string]planfmt.PackagePlan, len(targetOrder)),
+	// Whatever goes wrong from here on, the answer is a plan that runs all.
+	plan := &planfmt.Plan{SchemaVersion: planfmt.SchemaVersion, Mode: o.mode}
+	fallback := func(reason string) error {
+		plan.Mode = "full"
+		plan.FallbackReason = reason
+		plan.Packages = make(map[string]planfmt.PackagePlan, len(targets))
+		for pkg := range targets {
+			plan.Packages[pkg] = planfmt.PackagePlan{Mode: "all", Reason: reason, Reasons: []string{reason}}
 		}
-		for _, pkg := range targetOrder {
-			p.Packages[pkg] = planfmt.PackagePlan{Mode: "all", Reason: reason, Reasons: []string{reason}}
-		}
-		if err := planfmt.WritePlan(o.outPath, p); err != nil {
+		if err := planfmt.WritePlan(o.outPath, plan); err != nil {
 			return err
 		}
 		if o.summaryPath != "" {
-			_ = appendPlanSummary(o.summaryPath, p)
+			_ = appendPlanSummary(o.summaryPath, plan)
 		}
 		fmt.Printf("testimpact plan: FALLBACK to full (%s)\n", reason)
 		return nil
@@ -116,502 +113,104 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 
 	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig, modRoot)
 	if err != nil {
-		return writeFallback("", "", err.Error())
+		return fallback(err.Error())
 	}
 	if !o.maxStaleSet {
 		if cfgStale, ok := cfg.MaxStaleCommits(); ok {
 			o.maxStaleCommits = cfgStale
 		}
 	}
-	if o.maxStaleCommits < 0 {
-		o.maxStaleCommits = 0
-	}
+	o.maxStaleCommits = max(o.maxStaleCommits, 0)
 	if o.mode != "impact" && o.mode != "shadow" {
-		return writeFallback("", "", fmt.Sprintf("unknown plan mode %q", o.mode))
+		return fallback(fmt.Sprintf("unknown plan mode %q", o.mode))
 	}
 
 	baseSHA, err := gitOutput(ctx, repoRoot, "rev-parse", "--verify", o.baseRef+"^{commit}")
 	if err != nil {
-		return writeFallback("", "", fmt.Sprintf("cannot resolve base ref %q: %v", o.baseRef, err))
+		return fallback(fmt.Sprintf("cannot resolve base ref %q: %v", o.baseRef, err))
 	}
+	plan.BaseCommit = baseSHA
 	headSHA, err := gitOutput(ctx, repoRoot, "rev-parse", "--verify", o.headRef+"^{commit}")
 	if err != nil {
-		return writeFallback(baseSHA, "", fmt.Sprintf("cannot resolve head ref %q: %v", o.headRef, err))
+		return fallback(fmt.Sprintf("cannot resolve head ref %q: %v", o.headRef, err))
+	}
+	plan.HeadCommit = headSHA
+	currentSHA, err := gitOutput(ctx, repoRoot, "rev-parse", "HEAD")
+	if err != nil {
+		return fallback(fmt.Sprintf("cannot resolve HEAD: %v", err))
 	}
 
 	if o.indexPath == "" {
-		return writeFallback(baseSHA, headSHA, "no index path supplied")
+		return fallback("no index path supplied")
 	}
 	idx, err := readIndexGzip(o.indexPath)
 	if err != nil {
-		return writeFallback(baseSHA, headSHA, fmt.Sprintf("failed to load index: %v", err))
+		return fallback(fmt.Sprintf("failed to load index: %v", err))
 	}
-
+	lookup, err := newIndexLookup(idx)
+	if err != nil {
+		return fallback(err.Error())
+	}
 	ident, err := currentBuildIdentity(ctx, modRoot, o.tags)
 	if err != nil {
-		return writeFallback(baseSHA, headSHA, fmt.Sprintf("failed to determine build identity: %v", err))
+		return fallback(fmt.Sprintf("failed to determine build identity: %v", err))
 	}
 	if idx.BuildIdentity != ident {
-		return writeFallback(baseSHA, headSHA, fmt.Sprintf("build identity mismatch (index=%+v current=%+v)", idx.BuildIdentity, ident))
+		return fallback(fmt.Sprintf("build identity mismatch (index=%+v current=%+v)", idx.BuildIdentity, ident))
 	}
-	wantDigest := cfg.IndexDigest(modPath)
-	if idx.ConfigDigest != wantDigest {
-		return writeFallback(baseSHA, headSHA, fmt.Sprintf("config digest mismatch (index=%s current=%s)", shortSHA(idx.ConfigDigest), shortSHA(wantDigest)))
+	if want := cfg.IndexDigest(modPath); idx.ConfigDigest != want {
+		return fallback(fmt.Sprintf("config digest mismatch (index=%s current=%s)", shortSHA(idx.ConfigDigest), shortSHA(want)))
 	}
-
-	diffBaseSHA := baseSHA
-	staleCommits := 0
-	if idx.BaseCommit != baseSHA {
-		if o.maxStaleCommits == 0 {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("exact base commit mismatch (index=%s base=%s)", shortSHA(idx.BaseCommit), shortSHA(baseSHA)))
-		}
-		dist, ok := ancestorCommitDistance(ctx, repoRoot, idx.BaseCommit, baseSHA)
-		if !ok {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("index commit %s is not an ancestor of base %s", shortSHA(idx.BaseCommit), shortSHA(baseSHA)))
-		}
-		if dist > o.maxStaleCommits {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("stale index %s is %d commits behind base %s (max %d)", shortSHA(idx.BaseCommit), dist, shortSHA(baseSHA), o.maxStaleCommits))
-		}
-		diffBaseSHA = idx.BaseCommit
-		staleCommits = dist
-	}
-
-	diffCmd := exec.CommandContext(ctx, "git", "diff", "-z", "--name-status", "--no-renames", diffBaseSHA, headSHA)
-	diffCmd.Dir = repoRoot
-	diffBytes, err := diffCmd.Output()
+	staleCommits, err := indexStaleness(ctx, repoRoot, idx.BaseCommit, baseSHA, o.maxStaleCommits)
 	if err != nil {
-		return writeFallback(baseSHA, headSHA, fmt.Sprintf("git diff failed: %v", err))
+		return fallback(err.Error())
 	}
-	changes, err := parseNameStatusZ(diffBytes)
+	plan.IndexCommit = idx.BaseCommit
+	plan.StaleCommits = staleCommits
+
+	// Changes are judged from the commit the index describes.
+	copts := comparisonOptions{
+		cfg: cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
+		baseRev: idx.BaseCommit, headRev: headSHA, headInPlace: headSHA == currentSHA,
+	}
+	if staleCommits == 0 {
+		copts.baseDir = o.baseDir
+	}
+	if o.worktree {
+		if headSHA != currentSHA {
+			return fallback("-worktree needs -head to be the checked out commit")
+		}
+		exclude := repoRelFiles(repoRoot, o.outPath, o.indexPath, o.summaryPath)
+		snap, err := worktree.Take(ctx, repoRoot, exclude)
+		if err != nil {
+			return fallback(fmt.Sprintf("snapshot working tree: %v", err))
+		}
+		defer snap.Close()
+		copts.headRev, copts.gitEnv = snap.Tree, snap.Env
+		plan.WorktreeTree, plan.WorktreeExclude = snap.Tree, exclude
+	}
+	c, err := openComparison(ctx, copts)
 	if err != nil {
-		return writeFallback(baseSHA, headSHA, fmt.Sprintf("parse git diff: %v", err))
+		return fallback(err.Error())
 	}
-
-	currentHeadSHA, _ := gitOutput(ctx, repoRoot, "rev-parse", "HEAD")
-	var graph *pkgGraph
-	if currentHeadSHA != "" && headSHA != currentHeadSHA {
-		headDir, cleanupHead, err := checkoutWorktree(ctx, repoRoot, headSHA, "testimpact-head-")
-		if err != nil {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("checkout HEAD worktree: %v", err))
-		}
-		defer cleanupHead()
-		headModDir := joinModDir(headDir, modRel)
-		headListDir := headModDir
-		if relCwd, err := filepath.Rel(modRoot, listDir); err == nil && relCwd != "." && !strings.HasPrefix(relCwd, "..") {
-			candidateDir := filepath.Join(headModDir, relCwd)
-			if fi, err := os.Stat(candidateDir); err == nil && fi.IsDir() {
-				headListDir = candidateDir
+	defer c.close()
+	if !copts.headInPlace {
+		headListDir := c.head.modDir
+		if rel, err := filepath.Rel(modRoot, listDir); err == nil && filepath.IsLocal(rel) {
+			if fi, err := os.Stat(filepath.Join(c.head.modDir, rel)); err == nil && fi.IsDir() {
+				headListDir = filepath.Join(c.head.modDir, rel)
 			}
 		}
-		if headPkgs, err := listPackagesWithTests(ctx, headListDir, o.tags, patterns); err == nil {
-			targetSet, targetOrder = setTargets(headPkgs)
-		}
-		graph, err = loadPkgGraph(ctx, headModDir, modPath, modRel, o.tags, cfg)
-		if err != nil {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("load HEAD package graph: %v", err))
-		}
-	} else {
-		graph, err = loadPkgGraph(ctx, modRoot, modPath, modRel, o.tags, cfg)
-		if err != nil {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("load HEAD package graph: %v", err))
-		}
-	}
-	if o.baseDir != "" && staleCommits == 0 {
-		baseGraph, err := loadPkgGraph(ctx, joinModDir(o.baseDir, modRel), modPath, modRel, o.tags, cfg)
-		if err != nil {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("load BASE package graph: %v", err))
-		}
-		graph.union(baseGraph)
-	} else if diffBaseSHA != headSHA {
-		baseGraph, err := loadBasePkgGraphViaWorktree(ctx, repoRoot, diffBaseSHA, modPath, modRel, o.tags, cfg)
-		if err != nil {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("load BASE package graph: %v", err))
-		}
-		graph.union(baseGraph)
-	}
-
-	pkgToCohorts := make(map[string][]Cohort, len(idx.Packages))
-	pkgTestCount := make(map[string]int, len(idx.Packages))
-	for pid, pkgPath := range idx.Packages {
-		pkgTestCount[pkgPath] = len(idx.PkgAllTests[strconv.Itoa(pid)])
-	}
-	for _, c := range idx.Cohorts {
-		if c.PkgID < 0 || c.PkgID >= len(idx.Packages) {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("corrupt index: cohort %d has invalid pkg_id %d", c.ID, c.PkgID))
-		}
-		pkg := idx.Packages[c.PkgID]
-		pkgToCohorts[pkg] = append(pkgToCohorts[pkg], c)
-	}
-	unindexedSet := make(map[string]struct{}, len(idx.UnindexedPackages))
-	for _, up := range idx.UnindexedPackages {
-		unindexedSet[up] = struct{}{}
-	}
-
-	allReasons := make(map[string][]string)
-	selectedTests := make(map[string]map[string]struct{})
-	selectReasons := make(map[string][]string)
-
-	type causeKey struct {
-		source string
-		reason string
-	}
-	causeAffected := make(map[causeKey]map[string]struct{})
-	recordCause := func(source, reason, pkg string) {
-		if _, isTarget := targetSet[pkg]; !isTarget {
-			return
-		}
-		ck := causeKey{source: source, reason: reason}
-		m := causeAffected[ck]
-		if m == nil {
-			m = make(map[string]struct{})
-			causeAffected[ck] = m
-		}
-		m[pkg] = struct{}{}
-	}
-
-	appendUnique := func(dst map[string][]string, pkg, reason string) {
-		if reason == "" {
-			return
-		}
-		if !slices.Contains(dst[pkg], reason) {
-			dst[pkg] = append(dst[pkg], reason)
-		}
-	}
-	markAll := func(pkg, source, reason string) {
-		appendUnique(allReasons, pkg, reason)
-		if source != "" {
-			recordCause(source, reason, pkg)
-		}
-	}
-	addTests := func(pkg string, tests []string, reason string) {
-		m := selectedTests[pkg]
-		if m == nil {
-			m = make(map[string]struct{})
-			selectedTests[pkg] = m
-		}
-		for _, t := range tests {
-			m[t] = struct{}{}
-		}
-		appendUnique(selectReasons, pkg, reason)
-	}
-
-	type wideSeed struct {
-		pkg    string
-		source string
-		reason string
-	}
-	knownPkgs := graph.knownPackages()
-	var wideSeeds []wideSeed
-	var touchedPkgs []string
-	var isolatedProdPkgs []string
-
-	addWide := func(pkg, source, reason string) {
-		if pkg == "" {
-			return
-		}
-		wideSeeds = append(wideSeeds, wideSeed{pkg: pkg, source: source, reason: reason})
-	}
-
-	for _, ch := range changes {
-		repoRel := filepath.ToSlash(ch.Path)
-		if cfg.IsGlobalInvalidationFile(repoRel) {
-			return writeFallback(baseSHA, headSHA, "global invalidation file changed: "+repoRel)
-		}
-
-		assetConsumers, matchedAsset := cfg.MatchAssetConsumers(repoRel, modPath, knownPkgs)
-		if matchedAsset {
-			for _, consumer := range assetConsumers {
-				addWide(consumer, repoRel, "non-import asset changed: "+repoRel)
-			}
-		}
-
-		if owners := graph.embedOwner[repoRel]; len(owners) > 0 {
-			matchedAsset = true
-			for owner := range owners {
-				addWide(owner, repoRel, "embedded file changed: "+repoRel)
-			}
-		}
-
-		modRelPath, insideMod := toModuleRelPath(repoRel, modRel)
-		if !insideMod {
-			if matchedAsset || cfg.IsIgnoredFile(repoRel) {
-				continue
-			}
-			return writeFallback(baseSHA, headSHA, "unclassified file outside module changed: "+repoRel)
-		}
-
-		if isTestdataPath(modRelPath) {
-			if ownerPkg := enclosingTestdataPkg(modPath, modRelPath, graph); ownerPkg != "" {
-				touchedPkgs = append(touchedPkgs, ownerPkg)
-				markAll(ownerPkg, repoRel, "testdata changed: "+repoRel)
-				continue
-			}
-			if matchedAsset {
-				continue
-			}
-			return writeFallback(baseSHA, headSHA, "unowned testdata file changed: "+repoRel)
-		}
-
-		pkgPath := importPathForFile(modPath, modRelPath)
-		if pkgPath != "" {
-			touchedPkgs = append(touchedPkgs, pkgPath)
-		}
-
-		if isPackageNativeSource(modRelPath) {
-			if graph.nodes[pkgPath] != nil {
-				addWide(pkgPath, repoRel, "native source changed: "+repoRel)
-				continue
-			}
-			if matchedAsset {
-				continue
-			}
-			return writeFallback(baseSHA, headSHA, "unclassified native source changed: "+repoRel)
-		}
-
-		if !strings.HasSuffix(modRelPath, ".go") {
-			if matchedAsset || cfg.IsIgnoredFile(repoRel) {
-				continue
-			}
-			return writeFallback(baseSHA, headSHA, "unclassified non-Go file changed: "+repoRel)
-		}
-
-		if strings.HasSuffix(modRelPath, ".pb.go") {
-			addWide(pkgPath, repoRel, "generated protobuf changed: "+repoRel)
-			continue
-		}
-
-		if ch.Status != "M" {
-			if strings.HasSuffix(modRelPath, "_test.go") {
-				markAll(pkgPath, repoRel, fmt.Sprintf("test file %s (%s)", ch.Status, repoRel))
-			} else {
-				addWide(pkgPath, repoRel, fmt.Sprintf("go file %s (%s)", ch.Status, repoRel))
-			}
-			continue
-		}
-
-		baseSrc, err := gitShowFile(ctx, repoRoot, diffBaseSHA, repoRel)
-		if err != nil {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("git show %s:%s failed: %v", shortSHA(diffBaseSHA), repoRel, err))
-		}
-		headSrc, err := gitShowFile(ctx, repoRoot, headSHA, repoRel)
-		if err != nil {
-			return writeFallback(baseSHA, headSHA, fmt.Sprintf("git show %s:%s failed: %v", shortSHA(headSHA), repoRel, err))
-		}
-
-		diffRes := classifyGoFileChange(baseSrc, headSrc, modRelPath)
-		if !diffRes.Isolated {
-			if diffRes.TestOnly {
-				markAll(pkgPath, repoRel, fmt.Sprintf("%s: %s", repoRel, diffRes.Reason))
-			} else {
-				addWide(pkgPath, repoRel, fmt.Sprintf("%s: %s", repoRel, diffRes.Reason))
-			}
-			continue
-		}
-
-		if diffRes.TestOnly {
-			if lp, ok := targetSet[pkgPath]; ok && len(diffRes.ChangedFuncs) > 0 {
-				sources, err := loadHeadTestSources(ctx, repoRoot, headSHA, lp, modPath, modRel)
-				if err != nil {
-					markAll(pkgPath, repoRel, fmt.Sprintf("%s: failed to inspect test references (%v)", repoRel, err))
-					continue
-				}
-				if isTestSymbolReferencedElsewhere(sources, diffRes.ChangedFuncs) {
-					markAll(pkgPath, repoRel, fmt.Sprintf("%s: edited test referenced by another test", repoRel))
-					continue
-				}
-			}
-			for _, tname := range diffRes.ChangedFuncs {
-				foundCohort := false
-				for _, c := range pkgToCohorts[pkgPath] {
-					if slices.Contains(c.Tests, tname) {
-						addTests(pkgPath, c.Tests, "modified test in "+repoRel)
-						foundCohort = true
-					}
-				}
-				if !foundCohort {
-					markAll(pkgPath, repoRel, fmt.Sprintf("modified test %s not found in index", tname))
-				}
-			}
-			if len(diffRes.AddedTests) > 0 {
-				addTests(pkgPath, diffRes.AddedTests, "added test in "+repoRel)
-			}
-			// Standalone test deletions (diffRes.RemovedTests) need only the
-			// compile/link barrier (build_only) if no other test was modified.
-			continue
-		}
-
-		if len(diffRes.ChangedFuncs) > 0 {
-			isolatedProdPkgs = append(isolatedProdPkgs, pkgPath)
-		}
-		for _, symKey := range diffRes.ChangedFuncs {
-			cohortIDs, ok := idx.Symbols[symKey]
-			if !ok || len(cohortIDs) == 0 {
-				addWide(pkgPath, repoRel, "uncovered symbol changed: "+symKey)
-				continue
-			}
-			for _, cid := range cohortIDs {
-				if cid < 0 || cid >= len(idx.Cohorts) {
-					return writeFallback(baseSHA, headSHA, fmt.Sprintf("corrupt index: symbol %s references cohort %d", symKey, cid))
-				}
-				c := idx.Cohorts[cid]
-				cPkg := idx.Packages[c.PkgID]
-				addTests(cPkg, c.Tests, "dynamic hit: "+symKey)
-			}
+		if targets, err = listTargets(ctx, headListDir, o.tags, patterns); err != nil {
+			return fallback(fmt.Sprintf("list packages at head: %v", err))
 		}
 	}
 
-	touchedSet := make(map[string]struct{}, len(touchedPkgs)+len(wideSeeds))
-	for _, p := range touchedPkgs {
-		touchedSet[p] = struct{}{}
+	sel := newSelection(targets)
+	if err := selectImpacted(ctx, c, lookup, sel); err != nil {
+		return fallback(err.Error())
 	}
-	for _, ws := range wideSeeds {
-		touchedSet[ws.pkg] = struct{}{}
-	}
-	for _, bc := range cfg.BinaryConsumers() {
-		binPkg := config.ResolvePkgSpec(modPath, bc.Binary)
-		deps := graph.transitiveForwardDeps(binPkg)
-		triggered := false
-		for dep := range deps {
-			if _, hit := touchedSet[dep]; hit {
-				triggered = true
-				break
-			}
-		}
-		if triggered {
-			reason := "external test binary input changed: " + bc.Binary
-			for _, consumerPkg := range config.ExpandPatterns(modPath, bc.Consumers, knownPkgs) {
-				addWide(consumerPkg, bc.Binary, reason)
-			}
-		}
-	}
-
-	// Group wide seeds by (source, reason) to compute both transitive reverse
-	// closure and exact widening cause attribution.
-	seedsByCause := make(map[causeKey][]string)
-	var causeOrder []causeKey
-	for _, ws := range wideSeeds {
-		ck := causeKey{source: ws.source, reason: ws.reason}
-		if _, exists := seedsByCause[ck]; !exists {
-			causeOrder = append(causeOrder, ck)
-		}
-		seedsByCause[ck] = append(seedsByCause[ck], ws.pkg)
-	}
-	for _, ck := range causeOrder {
-		for _, pkg := range graph.transitiveReverseClosure(seedsByCause[ck]) {
-			markAll(pkg, ck.source, ck.reason)
-		}
-	}
-
-	// Any package that transitively depends on an isolated production change
-	// must run its uncertain cohorts (Fuzz, property, skipped) even when none of
-	// its other cohorts recorded a dynamic hit on the edited symbol.
-	for _, pkg := range graph.transitiveReverseClosure(isolatedProdPkgs) {
-		for _, c := range pkgToCohorts[pkg] {
-			if c.Uncertain {
-				addTests(pkg, c.Tests, "uncertain cohort in reverse-dependent package")
-			}
-		}
-	}
-
-	for pkg := range selectedTests {
-		for _, c := range pkgToCohorts[pkg] {
-			if c.Uncertain {
-				addTests(pkg, c.Tests, "uncertain cohort in affected package")
-			}
-		}
-	}
-
-	wideningCauses := make([]planfmt.WideningCause, 0, len(causeAffected))
-	for ck, pkgs := range causeAffected {
-		if len(pkgs) == 0 {
-			continue
-		}
-		wideningCauses = append(wideningCauses, planfmt.WideningCause{
-			Source:           ck.source,
-			Reason:           ck.reason,
-			AffectedPackages: len(pkgs),
-		})
-	}
-	slices.SortFunc(wideningCauses, func(a, b planfmt.WideningCause) int {
-		return cmp.Or(
-			cmp.Compare(b.AffectedPackages, a.AffectedPackages),
-			strings.Compare(a.Source, b.Source),
-			strings.Compare(a.Reason, b.Reason),
-		)
-	})
-	if len(wideningCauses) > 10 {
-		wideningCauses = wideningCauses[:10]
-	}
-
-	plan := &planfmt.Plan{
-		SchemaVersion:  planfmt.SchemaVersion,
-		Mode:           o.mode,
-		BaseCommit:     baseSHA,
-		HeadCommit:     headSHA,
-		IndexCommit:    idx.BaseCommit,
-		StaleCommits:   staleCommits,
-		WideningCauses: wideningCauses,
-		Packages:       make(map[string]planfmt.PackagePlan, len(targetOrder)),
-	}
-
-	var allCount, selectCount, buildOnlyCount int
-	var selectedTotalTests, indexedTotalTests, estimatedRunTests int
-
-	for _, pkg := range targetOrder {
-		pkgTests := pkgTestCount[pkg]
-		indexedTotalTests += pkgTests
-
-		if _, isUnindexed := unindexedSet[pkg]; isUnindexed || cfg.IsAlwaysAllPackage(pkg, modPath) {
-			plan.Packages[pkg] = planfmt.PackagePlan{
-				Mode:    "all",
-				Reason:  "unindexed package",
-				Reasons: []string{"unindexed package"},
-			}
-			allCount++
-			estimatedRunTests += pkgTests
-			continue
-		}
-		if reasons := allReasons[pkg]; len(reasons) > 0 {
-			plan.Packages[pkg] = planfmt.PackagePlan{
-				Mode:    "all",
-				Reason:  reasons[0],
-				Reasons: reasons,
-			}
-			allCount++
-			estimatedRunTests += pkgTests
-			continue
-		}
-		if testsSet := selectedTests[pkg]; len(testsSet) > 0 {
-			tests := make([]string, 0, len(testsSet))
-			for t := range testsSet {
-				tests = append(tests, t)
-			}
-			slices.Sort(tests)
-			reasons := selectReasons[pkg]
-			primary := ""
-			if len(reasons) > 0 {
-				primary = reasons[0]
-			}
-			plan.Packages[pkg] = planfmt.PackagePlan{
-				Mode:    "select",
-				Tests:   tests,
-				Reason:  primary,
-				Reasons: reasons,
-			}
-			selectCount++
-			selectedTotalTests += len(tests)
-			estimatedRunTests += len(tests)
-			continue
-		}
-		plan.Packages[pkg] = planfmt.PackagePlan{
-			Mode:    "build_only",
-			Reason:  "no impacted tests (compile/link barrier kept)",
-			Reasons: []string{"no impacted tests (compile/link barrier kept)"},
-		}
-		buildOnlyCount++
-	}
-	plan.IndexedTotalTests = indexedTotalTests
-	plan.SelectedTotalTests = estimatedRunTests
+	stats := fillPlan(plan, sel, lookup, func(pkg string) bool { return cfg.IsAlwaysAllPackage(pkg, modPath) })
 
 	if err := planfmt.WritePlan(o.outPath, plan); err != nil {
 		return err
@@ -626,8 +225,353 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		staleNote = fmt.Sprintf(" [stale index %s, %d commits behind]", shortSHA(idx.BaseCommit), staleCommits)
 	}
 	fmt.Printf("testimpact plan[%s]: %d target pkgs -> %d all, %d select (%d tests), %d build_only (indexed total %d tests)%s\n",
-		plan.Mode, len(targetOrder), allCount, selectCount, selectedTotalTests, buildOnlyCount, indexedTotalTests, staleNote)
+		plan.Mode, len(targets), stats.all, stats.sel, stats.selTests, stats.buildOnly, plan.IndexedTotalTests, staleNote)
 	return nil
+}
+
+func listTargets(ctx context.Context, dir, tags string, patterns []string) (map[string]listedPkg, error) {
+	pkgs, err := listPackagesWithTests(ctx, dir, tags, patterns)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]listedPkg, len(pkgs))
+	for _, lp := range pkgs {
+		set[lp.ImportPath] = lp
+	}
+	return set, nil
+}
+
+// indexStaleness returns how many commits the index is behind base, or an
+// error when it cannot stand in for base.
+func indexStaleness(ctx context.Context, repoRoot, indexSHA, baseSHA string, maxStale int) (int, error) {
+	if indexSHA == baseSHA {
+		return 0, nil
+	}
+	if maxStale == 0 {
+		return 0, fmt.Errorf("exact base commit mismatch (index=%s base=%s)", shortSHA(indexSHA), shortSHA(baseSHA))
+	}
+	dist, ok := ancestorCommitDistance(ctx, repoRoot, indexSHA, baseSHA)
+	if !ok {
+		return 0, fmt.Errorf("index commit %s is not an ancestor of base %s", shortSHA(indexSHA), shortSHA(baseSHA))
+	}
+	if dist > maxStale {
+		return 0, fmt.Errorf("stale index %s is %d commits behind base %s (max %d)", shortSHA(indexSHA), dist, shortSHA(baseSHA), maxStale)
+	}
+	return dist, nil
+}
+
+// repoRelFiles returns the repository-relative slash paths of files, dropping
+// those outside the repository.
+func repoRelFiles(repoRoot string, files ...string) []string {
+	var out []string
+	for _, f := range files {
+		if f == "" {
+			continue
+		}
+		abs, err := filepath.Abs(f)
+		if err != nil {
+			continue
+		}
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+			abs = filepath.Join(dir, filepath.Base(abs))
+		}
+		if rel, err := filepath.Rel(repoRoot, abs); err == nil && filepath.IsLocal(rel) {
+			out = append(out, filepath.ToSlash(rel))
+		}
+	}
+	return out
+}
+
+// indexLookup answers per-package questions about an index.
+type indexLookup struct {
+	idx       *Index
+	cohorts   map[string][]Cohort // package -> its cohorts
+	testCount map[string]int      // indexed package -> number of tests
+}
+
+func newIndexLookup(idx *Index) (*indexLookup, error) {
+	l := &indexLookup{
+		idx:       idx,
+		cohorts:   make(map[string][]Cohort, len(idx.Packages)),
+		testCount: make(map[string]int, len(idx.Packages)),
+	}
+	for pid, pkg := range idx.Packages {
+		l.testCount[pkg] = len(idx.PkgAllTests[strconv.Itoa(pid)])
+	}
+	for i, c := range idx.Cohorts {
+		if c.ID != i || c.PkgID < 0 || c.PkgID >= len(idx.Packages) {
+			return nil, fmt.Errorf("corrupt index: cohort %d has id %d and pkg_id %d", i, c.ID, c.PkgID)
+		}
+		pkg := idx.Packages[c.PkgID]
+		l.cohorts[pkg] = append(l.cohorts[pkg], c)
+	}
+	for sym, cids := range idx.Symbols {
+		for _, cid := range cids {
+			if cid < 0 || cid >= len(idx.Cohorts) {
+				return nil, fmt.Errorf("corrupt index: symbol %s references cohort %d", sym, cid)
+			}
+		}
+	}
+	return l, nil
+}
+
+// selection accumulates which tests of which packages must run, and why.
+type selection struct {
+	targets map[string]listedPkg
+	all     map[string][]string            // package -> reasons to run everything
+	tests   map[string]map[string]struct{} // package -> selected tests
+	reasons map[string][]string            // package -> reasons for the selected tests
+	causes  map[causeKey]map[string]struct{}
+}
+
+type causeKey struct{ source, reason string }
+
+func newSelection(targets map[string]listedPkg) *selection {
+	return &selection{
+		targets: targets,
+		all:     make(map[string][]string),
+		tests:   make(map[string]map[string]struct{}),
+		reasons: make(map[string][]string),
+		causes:  make(map[causeKey]map[string]struct{}),
+	}
+}
+
+func appendReason(dst map[string][]string, pkg, reason string) {
+	if !slices.Contains(dst[pkg], reason) {
+		dst[pkg] = append(dst[pkg], reason)
+	}
+}
+
+func (s *selection) addAll(pkg, source, reason string) {
+	if _, ok := s.targets[pkg]; !ok {
+		return
+	}
+	appendReason(s.all, pkg, reason)
+	key := causeKey{source, reason}
+	if s.causes[key] == nil {
+		s.causes[key] = make(map[string]struct{})
+	}
+	s.causes[key][pkg] = struct{}{}
+}
+
+func (s *selection) addTests(pkg string, tests []string, reason string) {
+	if s.tests[pkg] == nil {
+		s.tests[pkg] = make(map[string]struct{})
+	}
+	for _, t := range tests {
+		s.tests[pkg][t] = struct{}{}
+	}
+	appendReason(s.reasons, pkg, reason)
+}
+
+// topCauses lists the changes that forced the most packages to run fully.
+func (s *selection) topCauses(limit int) []planfmt.WideningCause {
+	out := make([]planfmt.WideningCause, 0, len(s.causes))
+	for key, pkgs := range s.causes {
+		out = append(out, planfmt.WideningCause{Source: key.source, Reason: key.reason, AffectedPackages: len(pkgs)})
+	}
+	slices.SortFunc(out, func(a, b planfmt.WideningCause) int {
+		return cmp.Or(
+			cmp.Compare(b.AffectedPackages, a.AffectedPackages),
+			strings.Compare(a.Source, b.Source),
+			strings.Compare(a.Reason, b.Reason),
+		)
+	})
+	return out[:min(len(out), limit)]
+}
+
+// selectImpacted fills sel with everything the compared changes can affect.
+func selectImpacted(ctx context.Context, c *comparison, lookup *indexLookup, sel *selection) error {
+	cs, err := c.classify(ctx)
+	if err != nil {
+		return err
+	}
+	for _, l := range cs.local {
+		sel.addAll(l.pkg, l.source, l.reason)
+	}
+	wide := cs.wide
+	addWide := func(e goFileEdit, reason string) {
+		wide = append(wide, cause{e.pkg, e.repoRel, reason})
+	}
+
+	// Names added to or removed from each package, to spot a function that
+	// moved between files: its unchanged callers now run different code.
+	added := make(map[string]map[string]struct{})
+	type removal struct {
+		edit goFileEdit
+		name string
+	}
+	var removals []removal
+	var editedPkgs []string
+
+	for _, e := range cs.edits {
+		isTest := strings.HasSuffix(e.modRelPath, "_test.go")
+		if e.status != "M" {
+			if isTest {
+				sel.addAll(e.pkg, e.repoRel, fmt.Sprintf("test file %s (%s)", e.status, e.repoRel))
+			} else {
+				addWide(e, fmt.Sprintf("go file %s (%s)", e.status, e.repoRel))
+			}
+			continue
+		}
+		baseSrc, err := c.base.show(ctx, e.repoRel)
+		if err != nil {
+			return err
+		}
+		headSrc, err := c.head.show(ctx, e.repoRel)
+		if err != nil {
+			return err
+		}
+		res := classifyGoFileChangeWith(baseSrc, headSrc, e.modRelPath, func(base, head []importSpec) string {
+			return c.importChangeReason(ctx, e.pkg, base, head)
+		})
+		if !res.Isolated {
+			reason := e.repoRel + ": " + res.Reason
+			if isTest {
+				sel.addAll(e.pkg, e.repoRel, reason)
+			} else {
+				addWide(e, reason)
+			}
+			continue
+		}
+		for _, name := range res.AddedFuncs {
+			if added[e.pkg] == nil {
+				added[e.pkg] = make(map[string]struct{})
+			}
+			added[e.pkg][name] = struct{}{}
+		}
+		if isTest {
+			selectEditedTests(ctx, c, lookup, sel, e, res)
+			continue
+		}
+		for _, name := range res.RemovedFuncs {
+			removals = append(removals, removal{e, name})
+		}
+		if len(res.ChangedFuncs)+len(res.AddedFuncs)+len(res.RemovedFuncs) > 0 {
+			editedPkgs = append(editedPkgs, e.pkg)
+		}
+		for _, sym := range res.ChangedFuncs {
+			cohorts := lookup.idx.Symbols[sym]
+			if len(cohorts) == 0 {
+				addWide(e, "uncovered symbol changed: "+sym)
+			}
+			for _, cid := range cohorts {
+				cohort := lookup.idx.Cohorts[cid]
+				sel.addTests(lookup.idx.Packages[cohort.PkgID], cohort.Tests, "dynamic hit: "+sym)
+			}
+		}
+	}
+	for _, r := range removals {
+		if _, moved := added[r.edit.pkg][r.name]; moved {
+			addWide(r.edit, fmt.Sprintf("%s: function moved to another file: %s", r.edit.repoRel, r.name))
+		}
+	}
+
+	// Group by cause to compute each reverse closure once and attribute it.
+	seeds := make(map[causeKey][]string)
+	var order []causeKey
+	for _, w := range wide {
+		key := causeKey{w.source, w.reason}
+		if _, seen := seeds[key]; !seen {
+			order = append(order, key)
+		}
+		seeds[key] = append(seeds[key], w.pkg)
+	}
+	for _, key := range order {
+		for _, pkg := range c.graph.transitiveReverseClosure(seeds[key]) {
+			sel.addAll(pkg, key.source, key.reason)
+		}
+	}
+
+	// Coverage of uncertain cohorts (Fuzz, property, skipped) proves nothing,
+	// so they run whenever a package they depend on was edited at all.
+	for _, pkg := range c.graph.transitiveReverseClosure(editedPkgs) {
+		selectUncertain(sel, lookup, pkg, "uncertain cohort in reverse-dependent package")
+	}
+	for _, pkg := range slices.Collect(maps.Keys(sel.tests)) {
+		selectUncertain(sel, lookup, pkg, "uncertain cohort in affected package")
+	}
+	return nil
+}
+
+func selectUncertain(sel *selection, lookup *indexLookup, pkg, reason string) {
+	for _, cohort := range lookup.cohorts[pkg] {
+		if cohort.Uncertain {
+			sel.addTests(pkg, cohort.Tests, reason)
+		}
+	}
+}
+
+// selectEditedTests selects the cohorts of edited tests and any added tests.
+// Deleted tests need only the compile barrier of build_only.
+func selectEditedTests(ctx context.Context, c *comparison, lookup *indexLookup, sel *selection, e goFileEdit, res GoDiffResult) {
+	if lp, ok := sel.targets[e.pkg]; ok && len(res.ChangedFuncs) > 0 {
+		sources, err := loadHeadTestSources(ctx, c, lp)
+		if err != nil {
+			sel.addAll(e.pkg, e.repoRel, fmt.Sprintf("%s: failed to inspect test references (%v)", e.repoRel, err))
+			return
+		}
+		if isTestSymbolReferencedElsewhere(sources, res.ChangedFuncs) {
+			sel.addAll(e.pkg, e.repoRel, fmt.Sprintf("%s: edited test referenced by another test", e.repoRel))
+			return
+		}
+	}
+	for _, name := range res.ChangedFuncs {
+		found := false
+		for _, cohort := range lookup.cohorts[e.pkg] {
+			if slices.Contains(cohort.Tests, name) {
+				sel.addTests(e.pkg, cohort.Tests, "modified test in "+e.repoRel)
+				found = true
+			}
+		}
+		if !found {
+			sel.addAll(e.pkg, e.repoRel, fmt.Sprintf("modified test %s not found in index", name))
+		}
+	}
+	if len(res.AddedTests) > 0 {
+		sel.addTests(e.pkg, res.AddedTests, "added test in "+e.repoRel)
+	}
+}
+
+type planStats struct{ all, sel, selTests, buildOnly int }
+
+// fillPlan turns a selection into per-package plans. A package only gets less
+// than "all" when the index knows its tests.
+func fillPlan(plan *planfmt.Plan, sel *selection, lookup *indexLookup, alwaysAll func(pkg string) bool) planStats {
+	var stats planStats
+	plan.Packages = make(map[string]planfmt.PackagePlan, len(sel.targets))
+	plan.WideningCauses = sel.topCauses(10)
+	for pkg := range sel.targets {
+		count, indexed := lookup.testCount[pkg]
+		plan.IndexedTotalTests += count
+		var pp planfmt.PackagePlan
+		switch {
+		case slices.Contains(lookup.idx.UnindexedPackages, pkg) || alwaysAll(pkg):
+			pp = planfmt.PackagePlan{Mode: "all", Reasons: []string{"unindexed package"}}
+		case len(sel.all[pkg]) > 0:
+			pp = planfmt.PackagePlan{Mode: "all", Reasons: sel.all[pkg]}
+		case !indexed:
+			pp = planfmt.PackagePlan{Mode: "all", Reasons: []string{"package missing from index"}}
+		case len(sel.tests[pkg]) > 0:
+			pp = planfmt.PackagePlan{Mode: "select", Tests: slices.Sorted(maps.Keys(sel.tests[pkg])), Reasons: sel.reasons[pkg]}
+		default:
+			pp = planfmt.PackagePlan{Mode: "build_only", Reasons: []string{"no impacted tests (compile/link barrier kept)"}}
+		}
+		pp.Reason = pp.Reasons[0]
+		plan.Packages[pkg] = pp
+		switch pp.Mode {
+		case "all":
+			stats.all++
+			plan.SelectedTotalTests += count
+		case "select":
+			stats.sel++
+			stats.selTests += len(pp.Tests)
+			plan.SelectedTotalTests += len(pp.Tests)
+		case "build_only":
+			stats.buildOnly++
+		}
+	}
+	return stats
 }
 
 func ancestorCommitDistance(ctx context.Context, repoRoot, ancestorSHA, targetSHA string) (int, bool) {
@@ -645,12 +589,6 @@ func ancestorCommitDistance(ctx context.Context, repoRoot, ancestorSHA, targetSH
 		return 0, false
 	}
 	return n, true
-}
-
-func gitShowFile(ctx context.Context, repoRoot, commit, relPath string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", "show", commit+":"+relPath)
-	cmd.Dir = repoRoot
-	return cmd.Output()
 }
 
 func checkoutWorktree(ctx context.Context, repoRoot, sha, prefix string) (string, func(), error) {
@@ -673,28 +611,14 @@ func checkoutWorktree(ctx context.Context, repoRoot, sha, prefix string) (string
 	return tmpDir, cleanup, nil
 }
 
-func loadBasePkgGraphViaWorktree(ctx context.Context, repoRoot, baseSHA, modPath, modRel, tags string, cfg *config.Config) (*pkgGraph, error) {
-	tmpDir, cleanup, err := checkoutWorktree(ctx, repoRoot, baseSHA, "testimpact-base-")
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-	return loadPkgGraph(ctx, joinModDir(tmpDir, modRel), modPath, modRel, tags, cfg)
-}
-
-func loadHeadTestSources(ctx context.Context, repoRoot, headSHA string, lp listedPkg, modPath, modRel string) (map[string][]byte, error) {
-	pkgRel := strings.TrimPrefix(lp.ImportPath, modPath)
-	pkgRel = strings.TrimPrefix(pkgRel, "/")
+func loadHeadTestSources(ctx context.Context, c *comparison, lp listedPkg) (map[string][]byte, error) {
+	pkgRel := strings.TrimPrefix(strings.TrimPrefix(lp.ImportPath, c.modPath), "/")
 	out := make(map[string][]byte, len(lp.TestGoFiles)+len(lp.XTestGoFiles))
-	for _, name := range append(slices.Clone(lp.TestGoFiles), lp.XTestGoFiles...) {
-		modFileRel := name
-		if pkgRel != "" {
-			modFileRel = path.Join(pkgRel, name)
-		}
-		repoRel := repoRelFromMod(modRel, modFileRel)
-		src, err := gitShowFile(ctx, repoRoot, headSHA, repoRel)
+	for _, name := range slices.Concat(lp.TestGoFiles, lp.XTestGoFiles) {
+		modFileRel := path.Join(pkgRel, name)
+		src, err := c.head.show(ctx, repoRelFromMod(c.modRel, modFileRel))
 		if err != nil {
-			return nil, fmt.Errorf("git show %s:%s: %w", shortSHA(headSHA), repoRel, err)
+			return nil, err
 		}
 		out[modFileRel] = src
 	}
