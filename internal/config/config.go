@@ -102,8 +102,10 @@ type TestsConfig struct {
 	AlwaysAll        []string `yaml:"always_all,omitempty" json:"always_all,omitempty"`
 	Uncertain        []string `yaml:"uncertain,omitempty" json:"uncertain,omitempty"`
 	DefaultUncertain *bool    `yaml:"default_uncertain,omitempty" json:"default_uncertain,omitempty"`
+	MaxStaleCommits  *int     `yaml:"max_stale_commits,omitempty" json:"max_stale_commits,omitempty"`
 	NoSplit          []string `yaml:"no_split,omitempty" json:"no_split,omitempty"`
 	Part             string   `yaml:"part,omitempty" json:"part,omitempty"`
+	Retry            *int     `yaml:"retry,omitempty" json:"retry,omitempty"`
 	StrictWait       *bool    `yaml:"strict_wait,omitempty" json:"strict_wait,omitempty"`
 }
 
@@ -132,14 +134,31 @@ func Discover(rootDir string) string {
 }
 
 // Load reads and validates a config file. If path is empty and !noConfig, it
-// auto-discovers a default config under rootDir. If none is found (or noConfig
-// is true), Default() is returned.
-func Load(path, rootDir string, noConfig bool) (*Config, error) {
+// auto-discovers a default config under searchDirs (checked in order; duplicates
+// skipped). repoRoot is used to compute ConfigRelPath for global invalidation.
+func Load(path, repoRoot string, noConfig bool, extraSearchDirs ...string) (*Config, error) {
 	if noConfig {
 		return Default(), nil
 	}
 	if path == "" {
-		path = Discover(rootDir)
+		dirs := make([]string, 0, 1+len(extraSearchDirs))
+		dirs = append(dirs, extraSearchDirs...)
+		dirs = append(dirs, repoRoot)
+		seen := make(map[string]struct{}, len(dirs))
+		for _, d := range dirs {
+			if d == "" {
+				continue
+			}
+			clean := filepath.Clean(d)
+			if _, ok := seen[clean]; ok {
+				continue
+			}
+			seen[clean] = struct{}{}
+			if found := Discover(clean); found != "" {
+				path = found
+				break
+			}
+		}
 		if path == "" {
 			return Default(), nil
 		}
@@ -153,9 +172,9 @@ func Load(path, rootDir string, noConfig bool) (*Config, error) {
 		return nil, fmt.Errorf("decode config %s: %w", path, err)
 	}
 	cfg.sourcePath = path
-	if rootDir != "" {
+	if repoRoot != "" {
 		if absCfg, err := filepath.Abs(path); err == nil {
-			if absRoot, err := filepath.Abs(rootDir); err == nil {
+			if absRoot, err := filepath.Abs(repoRoot); err == nil {
 				if rel, err := filepath.Rel(absRoot, absCfg); err == nil && !strings.HasPrefix(rel, "..") {
 					cfg.configRelPath = filepath.ToSlash(rel)
 				}
@@ -354,7 +373,30 @@ func (c *Config) compile() error {
 		c.hasPart = true
 	}
 
+	if c.Tests.MaxStaleCommits != nil && *c.Tests.MaxStaleCommits < 0 {
+		return fmt.Errorf("tests.max_stale_commits must be >= 0, got %d", *c.Tests.MaxStaleCommits)
+	}
+	if c.Tests.Retry != nil && *c.Tests.Retry < 0 {
+		return fmt.Errorf("tests.retry must be >= 0, got %d", *c.Tests.Retry)
+	}
+
 	return nil
+}
+
+// MaxStaleCommits returns the configured stale-index commit tolerance, if set.
+func (c *Config) MaxStaleCommits() (int, bool) {
+	if c == nil || c.Tests.MaxStaleCommits == nil {
+		return 0, false
+	}
+	return *c.Tests.MaxStaleCommits, true
+}
+
+// RetryCount returns the configured testfast flaky-retry count, if set.
+func (c *Config) RetryCount() (int, bool) {
+	if c == nil || c.Tests.Retry == nil {
+		return 0, false
+	}
+	return *c.Tests.Retry, true
 }
 
 // SourcePath returns the loaded file path, or "" if defaults were used.
@@ -427,6 +469,10 @@ func (c *Config) IsNoSplitPackage(importPath, modPath string) bool {
 func (c *Config) IsGlobalInvalidationFile(relPath string) bool {
 	relPath = normalizeRelPath(relPath)
 	switch relPath {
+	case "go.mod", "go.sum", "go.work", "go.work.sum":
+		return true
+	}
+	switch filepath.Base(relPath) {
 	case "go.mod", "go.sum", "go.work", "go.work.sum":
 		return true
 	}

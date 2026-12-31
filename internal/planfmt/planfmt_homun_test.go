@@ -1,8 +1,10 @@
 package planfmt
 
 import (
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -327,4 +329,68 @@ func TestHomunPlanAndEventsRoundTrip(t *testing.T) {
 			t.Fatalf("events round-trip mismatch: got %+v want %+v", gotEvs, evs)
 		}
 	}, homun.WithChecks(100), homun.WithStrictCoverage())
+}
+
+func TestHomunWriteJUnitXMLInvariants(t *testing.T) {
+	t.Parallel()
+
+	homun.Check(t, func(t *homun.T) {
+		dir := t.TempDir()
+		nEvs := t.Draw("n_evs", gen.IntRange(1, 12))
+		events := make([]TestEvent, 0, nEvs)
+		var wantTests, wantFailures, wantSkipped int
+		hasFlaky := false
+		hasPkgFail := false
+
+		for i := range nEvs {
+			pkg := fmt.Sprintf("example.com/mod/p%d", t.Draw("pkg_idx", gen.IntRange(0, 2)))
+			status := t.Draw("status", gen.OneOf("pass", "fail", "skip", "flaky", "build_fail", "panic", "timeout", "no_event"))
+			ev := TestEvent{
+				Package:    pkg,
+				Status:     status,
+				DurationMs: float64(t.Draw("ms", gen.IntRange(0, 2500))),
+			}
+			switch status {
+			case "pass", "fail", "skip", "flaky":
+				name := fmt.Sprintf("Test_%d", i)
+				ev.Test = name
+				ev.Parent = name
+				if status == "flaky" {
+					hasFlaky = true
+					ev.Detail = "passed on retry"
+				}
+			default:
+				hasPkgFail = true
+				ev.Detail = status + " detail"
+			}
+			events = append(events, ev)
+
+			wantTests++
+			switch status {
+			case "pass", "flaky":
+			case "skip":
+				wantSkipped++
+			default:
+				wantFailures++
+			}
+		}
+		t.CoverBool("has_flaky", 20, 10, hasFlaky)
+		t.CoverBool("has_pkg_fail", 40, 2, hasPkgFail)
+
+		outPath := filepath.Join(dir, "junit.xml")
+		if err := WriteJUnitXML(outPath, events); err != nil {
+			t.Fatalf("WriteJUnitXML: %v", err)
+		}
+		data, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("ReadFile junit.xml: %v", err)
+		}
+		var parsed junitTestSuites
+		if err := xml.Unmarshal(data, &parsed); err != nil {
+			t.Fatalf("xml.Unmarshal failed: %v\n%s", err, data)
+		}
+		t.Always("junit_counts_exact", parsed.Tests == wantTests && parsed.Failures == wantFailures && parsed.Skipped == wantSkipped,
+			"got (tests=%d fail=%d skip=%d) want (%d %d %d)",
+			parsed.Tests, parsed.Failures, parsed.Skipped, wantTests, wantFailures, wantSkipped)
+	}, homun.WithChecks(120), homun.WithStrictCoverage())
 }

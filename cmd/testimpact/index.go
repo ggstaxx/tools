@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -24,6 +25,7 @@ import (
 
 type indexOptions struct {
 	outPath        string
+	prevPath       string
 	configPath     string
 	noConfig       bool
 	shard          string
@@ -50,6 +52,7 @@ type builtPkg struct {
 }
 
 type cohortJob struct {
+	jobIdx   int
 	cohortID int
 	pkg      *builtPkg
 	spec     CohortSpec
@@ -67,6 +70,7 @@ func runIndexCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("index", flag.ContinueOnError)
 	var o indexOptions
 	fs.StringVar(&o.outPath, "out", "tia-index.json.gz", "output path for gzipped JSON index")
+	fs.StringVar(&o.prevPath, "prev", "", "optional previous index.json.gz for sound incremental re-indexing")
 	fs.StringVar(&o.configPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
 	fs.BoolVar(&o.noConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
 	fs.StringVar(&o.shard, "shard", "all", "shard label recorded in index metadata")
@@ -85,15 +89,183 @@ func runIndexCmd(ctx context.Context, args []string) error {
 	return buildIndex(ctx, o, patterns)
 }
 
+type prevReuseState struct {
+	prev             *Index
+	pkgIndex         map[string]int      // importPath -> old pkgID
+	pkgCohorts       map[int][]Cohort    // old pkgID -> cohorts
+	cohortSymbols    map[int][]string    // old cohortID -> symbols hit by that cohort
+	dirtyPkgs        map[string]struct{} // packages that must be re-indexed
+	reusable         bool
+	invalidationNote string
+}
+
+func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, modRel, modPath, headCommit string, ident BuildIdentity, cfg *config.Config, cfgDigest string) *prevReuseState {
+	if o.prevPath == "" {
+		return nil
+	}
+	fail := func(reason string) *prevReuseState {
+		fmt.Fprintf(os.Stderr, "testimpact index: cannot reuse -prev %s (%s); performing full index\n", o.prevPath, reason)
+		return &prevReuseState{invalidationNote: reason}
+	}
+	prev, err := readIndexGzip(o.prevPath)
+	if err != nil {
+		return fail(fmt.Sprintf("load failed: %v", err))
+	}
+	if prev.BuildIdentity != ident {
+		return fail("build identity mismatch")
+	}
+	if prev.ConfigDigest != cfgDigest {
+		return fail("config digest mismatch")
+	}
+	if prev.CoverPkg != "" && prev.CoverPkg != o.coverPkg {
+		return fail(fmt.Sprintf("coverpkg mismatch (%q != %q)", prev.CoverPkg, o.coverPkg))
+	}
+	if prev.BaseCommit == "" {
+		return fail("previous index has empty base_commit")
+	}
+	if _, err := gitOutput(ctx, repoRoot, "rev-parse", "--verify", prev.BaseCommit+"^{commit}"); err != nil {
+		return fail(fmt.Sprintf("previous commit %s not found in git history", shortSHA(prev.BaseCommit)))
+	}
+
+	dirtyPkgs := make(map[string]struct{})
+	if prev.BaseCommit != headCommit {
+		diffCmd := exec.CommandContext(ctx, "git", "diff", "-z", "--name-status", "--no-renames", prev.BaseCommit, headCommit)
+		diffCmd.Dir = repoRoot
+		diffBytes, err := diffCmd.Output()
+		if err != nil {
+			return fail(fmt.Sprintf("git diff failed: %v", err))
+		}
+		changes, err := parseNameStatusZ(diffBytes)
+		if err != nil {
+			return fail(fmt.Sprintf("parse diff failed: %v", err))
+		}
+		graph, err := loadPkgGraph(ctx, modRoot, modPath, modRel, o.tags, cfg)
+		if err != nil {
+			return fail(fmt.Sprintf("load HEAD graph: %v", err))
+		}
+		prevGraph, err := loadBasePkgGraphViaWorktree(ctx, repoRoot, prev.BaseCommit, modPath, modRel, o.tags, cfg)
+		if err != nil {
+			return fail(fmt.Sprintf("load prev graph: %v", err))
+		}
+		graph.union(prevGraph)
+		knownPkgs := graph.knownPackages()
+
+		var dirtySeeds []string
+		var touchedPkgs []string
+
+		for _, ch := range changes {
+			repoRel := filepath.ToSlash(ch.Path)
+			if cfg.IsGlobalInvalidationFile(repoRel) {
+				return fail("global invalidation file changed: " + repoRel)
+			}
+			assetConsumers, matchedAsset := cfg.MatchAssetConsumers(repoRel, modPath, knownPkgs)
+			if matchedAsset {
+				dirtySeeds = append(dirtySeeds, assetConsumers...)
+			}
+			if owners := graph.embedOwner[repoRel]; len(owners) > 0 {
+				matchedAsset = true
+				for owner := range owners {
+					dirtySeeds = append(dirtySeeds, owner)
+				}
+			}
+			modRelPath, insideMod := toModuleRelPath(repoRel, modRel)
+			if !insideMod {
+				if matchedAsset || cfg.IsIgnoredFile(repoRel) {
+					continue
+				}
+				return fail("unclassified file outside module changed: " + repoRel)
+			}
+			if isTestdataPath(modRelPath) {
+				if ownerPkg := enclosingTestdataPkg(modPath, modRelPath, graph); ownerPkg != "" {
+					dirtySeeds = append(dirtySeeds, ownerPkg)
+					touchedPkgs = append(touchedPkgs, ownerPkg)
+					continue
+				}
+				if matchedAsset {
+					continue
+				}
+				return fail("unowned testdata changed: " + repoRel)
+			}
+			pkgPath := importPathForFile(modPath, modRelPath)
+			if pkgPath != "" {
+				touchedPkgs = append(touchedPkgs, pkgPath)
+			}
+			if isPackageNativeSource(modRelPath) {
+				if graph.nodes[pkgPath] != nil {
+					dirtySeeds = append(dirtySeeds, pkgPath)
+					continue
+				}
+				if matchedAsset {
+					continue
+				}
+				return fail("unclassified native source changed: " + repoRel)
+			}
+			if strings.HasSuffix(modRelPath, ".go") {
+				dirtySeeds = append(dirtySeeds, pkgPath)
+				continue
+			}
+			if matchedAsset || cfg.IsIgnoredFile(repoRel) {
+				continue
+			}
+			return fail("unclassified non-Go file changed: " + repoRel)
+		}
+
+		touchedSet := make(map[string]struct{}, len(touchedPkgs)+len(dirtySeeds))
+		for _, p := range touchedPkgs {
+			touchedSet[p] = struct{}{}
+		}
+		for _, p := range dirtySeeds {
+			touchedSet[p] = struct{}{}
+		}
+		for _, bc := range cfg.BinaryConsumers() {
+			binPkg := config.ResolvePkgSpec(modPath, bc.Binary)
+			deps := graph.transitiveForwardDeps(binPkg)
+			for dep := range deps {
+				if _, hit := touchedSet[dep]; hit {
+					dirtySeeds = append(dirtySeeds, config.ExpandPatterns(modPath, bc.Consumers, knownPkgs)...)
+					break
+				}
+			}
+		}
+
+		for _, dp := range graph.transitiveReverseClosure(dirtySeeds) {
+			dirtyPkgs[dp] = struct{}{}
+		}
+	}
+
+	pkgIndex := make(map[string]int, len(prev.Packages))
+	for pid, p := range prev.Packages {
+		pkgIndex[p] = pid
+	}
+	pkgCohorts := make(map[int][]Cohort, len(prev.Packages))
+	for _, c := range prev.Cohorts {
+		pkgCohorts[c.PkgID] = append(pkgCohorts[c.PkgID], c)
+	}
+	cohortSymbols := make(map[int][]string, len(prev.Cohorts))
+	for sym, cids := range prev.Symbols {
+		for _, cid := range cids {
+			cohortSymbols[cid] = append(cohortSymbols[cid], sym)
+		}
+	}
+	return &prevReuseState{
+		prev:          prev,
+		pkgIndex:      pkgIndex,
+		pkgCohorts:    pkgCohorts,
+		cohortSymbols: cohortSymbols,
+		dirtyPkgs:     dirtyPkgs,
+		reusable:      true,
+	}
+}
+
 func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	began := time.Now()
 	o.jobs = max(o.jobs, 1)
 
-	repoRoot, err := gitOutput(ctx, "", "rev-parse", "--show-toplevel")
+	repoRoot, modRoot, modRel, err := resolveModuleLayout(ctx)
 	if err != nil {
-		return fmt.Errorf("resolve repo root: %w", err)
+		return err
 	}
-	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig)
+	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig, modRoot)
 	if err != nil {
 		return err
 	}
@@ -101,24 +273,27 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	if err != nil {
 		return fmt.Errorf("resolve HEAD commit: %w", err)
 	}
-	modPath, err := modulePath(ctx, repoRoot)
+	modPath, err := modulePath(ctx, modRoot)
 	if err != nil {
 		return err
 	}
-	ident, err := currentBuildIdentity(ctx, repoRoot, o.tags)
+	ident, err := currentBuildIdentity(ctx, modRoot, o.tags)
 	if err != nil {
 		return err
 	}
+	cfgDigest := cfg.IndexDigest(modPath)
 
 	listDir, err := os.Getwd()
 	if err != nil {
-		listDir = repoRoot
+		listDir = modRoot
 	}
 	pkgs, err := listPackagesWithTests(ctx, listDir, o.tags, patterns)
 	if err != nil {
 		return err
 	}
 	slices.SortFunc(pkgs, func(a, b listedPkg) int { return strings.Compare(a.ImportPath, b.ImportPath) })
+
+	reuse := preparePrevReuse(ctx, o, repoRoot, modRoot, modRel, modPath, baseCommit, ident, cfg, cfgDigest)
 
 	workDir, err := os.MkdirTemp("", "testimpact-index-")
 	if err != nil {
@@ -135,6 +310,21 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	var unindexedPkgs []string
 	var toBuild []*builtPkg
 
+	var cohorts []Cohort
+	pkgAllTests := make(map[string][]string)
+	symbolSets := make(map[string]map[int]struct{})
+	var reusedPkgCount int
+	var uncertainCount int
+
+	addSymbolHit := func(sym string, cid int) {
+		m := symbolSets[sym]
+		if m == nil {
+			m = make(map[int]struct{})
+			symbolSets[sym] = m
+		}
+		m[cid] = struct{}{}
+	}
+
 	for _, lp := range pkgs {
 		if cfg.IsAlwaysAllPackage(lp.ImportPath, modPath) {
 			unindexedPkgs = append(unindexedPkgs, lp.ImportPath)
@@ -142,6 +332,34 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 		}
 		pkgID := len(indexedPkgs)
 		indexedPkgs = append(indexedPkgs, lp.ImportPath)
+
+		if reuse != nil && reuse.reusable {
+			if _, dirty := reuse.dirtyPkgs[lp.ImportPath]; !dirty {
+				if oldPkgID, ok := reuse.pkgIndex[lp.ImportPath]; ok {
+					pkgAllTests[strconv.Itoa(pkgID)] = slices.Clone(reuse.prev.PkgAllTests[strconv.Itoa(oldPkgID)])
+					for _, oldC := range reuse.pkgCohorts[oldPkgID] {
+						newCID := len(cohorts)
+						cohorts = append(cohorts, Cohort{
+							ID:              newCID,
+							PkgID:           pkgID,
+							Name:            oldC.Name,
+							Tests:           slices.Clone(oldC.Tests),
+							Uncertain:       oldC.Uncertain,
+							UncertainReason: oldC.UncertainReason,
+						})
+						if oldC.Uncertain {
+							uncertainCount++
+						}
+						for _, sym := range reuse.cohortSymbols[oldC.ID] {
+							addSymbolHit(sym, newCID)
+						}
+					}
+					reusedPkgCount++
+					continue
+				}
+			}
+		}
+
 		binPath := filepath.Join(workDir, fmt.Sprintf("pkg_%04d%s", pkgID, binExt))
 		toBuild = append(toBuild, &builtPkg{
 			pkgID: pkgID,
@@ -154,7 +372,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	var buildErr error
 	var buildMu sync.Mutex
 	runPool(min(o.jobs, 4), toBuild, func(bp *builtPkg) {
-		if err := buildCoveredBinary(ctx, repoRoot, o, bp); err != nil {
+		if err := buildCoveredBinary(ctx, modRoot, o, bp); err != nil {
 			buildMu.Lock()
 			if buildErr == nil {
 				buildErr = err
@@ -168,53 +386,47 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	buildElapsed := time.Since(buildBegan)
 
 	var jobs []cohortJob
-	pkgAllTests := make(map[string][]string, len(toBuild))
+	baseCohortID := len(cohorts)
 	for _, bp := range toBuild {
 		pkgAllTests[strconv.Itoa(bp.pkgID)] = bp.allTests
 		for _, spec := range bp.cohorts {
 			jobs = append(jobs, cohortJob{
-				cohortID: len(jobs),
+				jobIdx:   len(jobs),
+				cohortID: baseCohortID + len(jobs),
 				pkg:      bp,
 				spec:     spec,
 			})
 		}
 	}
 
-	covdataBin, err := resolveCovdataBin(ctx, repoRoot)
-	if err != nil {
-		return err
-	}
-
-	spans := newASTSpanIndex(repoRoot)
-	results := make([]cohortResult, len(jobs))
-	runBegan := time.Now()
-	runPool(o.jobs, jobs, func(job cohortJob) {
-		results[job.cohortID] = executeAndDecodeCohort(ctx, workDir, modPath, covdataBin, cfg, o, spans, job)
-	})
-	runWall := time.Since(runBegan)
-
-	cohorts := make([]Cohort, len(jobs))
-	symbolSets := make(map[string]map[int]struct{})
-	var totalRunCPU, totalDecCPU time.Duration
-	var uncertainCount int
-
-	for i, res := range results {
-		if res.err != nil {
-			return fmt.Errorf("cohort %s (%s): %w", jobs[i].pkg.info.ImportPath, jobs[i].spec.Name, res.err)
+	var runWall, totalRunCPU, totalDecCPU time.Duration
+	if len(jobs) > 0 {
+		covdataBin, err := resolveCovdataBin(ctx, modRoot)
+		if err != nil {
+			return err
 		}
-		cohorts[i] = res.cohort
-		if res.cohort.Uncertain {
-			uncertainCount++
-		}
-		totalRunCPU += res.runDur
-		totalDecCPU += res.decDur
-		for _, sym := range res.symbols {
-			m := symbolSets[sym]
-			if m == nil {
-				m = make(map[int]struct{})
-				symbolSets[sym] = m
+
+		spans := newASTSpanIndex(modRoot)
+		results := make([]cohortResult, len(jobs))
+		runBegan := time.Now()
+		runPool(o.jobs, jobs, func(job cohortJob) {
+			results[job.jobIdx] = executeAndDecodeCohort(ctx, workDir, modPath, covdataBin, cfg, o, spans, job)
+		})
+		runWall = time.Since(runBegan)
+
+		for i, res := range results {
+			if res.err != nil {
+				return fmt.Errorf("cohort %s (%s): %w", jobs[i].pkg.info.ImportPath, jobs[i].spec.Name, res.err)
 			}
-			m[res.cohort.ID] = struct{}{}
+			cohorts = append(cohorts, res.cohort)
+			if res.cohort.Uncertain {
+				uncertainCount++
+			}
+			totalRunCPU += res.runDur
+			totalDecCPU += res.decDur
+			for _, sym := range res.symbols {
+				addSymbolHit(sym, res.cohort.ID)
+			}
 		}
 	}
 
@@ -231,7 +443,8 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	idx := &Index{
 		SchemaVersion:     planfmt.SchemaVersion,
 		BuildIdentity:     ident,
-		ConfigDigest:      cfg.IndexDigest(modPath),
+		ConfigDigest:      cfgDigest,
+		CoverPkg:          o.coverPkg,
 		BaseCommit:        baseCommit,
 		GeneratedAt:       time.Now().UTC().Format(time.RFC3339),
 		Shards:            []string{o.shard},
@@ -250,15 +463,19 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 		sizeBytes = fi.Size()
 	}
 
-	fmt.Printf("testimpact index[%s]: %d pkgs (%d unindexed), %d cohorts (%d uncertain), %d symbols, %.1f KiB gzip | total %.1fs (build %.1fs, run+decode wall %.1fs, sum run %.1fs, sum decode %.1fs)\n",
-		o.shard, len(indexedPkgs), len(unindexedPkgs), len(cohorts), uncertainCount, len(symbols),
+	reuseNote := ""
+	if reusedPkgCount > 0 {
+		reuseNote = fmt.Sprintf(", %d reused", reusedPkgCount)
+	}
+	fmt.Printf("testimpact index[%s]: %d pkgs (%d unindexed%s), %d cohorts (%d uncertain), %d symbols, %.1f KiB gzip | total %.1fs (build %.1fs, run+decode wall %.1fs, sum run %.1fs, sum decode %.1fs)\n",
+		o.shard, len(indexedPkgs), len(unindexedPkgs), reuseNote, len(cohorts), uncertainCount, len(symbols),
 		float64(sizeBytes)/1024.0, time.Since(began).Seconds(), buildElapsed.Seconds(),
 		runWall.Seconds(), totalRunCPU.Seconds(), totalDecCPU.Seconds(),
 	)
 	return nil
 }
 
-func buildCoveredBinary(ctx context.Context, repoRoot string, o indexOptions, bp *builtPkg) error {
+func buildCoveredBinary(ctx context.Context, modRoot string, o indexOptions, bp *builtPkg) error {
 	args := []string{
 		"test", "-c",
 		"-cover",
@@ -271,7 +488,7 @@ func buildCoveredBinary(ctx context.Context, repoRoot string, o indexOptions, bp
 	}
 	args = append(args, bp.info.ImportPath)
 	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = repoRoot
+	cmd.Dir = modRoot
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("build covered test binary %s: %w\n%s", bp.info.ImportPath, err, strings.TrimSpace(string(out)))
 	}
@@ -408,6 +625,65 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 		runDur:  runDur,
 		decDur:  decDur,
 	}
+}
+
+func resolveModuleLayout(ctx context.Context) (repoRoot, modRoot, modRel string, err error) {
+	repoRoot, err = gitOutput(ctx, "", "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", "", "", fmt.Errorf("resolve repo root: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, "go", "env", "GOMOD")
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, goErr := cmd.Output(); goErr == nil {
+		gomod := strings.TrimSpace(string(out))
+		if gomod != "" && gomod != os.DevNull {
+			modRoot = filepath.Dir(gomod)
+		}
+	}
+	if modRoot == "" {
+		modRoot = repoRoot
+	}
+	absRepo, err1 := filepath.Abs(repoRoot)
+	absMod, err2 := filepath.Abs(modRoot)
+	if err1 == nil && err2 == nil {
+		if evalRepo, err := filepath.EvalSymlinks(absRepo); err == nil {
+			absRepo = evalRepo
+		}
+		if evalMod, err := filepath.EvalSymlinks(absMod); err == nil {
+			absMod = evalMod
+		}
+		repoRoot = absRepo
+		modRoot = absMod
+		if rel, err := filepath.Rel(absRepo, absMod); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			modRel = filepath.ToSlash(rel)
+		}
+	}
+	return repoRoot, modRoot, modRel, nil
+}
+
+func joinModDir(root, modRel string) string {
+	if modRel == "" {
+		return root
+	}
+	return filepath.Join(root, filepath.FromSlash(modRel))
+}
+
+func toModuleRelPath(repoRel, modRel string) (string, bool) {
+	if modRel == "" {
+		return repoRel, true
+	}
+	prefix := modRel + "/"
+	if strings.HasPrefix(repoRel, prefix) {
+		return strings.TrimPrefix(repoRel, prefix), true
+	}
+	return "", false
+}
+
+func repoRelFromMod(modRel, modRelPath string) string {
+	if modRel == "" {
+		return modRelPath
+	}
+	return path.Join(modRel, modRelPath)
 }
 
 func setEnvVar(env []string, key, value string) []string {

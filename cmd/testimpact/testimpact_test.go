@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -360,6 +361,8 @@ func TestDownstreamConditional(t *testing.T) {
 }
 `)
 	writeFile(t, filepath.Join(repo, "orphan/testdata/shared.json"), `{"v":1}`)
+	writeFile(t, filepath.Join(repo, "pkg/indep/indep.go"), "package indep\nfunc One() int { return 1 }\n")
+	writeFile(t, filepath.Join(repo, "pkg/indep/indep_test.go"), "package indep\nimport \"testing\"\nfunc TestIndep(t *testing.T) { if One() != 1 { t.Fatal() } }\n")
 
 	runGit("init", "-b", "main")
 	runGit("config", "user.email", "test@example.com")
@@ -581,6 +584,250 @@ func Bar(x int) int {
 	writeFile(t, badCfgPath, "version: 1\ntests:\n  always_all:\n    - nonexistent/pkg\n")
 	if err := runCheckConfigCmd(context.Background(), []string{"-config", badCfgPath}); err == nil {
 		t.Fatal("check-config unexpectedly succeeded for nonexistent package")
+	}
+
+	// Mutation 7: package-local .s assembly file widens pkg/a + reverse deps (pkg/c, pkg/d)
+	// while keeping independent pkg/indep at build_only (NOT global full fallback).
+	runGit("reset", "--hard", baseSHA)
+	writeFile(t, filepath.Join(repo, "pkg/a/stub.s"), "// assembly stub\n")
+	runGit("add", "pkg/a/stub.s")
+	runGit("commit", "-m", "add assembly file in pkg/a")
+
+	plan7Path := filepath.Join(t.TempDir(), "plan7.json")
+	sum7Path := filepath.Join(t.TempDir(), "summary7.md")
+	if err := generatePlan(context.Background(), planOptions{
+		indexPath:   idxPath,
+		baseRef:     baseSHA,
+		headRef:     "HEAD",
+		outPath:     plan7Path,
+		summaryPath: sum7Path,
+		mode:        "impact",
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("generatePlan mutation 7 (.s native source): %v", err)
+	}
+	plan7, err := planfmt.ReadPlan(plan7Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan7.Mode != "impact" ||
+		plan7.Packages["example.com/tiademo/pkg/c"].Mode != "all" ||
+		plan7.Packages["example.com/tiademo/pkg/indep"].Mode != "build_only" {
+		t.Fatalf("mutation 7 (.s native source): unexpected plan %+v", plan7)
+	}
+	if len(plan7.WideningCauses) == 0 || plan7.WideningCauses[0].Source != "pkg/a/stub.s" {
+		t.Fatalf("mutation 7 expected widening cause pkg/a/stub.s, got %+v", plan7.WideningCauses)
+	}
+	var explainBuf bytes.Buffer
+	if err := writeExplain(&explainBuf, plan7, ""); err != nil || !strings.Contains(explainBuf.String(), "pkg/a/stub.s") {
+		t.Fatalf("writeExplain failed or missing widening cause: err=%v\n%s", err, explainBuf.String())
+	}
+	sum7, err := os.ReadFile(sum7Path)
+	if err != nil || !strings.Contains(string(sum7), "Top Widening Source") || !strings.Contains(string(sum7), "Estimated indexed test reduction") {
+		t.Fatalf("summary7 missing expected sections:\n%s", sum7)
+	}
+
+	// Mutation 8: deleting a standalone Test* function keeps pkg/c at build_only,
+	// and incremental indexing (-prev) reuses untouched pkg/indep.
+	runGit("reset", "--hard", baseSHA)
+	writeFile(t, filepath.Join(repo, "pkg/c/extra_test.go"), "package c\n\nimport \"testing\"\n\nfunc TestKeep(t *testing.T) {}\nfunc TestDeleteMe(t *testing.T) {}\n")
+	runGit("add", "pkg/c/extra_test.go")
+	runGit("commit", "-m", "add extra_test.go")
+	baseWithExtraSHA := runGit("rev-parse", "HEAD")
+
+	// Incremental indexing (-prev idxPath) should reuse untouched pkg/indep and re-index dirty pkg/c!
+	incIdxPath := filepath.Join(t.TempDir(), "inc-index.json.gz")
+	if err := buildIndex(context.Background(), indexOptions{
+		outPath:        incIdxPath,
+		prevPath:       idxPath,
+		shard:          "all",
+		jobs:           2,
+		maxCohortTests: 10,
+		timeout:        60_000_000_000,
+		coverPkg:       "./...",
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("incremental buildIndex(-prev): %v", err)
+	}
+	incIdx, err := readIndexGzip(incIdxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if incIdx.BaseCommit != baseWithExtraSHA || !slices.Contains(incIdx.Packages, "example.com/tiademo/pkg/indep") {
+		t.Fatalf("incremental index missing expected state: base=%s pkgs=%v", incIdx.BaseCommit, incIdx.Packages)
+	}
+
+	// Now delete standalone TestDeleteMe -> pkg/c stays build_only!
+	writeFile(t, filepath.Join(repo, "pkg/c/extra_test.go"), "package c\n\nimport \"testing\"\n\nfunc TestKeep(t *testing.T) {}\n")
+	runGit("add", "pkg/c/extra_test.go")
+	runGit("commit", "-m", "delete standalone test")
+	plan8Path := filepath.Join(t.TempDir(), "plan8.json")
+	if err := generatePlan(context.Background(), planOptions{
+		indexPath: incIdxPath,
+		baseRef:   baseWithExtraSHA,
+		headRef:   "HEAD",
+		outPath:   plan8Path,
+		mode:      "impact",
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("generatePlan mutation 8 (standalone test delete): %v", err)
+	}
+	plan8, err := planfmt.ReadPlan(plan8Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plan8.Packages["example.com/tiademo/pkg/c"].Mode; got != "build_only" {
+		t.Fatalf("mutation 8 (standalone test delete): expected build_only, got %+v", plan8.Packages["example.com/tiademo/pkg/c"])
+	}
+
+	// Mutation 9: stale-index bridging (-max-stale-commits).
+	// Create base+1 (unrelated ignored doc change) and base+2 (isolated pkg/a.Foo edit),
+	// then plan with base=base+1, head=base+2, index=baseSHA (1 commit stale).
+	runGit("reset", "--hard", baseSHA)
+	writeFile(t, filepath.Join(repo, "notes/readme.txt"), "updated note\n")
+	runGit("add", "notes/readme.txt")
+	runGit("commit", "-m", "base plus one")
+	basePlus1SHA := runGit("rev-parse", "HEAD")
+
+	writeFile(t, filepath.Join(repo, "pkg/a/a.go"), `package a
+
+const factor = 2
+
+func Foo(x int) int {
+	return x * factor + 0
+}
+
+func Bar(x int) int {
+	return x + 1
+}
+`)
+	runGit("add", "pkg/a/a.go")
+	runGit("commit", "-m", "pr edit on top of base+1")
+
+	// With maxStaleCommits=5, stale index at baseSHA bridges cleanly!
+	plan9Path := filepath.Join(t.TempDir(), "plan9.json")
+	if err := generatePlan(context.Background(), planOptions{
+		indexPath:       idxPath,
+		baseRef:         basePlus1SHA,
+		headRef:         "HEAD",
+		outPath:         plan9Path,
+		mode:            "impact",
+		maxStaleCommits: 5,
+		maxStaleSet:     true,
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("generatePlan mutation 9 (stale bridge): %v", err)
+	}
+	plan9, err := planfmt.ReadPlan(plan9Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan9.Mode != "impact" || plan9.StaleCommits != 1 || plan9.IndexCommit != baseSHA {
+		t.Fatalf("mutation 9 (stale bridge): unexpected plan header %+v", plan9)
+	}
+	if pp := plan9.Packages["example.com/tiademo/pkg/c"]; pp.Mode != "select" || !slices.Equal(pp.Tests, []string{"TestConditional", "TestFooFlow"}) {
+		t.Fatalf("mutation 9 (stale bridge): unexpected pkg/c %+v", pp)
+	}
+
+	// With maxStaleCommits=0, strict mode must fail open to full.
+	plan9StrictPath := filepath.Join(t.TempDir(), "plan9_strict.json")
+	if err := generatePlan(context.Background(), planOptions{
+		indexPath:       idxPath,
+		baseRef:         basePlus1SHA,
+		headRef:         "HEAD",
+		outPath:         plan9StrictPath,
+		mode:            "impact",
+		maxStaleCommits: 0,
+		maxStaleSet:     true,
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("generatePlan mutation 9 strict: %v", err)
+	}
+	plan9Strict, err := planfmt.ReadPlan(plan9StrictPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan9Strict.Mode != "full" {
+		t.Fatalf("mutation 9 strict (maxStaleCommits=0): expected full fallback, got %+v", plan9Strict)
+	}
+}
+
+func TestSubdirectoryModuleEndToEnd(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	writeFile(t, filepath.Join(repo, ".github", "testtools.yaml"), `version: 1
+files:
+  ignore:
+    - frontend/**
+`)
+	writeFile(t, filepath.Join(repo, "frontend/app.ts"), "export const x = 1;\n")
+	writeFile(t, filepath.Join(repo, "backend/go.mod"), "module example.com/monorepo/backend\n\ngo 1.25\n")
+	writeFile(t, filepath.Join(repo, "backend/pkg/a/a.go"), "package a\nfunc Foo(x int) int { return x + 1 }\nfunc Bar(x int) int { return x + 2 }\n")
+	writeFile(t, filepath.Join(repo, "backend/pkg/c/foo_test.go"), "package c\nimport (\n\t\"testing\"\n\t\"example.com/monorepo/backend/pkg/a\"\n)\nfunc TestFoo(t *testing.T) { if a.Foo(1) != 2 { t.Fatal() } }\n")
+	writeFile(t, filepath.Join(repo, "backend/pkg/c/bar_test.go"), "package c\nimport (\n\t\"testing\"\n\t\"example.com/monorepo/backend/pkg/a\"\n)\nfunc TestBar(t *testing.T) { if a.Bar(1) != 3 { t.Fatal() } }\n")
+
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("add", ".")
+	runGit("commit", "-m", "base monorepo")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(filepath.Join(repo, "backend")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	if err := runCheckConfigCmd(context.Background(), nil); err != nil {
+		t.Fatalf("check-config in subdir module: %v", err)
+	}
+
+	idxPath := filepath.Join(t.TempDir(), "sub-index.json.gz")
+	if err := buildIndex(context.Background(), indexOptions{
+		outPath:        idxPath,
+		shard:          "all",
+		jobs:           2,
+		maxCohortTests: 10,
+		timeout:        60_000_000_000,
+		coverPkg:       "./...",
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("buildIndex in subdir module: %v", err)
+	}
+
+	// Edit backend/pkg/a/a.go (isolated Foo body) + ignored frontend/app.ts.
+	writeFile(t, filepath.Join(repo, "backend/pkg/a/a.go"), "package a\nfunc Foo(x int) int { return x + 1 + 0 }\nfunc Bar(x int) int { return x + 2 }\n")
+	writeFile(t, filepath.Join(repo, "frontend/app.ts"), "export const x = 2;\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "edit backend Foo and frontend")
+
+	planPath := filepath.Join(t.TempDir(), "sub-plan.json")
+	if err := generatePlan(context.Background(), planOptions{
+		indexPath: idxPath,
+		baseRef:   baseSHA,
+		headRef:   "HEAD",
+		outPath:   planPath,
+		mode:      "impact",
+	}, []string{"./..."}); err != nil {
+		t.Fatalf("generatePlan in subdir module: %v", err)
+	}
+	p, err := planfmt.ReadPlan(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Mode != "impact" {
+		t.Fatalf("subdir module expected impact plan, got %+v", p)
+	}
+	pp := p.Packages["example.com/monorepo/backend/pkg/c"]
+	if pp.Mode != "select" || !slices.Equal(pp.Tests, []string{"TestFoo"}) {
+		t.Fatalf("subdir module expected select [TestFoo], got %+v", pp)
 	}
 }
 

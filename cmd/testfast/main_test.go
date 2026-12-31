@@ -330,3 +330,108 @@ func TestFour(t *testing.T)  {}
 		t.Fatalf("expected -no-config with -part=1ms to split into 4 parts, got summary:\n%s", data2)
 	}
 }
+
+func TestRetryFlakyJUnitAndFailFast(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	markerPath := filepath.Join(dir, "flaky_once.marker")
+	write("go.mod", "module example.com/retrydemo\n\ngo 1.25\n")
+	write("pkg/flaky_test.go", fmt.Sprintf(`package pkg
+
+import (
+	"os"
+	"testing"
+)
+
+func TestStable(t *testing.T) {}
+
+func TestFlakyOnce(t *testing.T) {
+	marker := %q
+	if _, err := os.Stat(marker); os.IsNotExist(err) {
+		_ = os.WriteFile(marker, []byte("1"), 0o644)
+		t.Fatal("first attempt fails")
+	}
+}
+`, markerPath))
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	evPath := filepath.Join(t.TempDir(), "events.jsonl")
+	junitPath := filepath.Join(t.TempDir(), "junit.xml")
+	sumPath := filepath.Join(t.TempDir(), "summary.md")
+
+	ok, err := run(context.Background(), options{
+		jobs:       2,
+		buildJobs:  2,
+		part:       8 * time.Second,
+		count:      1,
+		timeout:    time.Minute,
+		noCache:    true,
+		noConfig:   true,
+		retry:      1,
+		retrySet:   true,
+		eventsPath: evPath,
+		junitPath:  junitPath,
+		summary:    sumPath,
+	}, []string{"./..."})
+	if err != nil || !ok {
+		t.Fatalf("run(-retry 1): ok=%v err=%v", ok, err)
+	}
+
+	events, err := planfmt.ReadEventsJSONL(evPath)
+	if err != nil {
+		t.Fatalf("ReadEventsJSONL: %v", err)
+	}
+	foundFlaky := false
+	for _, ev := range events {
+		if ev.Test == "TestFlakyOnce" && ev.Status == "flaky" {
+			foundFlaky = true
+		}
+	}
+	if !foundFlaky {
+		t.Fatalf("expected flaky event for TestFlakyOnce, got %+v", events)
+	}
+	junitData, err := os.ReadFile(junitPath)
+	if err != nil || !strings.Contains(string(junitData), `name="TestFlakyOnce"`) || !strings.Contains(string(junitData), `failures="0"`) {
+		t.Fatalf("unexpected junit xml: err=%v\n%s", err, junitData)
+	}
+	sumData, err := os.ReadFile(sumPath)
+	if err != nil || !strings.Contains(string(sumData), "Flaky tests (passed on retry):") || !strings.Contains(string(sumData), "TestFlakyOnce") {
+		t.Fatalf("unexpected summary:\n%s", sumData)
+	}
+
+	// Verify -failfast returns ok=false cleanly on persistent failure.
+	write("pkg/always_fail_test.go", `package pkg
+import "testing"
+func TestAlwaysFail(t *testing.T) { t.Fatal("boom") }
+`)
+	ok, err = run(context.Background(), options{
+		jobs:     2,
+		part:     8 * time.Second,
+		count:    1,
+		timeout:  time.Minute,
+		noCache:  true,
+		noConfig: true,
+		failFast: true,
+	}, []string{"./..."})
+	if err != nil || ok {
+		t.Fatalf("run(-failfast): expected ok=false err=nil, got ok=%v err=%v", ok, err)
+	}
+}

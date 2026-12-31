@@ -73,45 +73,55 @@ runs:
 
         archive="ggstaxx-tools_${version}_${goos}_${goarch}.${archive_ext}"
         base_url="https://github.com/ggstaxx/tools/releases/download/${version}"
-        work_dir="${RUNNER_TEMP}/ggstaxx-tools-dl-${version}"
-        bin_dir="${RUNNER_TEMP}/ggstaxx-tools/${version}"
-        mkdir -p "$work_dir" "$bin_dir"
+        cache_root="${RUNNER_TOOL_CACHE:-${RUNNER_TEMP}}"
+        bin_dir="${cache_root}/ggstaxx-tools/${version}/${goos}_${goarch}"
 
-        echo "Installing ggstaxx/tools ${version} (${goos}/${goarch})..."
-        curl -fsSL --retry 3 --retry-delay 2 "${curl_auth[@]}" \
-          -o "${work_dir}/${archive}" "${base_url}/${archive}"
-        curl -fsSL --retry 3 --retry-delay 2 "${curl_auth[@]}" \
-          -o "${work_dir}/checksums.txt" "${base_url}/checksums.txt"
-
-        expected=$(awk -v f="$archive" '{ gsub(/\r$/, "", $2); gsub(/^\*/, "", $2); if ($2 == f) print $1 }' "${work_dir}/checksums.txt")
-        if [ -z "$expected" ]; then
-          echo "ggstaxx/tools: checksum entry for ${archive} not found in checksums.txt" >&2
-          exit 1
-        fi
-        if command -v sha256sum >/dev/null 2>&1; then
-          actual=$(cd "$work_dir" && sha256sum "$archive" | awk '{ print $1 }')
+        if [ -x "${bin_dir}/testfast${bin_ext}" ] && [ -x "${bin_dir}/testimpact${bin_ext}" ]; then
+          echo "Using cached ggstaxx/tools ${version} (${goos}/${goarch}) from ${bin_dir}"
         else
-          actual=$(cd "$work_dir" && shasum -a 256 "$archive" | awk '{ print $1 }')
-        fi
-        if [ "$actual" != "$expected" ]; then
-          echo "ggstaxx/tools: SHA-256 mismatch for ${archive}: got ${actual}, want ${expected}" >&2
-          exit 1
-        fi
+          work_dir="${RUNNER_TEMP}/ggstaxx-tools-dl-${version}-$$"
+          stage_dir="${work_dir}/stage"
+          mkdir -p "$stage_dir" "$(dirname "$bin_dir")"
 
-        if [ "$archive_ext" = "zip" ]; then
-          if command -v unzip >/dev/null 2>&1; then
-            unzip -qo "${work_dir}/${archive}" -d "$bin_dir"
-          else
-            WIN_ARCHIVE=$(cygpath -w "${work_dir}/${archive}") \
-            WIN_DEST=$(cygpath -w "$bin_dir") \
-            powershell.exe -NoProfile -NonInteractive -Command \
-              'Expand-Archive -LiteralPath $env:WIN_ARCHIVE -DestinationPath $env:WIN_DEST -Force'
+          echo "Installing ggstaxx/tools ${version} (${goos}/${goarch})..."
+          curl -fsSL --retry 3 --retry-delay 2 "${curl_auth[@]}" \
+            -o "${work_dir}/${archive}" "${base_url}/${archive}"
+          curl -fsSL --retry 3 --retry-delay 2 "${curl_auth[@]}" \
+            -o "${work_dir}/checksums.txt" "${base_url}/checksums.txt"
+
+          expected=$(awk -v f="$archive" '{ gsub(/\r$/, "", $2); gsub(/^\*/, "", $2); if ($2 == f) print $1 }' "${work_dir}/checksums.txt")
+          if [ -z "$expected" ]; then
+            echo "ggstaxx/tools: checksum entry for ${archive} not found in checksums.txt" >&2
+            exit 1
           fi
-        else
-          tar -xzf "${work_dir}/${archive}" -C "$bin_dir"
-          chmod +x "${bin_dir}/testfast" "${bin_dir}/testimpact"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(cd "$work_dir" && sha256sum "$archive" | awk '{ print $1 }')
+          else
+            actual=$(cd "$work_dir" && shasum -a 256 "$archive" | awk '{ print $1 }')
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "ggstaxx/tools: SHA-256 mismatch for ${archive}: got ${actual}, want ${expected}" >&2
+            exit 1
+          fi
+
+          if [ "$archive_ext" = "zip" ]; then
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -qo "${work_dir}/${archive}" -d "$stage_dir"
+            else
+              WIN_ARCHIVE=$(cygpath -w "${work_dir}/${archive}") \
+              WIN_DEST=$(cygpath -w "$stage_dir") \
+              powershell.exe -NoProfile -NonInteractive -Command \
+                'Expand-Archive -LiteralPath $env:WIN_ARCHIVE -DestinationPath $env:WIN_DEST -Force'
+            fi
+          else
+            tar -xzf "${work_dir}/${archive}" -C "$stage_dir"
+            chmod +x "${stage_dir}/testfast" "${stage_dir}/testimpact"
+          fi
+
+          rm -rf "$bin_dir"
+          mv "$stage_dir" "$bin_dir"
+          rm -rf "$work_dir"
         fi
-        rm -rf "$work_dir"
 
         path_entry="$bin_dir"
         if [ "$goos" = "windows" ] && command -v cygpath >/dev/null 2>&1; then

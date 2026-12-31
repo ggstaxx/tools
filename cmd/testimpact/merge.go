@@ -79,6 +79,9 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 		if in.ConfigDigest != ref.ConfigDigest {
 			return nil, fmt.Errorf("shard %d config_digest %q != %q", si, in.ConfigDigest, ref.ConfigDigest)
 		}
+		if in.CoverPkg != ref.CoverPkg {
+			return nil, fmt.Errorf("shard %d cover_pkg %q != %q", si, in.CoverPkg, ref.CoverPkg)
+		}
 		for _, sn := range in.Shards {
 			if sn != "" {
 				shardNamesSet[sn] = struct{}{}
@@ -172,6 +175,7 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 		SchemaVersion:     planfmt.SchemaVersion,
 		BuildIdentity:     ref.BuildIdentity,
 		ConfigDigest:      ref.ConfigDigest,
+		CoverPkg:          ref.CoverPkg,
 		BaseCommit:        ref.BaseCommit,
 		GeneratedAt:       time.Now().UTC().Format(time.RFC3339),
 		Shards:            shardNames,

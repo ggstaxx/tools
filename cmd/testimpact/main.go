@@ -6,6 +6,7 @@
 //	testimpact index        [flags] [packages...]  collect cohort coverage into a gzipped JSON index
 //	testimpact merge        [flags] shard1 ...     merge disjoint shard indexes
 //	testimpact plan         [flags] [packages...]  generate a testfast plan.json from base..head
+//	testimpact explain      [flags]                explain a plan.json (savings, widening causes, per-pkg reasons)
 //	testimpact shadow       [flags]                evaluate missed failures against testfast -events
 //	testimpact check-config [flags]                validate config globs, regexps, and package patterns
 package main
@@ -37,6 +38,8 @@ func main() {
 		err = runMergeCmd(os.Args[2:])
 	case "plan":
 		err = runPlanCmd(ctx, os.Args[2:])
+	case "explain":
+		err = runExplainCmd(os.Args[2:])
 	case "shadow":
 		err = runShadowCmd(os.Args[2:])
 	case "check-config":
@@ -59,5 +62,5 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: testimpact <index|merge|plan|shadow|check-config|version> [flags] [args...]")
+	fmt.Fprintln(os.Stderr, "usage: testimpact <index|merge|plan|explain|shadow|check-config|version> [flags] [args...]")
 }

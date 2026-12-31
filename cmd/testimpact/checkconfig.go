@@ -17,19 +17,19 @@ func runCheckConfigCmd(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	repoRoot, err := gitOutput(ctx, "", "rev-parse", "--show-toplevel")
-	if err != nil {
-		return fmt.Errorf("resolve repo root: %w", err)
-	}
-	cfg, err := config.Load(*cfgPath, repoRoot, *noConfig)
+	repoRoot, modRoot, modRel, err := resolveModuleLayout(ctx)
 	if err != nil {
 		return err
 	}
-	modPath, err := modulePath(ctx, repoRoot)
+	cfg, err := config.Load(*cfgPath, repoRoot, *noConfig, modRoot)
 	if err != nil {
 		return err
 	}
-	graph, err := loadPkgGraph(ctx, repoRoot, modPath, *tags, cfg)
+	modPath, err := modulePath(ctx, modRoot)
+	if err != nil {
+		return err
+	}
+	graph, err := loadPkgGraph(ctx, modRoot, modPath, modRel, *tags, cfg)
 	if err != nil {
 		return err
 	}

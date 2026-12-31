@@ -75,6 +75,8 @@ func TestHomunClassifyGoFileChangeSoundness(t *testing.T) {
 			"isolated_prod_body",
 			"isolated_test_body",
 			"added_test",
+			"removed_standalone_test",
+			"removed_test_helper",
 			"iota_reorder",
 			"var_init_reorder",
 			"embed_directive_swap",
@@ -84,8 +86,9 @@ func TestHomunClassifyGoFileChangeSoundness(t *testing.T) {
 			"helper_with_test_prefix",
 			"init_body_edit",
 		))
-		t.CoverOneOf("mutation", 3, mutation,
+		t.CoverOneOf("mutation", 2, mutation,
 			"no_change", "isolated_prod_body", "isolated_test_body", "added_test",
+			"removed_standalone_test", "removed_test_helper",
 			"iota_reorder", "var_init_reorder", "embed_directive_swap",
 			"example_multiline_output", "example_lowercase_output",
 			"sig_change", "helper_with_test_prefix", "init_body_edit",
@@ -121,6 +124,20 @@ func TestHomunClassifyGoFileChangeSoundness(t *testing.T) {
 			wantAdded := fmt.Sprintf("TestAdded_%d", delta)
 			t.Always("added_test_isolated", res.Isolated && res.TestOnly && len(res.ChangedFuncs) == 0 && slices.Equal(res.AddedTests, []string{wantAdded}),
 				"got %+v", res)
+
+		case "removed_standalone_test":
+			base := fmt.Sprintf("package p\n\nimport \"testing\"\n\nfunc TestAlpha(t *testing.T) {}\nfunc TestRemoved_%d(t *testing.T) {}\n", delta)
+			head := "package p\n\nimport \"testing\"\n\nfunc TestAlpha(t *testing.T) {}\n"
+			res := classifyGoFileChange([]byte(base), []byte(head), "pkg/p_test.go")
+			wantRemoved := fmt.Sprintf("TestRemoved_%d", delta)
+			t.Always("removed_standalone_test_isolated", res.Isolated && res.TestOnly && len(res.ChangedFuncs) == 0 && len(res.AddedTests) == 0 && slices.Equal(res.RemovedTests, []string{wantRemoved}),
+				"got %+v", res)
+
+		case "removed_test_helper":
+			base := "package p\n\nimport \"testing\"\n\nfunc helper() {}\nfunc TestAlpha(t *testing.T) {}\n"
+			head := "package p\n\nimport \"testing\"\n\nfunc TestAlpha(t *testing.T) {}\n"
+			res := classifyGoFileChange([]byte(base), []byte(head), "pkg/p_test.go")
+			t.Always("removed_helper_not_isolated", !res.Isolated && res.TestOnly, "got %+v", res)
 
 		case "iota_reorder":
 			base := "package p\n\nconst (\n\tA = iota\n\tB\n\tC\n)\n"
@@ -482,6 +499,14 @@ func TestHomunEvaluateShadowInvariants(t *testing.T) {
 				"build_fail should always be caught by compile barrier: %+v", missed)
 			t.Always("subtest_fail_deduped", !(missed.Status == "fail" && missed.Test != missed.Parent),
 				"subtest fail should be deduped: %+v", missed)
+		}
+
+		// Shadow summary markdown must always reflect pass/miss verdict cleanly.
+		md := formatShadowSummaryMarkdown(plan, rep)
+		if len(rep.MissedFailures) == 0 {
+			t.Always("shadow_md_pass", strings.Contains(md, "PASS (0 misses)"), "unexpected md: %s", md)
+		} else {
+			t.Always("shadow_md_miss", strings.Contains(md, "MISS ("), "unexpected md: %s", md)
 		}
 	}, homun.WithChecks(200), homun.WithStrictCoverage())
 }

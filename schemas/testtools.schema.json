@@ -92,6 +92,12 @@
           "default": true,
           "description": "Merge built-in uncertain test defaults (['Homun']) with tests.uncertain."
         },
+        "max_stale_commits": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 20,
+          "description": "Maximum ancestor commit distance allowed when bridging a stale index in testimpact plan (0 requires exact match). Overridden by CLI -max-stale-commits."
+        },
         "no_split": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
@@ -101,6 +107,12 @@
           "type": "string",
           "minLength": 1,
           "description": "Default testfast target duration per process partition (Go duration syntax, e.g. '8s'). Overridden by CLI -part."
+        },
+        "retry": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Default testfast flaky-test retry count. Overridden by CLI -retry."
         },
         "strict_wait": {
           "type": "boolean",

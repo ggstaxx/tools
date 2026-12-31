@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"slices"
@@ -154,4 +155,68 @@ func TestHomunSplitRunFilterInvariants(t *testing.T) {
 		t.Always("exact_split", gotTop == wantTop && gotSub == wantSub,
 			"expr=%q got=(%q, %q) want=(%q, %q)", expr, gotTop, gotSub, wantTop, wantSub)
 	}, homun.WithChecks(200), homun.WithStrictCoverage())
+}
+
+func TestHomunPartQueueLPTInvariants(t *testing.T) {
+	t.Parallel()
+
+	homun.Check(t, func(t *homun.T) {
+		costs := t.Draw("costs", gen.SliceOf(gen.IntRange(0, 10000), 0, 40))
+		t.CoverBool("non_empty", 70, 2, len(costs) > 0)
+
+		q := newPartQueue()
+		parts := make([]part, len(costs))
+		for i, c := range costs {
+			parts[i] = part{cost: time.Duration(c) * time.Millisecond}
+		}
+		q.Push(parts...)
+		q.Close()
+
+		var popped []int
+		for {
+			p, ok := q.Pop(context.Background())
+			if !ok {
+				break
+			}
+			popped = append(popped, int(p.cost/time.Millisecond))
+		}
+		want := slices.Clone(costs)
+		slices.SortFunc(want, func(a, b int) int { return b - a })
+		t.Always("lpt_descending_order", slices.Equal(popped, want), "got=%v want=%v", popped, want)
+	}, homun.WithChecks(150), homun.WithStrictCoverage())
+}
+
+func TestHomunMergeTimingCacheEMAInvariants(t *testing.T) {
+	t.Parallel()
+
+	homun.Check(t, func(t *homun.T) {
+		oldDur := time.Duration(t.Draw("old_ms", gen.IntRange(10, 5000))) * time.Millisecond
+		newDur := time.Duration(t.Draw("new_ms", gen.IntRange(10, 5000))) * time.Millisecond
+		prune := t.Draw("prune", gen.Bool())
+		t.CoverBool("prune", 25, 25, prune)
+
+		prev := map[string]time.Duration{
+			planfmt.SetupTimingKey: 100 * time.Millisecond,
+			"TestShared":           oldDur,
+			"TestDeleted":          500 * time.Millisecond,
+		}
+		cur := map[string]time.Duration{
+			planfmt.SetupTimingKey: 200 * time.Millisecond,
+			"TestShared":           newDur,
+			"TestBrandNew":         300 * time.Millisecond,
+		}
+		var keep []string
+		if prune {
+			keep = []string{"TestShared", "TestBrandNew"}
+		}
+
+		merged := mergeTimingCache(prev, cur, keep)
+		lo, hi := min(oldDur, newDur), max(oldDur, newDur)
+		t.Always("ema_within_bounds", merged["TestShared"] >= lo && merged["TestShared"] <= hi,
+			"EMA %v outside [%v, %v]", merged["TestShared"], lo, hi)
+		t.Always("new_test_stored", merged["TestBrandNew"] == 300*time.Millisecond, "missing TestBrandNew")
+		t.Always("setup_preserved", merged[planfmt.SetupTimingKey] > 0, "setup lost")
+		_, hasDeleted := merged["TestDeleted"]
+		t.Always("prune_behavior_exact", hasDeleted != prune, "prune=%v hasDeleted=%v", prune, hasDeleted)
+	}, homun.WithChecks(150), homun.WithStrictCoverage())
 }

@@ -5,6 +5,7 @@ package planfmt
 import (
 	"bufio"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,19 +30,33 @@ const (
 
 // Plan describes how testfast should compile or execute each package.
 type Plan struct {
-	SchemaVersion  int                    `json:"schema_version"`
-	Mode           string                 `json:"mode"` // "impact" | "full" | "shadow"
-	BaseCommit     string                 `json:"base_commit,omitempty"`
-	HeadCommit     string                 `json:"head_commit,omitempty"`
-	FallbackReason string                 `json:"fallback_reason,omitempty"`
-	Packages       map[string]PackagePlan `json:"packages"`
+	SchemaVersion      int                    `json:"schema_version"`
+	Mode               string                 `json:"mode"` // "impact" | "full" | "shadow"
+	BaseCommit         string                 `json:"base_commit,omitempty"`
+	HeadCommit         string                 `json:"head_commit,omitempty"`
+	IndexCommit        string                 `json:"index_commit,omitempty"`
+	StaleCommits       int                    `json:"stale_commits,omitempty"`
+	FallbackReason     string                 `json:"fallback_reason,omitempty"`
+	IndexedTotalTests  int                    `json:"indexed_total_tests,omitempty"`
+	SelectedTotalTests int                    `json:"selected_total_tests,omitempty"`
+	WideningCauses     []WideningCause        `json:"widening_causes,omitempty"`
+	Packages           map[string]PackagePlan `json:"packages"`
+}
+
+// WideningCause records a change source that widened one or more target
+// packages to mode "all".
+type WideningCause struct {
+	Source           string `json:"source"`
+	Reason           string `json:"reason"`
+	AffectedPackages int    `json:"affected_packages"`
 }
 
 // PackagePlan controls compilation and execution of a single Go package.
 type PackagePlan struct {
-	Mode   string   `json:"mode"` // "all" | "select" | "build_only"
-	Tests  []string `json:"tests,omitempty"`
-	Reason string   `json:"reason,omitempty"`
+	Mode    string   `json:"mode"` // "all" | "select" | "build_only"
+	Tests   []string `json:"tests,omitempty"`
+	Reason  string   `json:"reason,omitempty"`
+	Reasons []string `json:"reasons,omitempty"`
 }
 
 // TestEvent is a structured per-test or package-level execution record written
@@ -50,7 +65,7 @@ type TestEvent struct {
 	Package    string  `json:"package"`
 	Test       string  `json:"test,omitempty"`
 	Parent     string  `json:"parent,omitempty"`
-	Status     string  `json:"status"` // pass | fail | skip | build_fail | panic | timeout | no_event
+	Status     string  `json:"status"` // pass | fail | skip | flaky | build_fail | panic | timeout | no_event
 	DurationMs float64 `json:"duration_ms,omitempty"`
 	Detail     string  `json:"detail,omitempty"`
 }
@@ -319,4 +334,129 @@ func AnchoredRunRegexp(tests []string) string {
 		quoted[i] = regexp.QuoteMeta(name)
 	}
 	return "^(" + strings.Join(quoted, "|") + ")$"
+}
+
+type junitTestSuites struct {
+	XMLName  xml.Name         `xml:"testsuites"`
+	Tests    int              `xml:"tests,attr"`
+	Failures int              `xml:"failures,attr"`
+	Skipped  int              `xml:"skipped,attr"`
+	Time     string           `xml:"time,attr"`
+	Suites   []junitTestSuite `xml:"testsuite"`
+}
+
+type junitTestSuite struct {
+	Name     string          `xml:"name,attr"`
+	Tests    int             `xml:"tests,attr"`
+	Failures int             `xml:"failures,attr"`
+	Skipped  int             `xml:"skipped,attr"`
+	Time     string          `xml:"time,attr"`
+	Cases    []junitTestCase `xml:"testcase"`
+}
+
+type junitTestCase struct {
+	ClassName string        `xml:"classname,attr"`
+	Name      string        `xml:"name,attr"`
+	Time      string        `xml:"time,attr"`
+	Failure   *junitFailure `xml:"failure,omitempty"`
+	Skipped   *junitSkipped `xml:"skipped,omitempty"`
+}
+
+type junitFailure struct {
+	Message string `xml:"message,attr"`
+	Type    string `xml:"type,attr,omitempty"`
+	Body    string `xml:",chardata"`
+}
+
+type junitSkipped struct {
+	Message string `xml:"message,attr,omitempty"`
+}
+
+// WriteJUnitXML atomically writes structured test events in JUnit XML format
+// grouped by Go package. Subtest events are emitted alongside top-level events
+// unless a package-level failure (build_fail/panic/timeout/no_event) occurred.
+func WriteJUnitXML(path string, events []TestEvent) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	byPkg := make(map[string][]TestEvent)
+	for _, ev := range events {
+		byPkg[ev.Package] = append(byPkg[ev.Package], ev)
+	}
+	pkgNames := make([]string, 0, len(byPkg))
+	for p := range byPkg {
+		pkgNames = append(pkgNames, p)
+	}
+	slices.Sort(pkgNames)
+
+	var root junitTestSuites
+	var totalMs float64
+
+	for _, pkgName := range pkgNames {
+		evs := byPkg[pkgName]
+		suite := junitTestSuite{Name: pkgName}
+		var suiteMs float64
+
+		for _, ev := range evs {
+			// Skip subtest events when top-level events carry the summary, except
+			// keep subtests if they failed or skipped for visibility.
+			if ev.Test != "" && ev.Parent != "" && ev.Test != ev.Parent && ev.Status == "pass" {
+				continue
+			}
+			name := ev.Test
+			if name == "" {
+				name = "(" + ev.Status + ")"
+			}
+			tc := junitTestCase{
+				ClassName: pkgName,
+				Name:      name,
+				Time:      fmt.Sprintf("%.3f", ev.DurationMs/1000.0),
+			}
+			suiteMs += ev.DurationMs
+			suite.Tests++
+			switch ev.Status {
+			case "pass", "flaky":
+			case "skip":
+				suite.Skipped++
+				tc.Skipped = &junitSkipped{Message: ev.Detail}
+			default:
+				suite.Failures++
+				msg := ev.Detail
+				if msg == "" {
+					msg = ev.Status
+				}
+				tc.Failure = &junitFailure{
+					Message: msg,
+					Type:    ev.Status,
+					Body:    ev.Detail,
+				}
+			}
+			suite.Cases = append(suite.Cases, tc)
+		}
+		suite.Time = fmt.Sprintf("%.3f", suiteMs/1000.0)
+		root.Suites = append(root.Suites, suite)
+		root.Tests += suite.Tests
+		root.Failures += suite.Failures
+		root.Skipped += suite.Skipped
+		totalMs += suiteMs
+	}
+	root.Time = fmt.Sprintf("%.3f", totalMs/1000.0)
+
+	body, err := xml.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	data := append([]byte(xml.Header), body...)
+	data = append(data, '\n')
+
+	tmp := path + ".tmp." + strconv.Itoa(os.Getpid())
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

@@ -72,6 +72,7 @@ type GoDiffResult struct {
 	Reason       string
 	ChangedFuncs []string
 	AddedTests   []string
+	RemovedTests []string
 	TestOnly     bool
 }
 
@@ -247,16 +248,25 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 			changedTests = append(changedTests, hf.name)
 		}
 	}
-	if len(seen) != len(baseBySig) {
-		return GoDiffResult{Isolated: false, Reason: "function or test removed from test file", TestOnly: true}
+	var removedTests []string
+	for sig, bf := range baseBySig {
+		if _, ok := seen[sig]; ok {
+			continue
+		}
+		if !bf.standaloneTest {
+			return GoDiffResult{Isolated: false, Reason: "test helper or TestMain removed: " + bf.name, TestOnly: true}
+		}
+		removedTests = append(removedTests, bf.name)
 	}
 
 	slices.Sort(changedTests)
 	slices.Sort(addedTests)
+	slices.Sort(removedTests)
 	return GoDiffResult{
 		Isolated:     true,
 		ChangedFuncs: changedTests,
 		AddedTests:   addedTests,
+		RemovedTests: removedTests,
 		TestOnly:     true,
 	}
 }
@@ -553,12 +563,13 @@ type pkgGraphNode struct {
 
 type pkgGraph struct {
 	modPath    string
+	modRel     string
 	nodes      map[string]*pkgGraphNode
 	revDeps    map[string]map[string]struct{}
 	embedOwner map[string]map[string]struct{}
 }
 
-func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *config.Config) (*pkgGraph, error) {
+func loadPkgGraph(ctx context.Context, modDir, modPath, modRel, tags string, cfg *config.Config) (*pkgGraph, error) {
 	args := []string{
 		"list",
 		"-json=ImportPath,Dir,TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports,EmbedFiles,TestEmbedFiles,XTestEmbedFiles",
@@ -568,7 +579,7 @@ func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *config.Co
 	}
 	args = append(args, "./...")
 	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = dir
+	cmd.Dir = modDir
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("go list package graph: %w", err)
@@ -581,7 +592,7 @@ func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *config.Co
 		}
 		nodes = append(nodes, n)
 	}
-	g := buildPkgGraph(modPath, nodes)
+	g := buildPkgGraphWithModRel(modPath, modRel, nodes)
 
 	if cfg != nil {
 		for _, bc := range cfg.BinaryConsumers() {
@@ -602,7 +613,7 @@ func loadPkgGraph(ctx context.Context, dir, modPath, tags string, cfg *config.Co
 			}
 			extraArgs = append(extraArgs, "./"+strings.TrimPrefix(rel, "./"))
 			extraCmd := exec.CommandContext(ctx, "go", extraArgs...)
-			extraCmd.Dir = dir
+			extraCmd.Dir = modDir
 			if extraOut, err := extraCmd.Output(); err == nil {
 				var extraNodes []pkgGraphNode
 				for dec := json.NewDecoder(bytes.NewReader(extraOut)); dec.More(); {
@@ -631,8 +642,13 @@ func (g *pkgGraph) knownPackages() []string {
 }
 
 func buildPkgGraph(modPath string, nodes []pkgGraphNode) *pkgGraph {
+	return buildPkgGraphWithModRel(modPath, "", nodes)
+}
+
+func buildPkgGraphWithModRel(modPath, modRel string, nodes []pkgGraphNode) *pkgGraph {
 	g := &pkgGraph{
 		modPath:    modPath,
+		modRel:     modRel,
 		nodes:      make(map[string]*pkgGraphNode, len(nodes)),
 		revDeps:    make(map[string]map[string]struct{}, len(nodes)),
 		embedOwner: make(map[string]map[string]struct{}),
@@ -666,11 +682,12 @@ func (g *pkgGraph) mergeNodes(nodes []pkgGraphNode) {
 		pkgRel = strings.TrimPrefix(pkgRel, "/")
 		addEmbeds := func(files []string) {
 			for _, ef := range files {
-				rel := path.Clean(path.Join(pkgRel, ef))
-				m := g.embedOwner[rel]
+				modFileRel := path.Clean(path.Join(pkgRel, ef))
+				repoRel := repoRelFromMod(g.modRel, modFileRel)
+				m := g.embedOwner[repoRel]
 				if m == nil {
 					m = make(map[string]struct{})
-					g.embedOwner[rel] = m
+					g.embedOwner[repoRel] = m
 				}
 				m[n.ImportPath] = struct{}{}
 			}
