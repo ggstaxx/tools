@@ -80,12 +80,26 @@ jobs:
         run: testimpact shadow -plan "$RUNNER_TEMP/plan.json" -events "$RUNNER_TEMP/events.jsonl" -summary "$GITHUB_STEP_SUMMARY" -fail-on-miss
       - name: Audit repository config
         run: testimpact check-config -audit
-      - name: Exercise incremental indexing and query HEAD
+      - name: Compare incremental and fresh HEAD coverage
+        shell: bash
         run: |
           test -z "$(git status --porcelain)"
           testimpact index -prev "$RUNNER_TEMP/index.json.gz" -out "$RUNNER_TEMP/head-prev.json.gz"
+          testimpact index -out "$RUNNER_TEMP/head-fresh.json.gz"
+          # IDs are local to each index. A full rebuild after invalidation is valid.
+          for index in head-prev head-fresh; do
+            gzip -dc "$RUNNER_TEMP/$index.json.gz" | jq -c '
+              . as $idx | .symbols | to_entries[] as $symbol |
+              $symbol.value[] as $id | $idx.cohorts[$id] |
+              select(.uncertain | not) |
+              [$symbol.key, $idx.packages[.pkg_id], .name]
+            ' | LC_ALL=C sort > "$RUNNER_TEMP/$index.hits"
+          done
+          diff -u "$RUNNER_TEMP/head-fresh.hits" "$RUNNER_TEMP/head-prev.hits"
+      - name: Query HEAD and check spot mode
+        run: |
           testimpact affected -index "$RUNNER_TEMP/head-prev.json.gz" internal/planfmt/planfmt.go
-          testimpact plan -index "$RUNNER_TEMP/head-prev.json.gz" -base HEAD -mode spot -out "$RUNNER_TEMP/head-spot.json"
+          testimpact plan -index "$RUNNER_TEMP/head-prev.json.gz" -base HEAD -mode spot -spot-percent 5 -out "$RUNNER_TEMP/head-spot.json"
           jq -e '.mode == "spot"' "$RUNNER_TEMP/head-spot.json"
       - name: Check spot sampling and portable verdicts
         run: bash .github/scripts/dogfood.sh

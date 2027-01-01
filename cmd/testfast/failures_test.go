@@ -316,8 +316,17 @@ func FuzzFailureStoreDecode(f *testing.F) {
 		if err != nil {
 			return
 		}
-		for _, entries := range s.Packages {
-			for _, entry := range entries {
+		if s.SchemaVersion != 1 || s.Packages == nil {
+			t.Fatal("accepted invalid failure store")
+		}
+		for key, entries := range s.Packages {
+			if key == "" || entries == nil {
+				t.Fatal("accepted empty package key or null entries")
+			}
+			for name, entry := range entries {
+				if name == "" {
+					t.Fatal("accepted empty test name")
+				}
 				if entry.Gen == 0 || entry.Gen > s.NextGen {
 					t.Fatal("accepted invalid generation")
 				}

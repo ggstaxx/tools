@@ -4,7 +4,9 @@ Lightweight Go developer & CI acceleration tools for large multi-package Go repo
 
 ## v0.6.0 Migration Note
 
-Upgrade both tools together. `planfmt.SchemaVersion` and `indexfmt.SchemaVersion` are now **4**. Re-index on a clean base checkout, start a new CI index cache key, and regenerate plans. Upgrade before adding `tests.spot_percent` or `tests.verdict_cache` because v0.5.0 binaries reject unknown config keys.
+Upgrade both tools together. `planfmt.SchemaVersion` and `indexfmt.SchemaVersion` are now **4**. Upgrade before adding `tests.spot_percent` or `tests.verdict_cache` because v0.5.0 binaries reject unknown config keys.
+
+Before regenerating v4 artifacts, remove or move aside any v0.5.0 `.tia/index.json.gz` and `plan.json` files, or pass new `-out` paths. v0.6.0 validates existing output files before overwriting them or excluding them from worktree checks. Start a new CI index cache key, re-index on a clean base checkout, and regenerate plans.
 
 ## Install
 

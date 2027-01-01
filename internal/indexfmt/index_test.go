@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -196,6 +197,49 @@ func TestExactBuildTags(t *testing.T) {
 	}
 }
 
+func assertDecodedIndex(t *testing.T, idx *Index) {
+	t.Helper()
+	if idx == nil || idx.Symbols == nil || len(idx.PkgAllTests) != len(idx.Packages) {
+		t.Fatal("missing index, symbols, or package test lists")
+	}
+	for symbol, ids := range idx.Symbols {
+		prev := -1
+		for _, id := range ids {
+			if id <= prev || id >= len(idx.Cohorts) {
+				t.Fatalf("invalid cohort ID %d for %q", id, symbol)
+			}
+			prev = id
+		}
+	}
+	seen := make([]map[string]bool, len(idx.Packages))
+	for id, c := range idx.Cohorts {
+		if c.ID != id || c.PkgID < 0 || c.PkgID >= len(seen) || len(c.Tests) == 0 {
+			t.Fatalf("invalid cohort %d", id)
+		}
+		if seen[c.PkgID] == nil {
+			seen[c.PkgID] = make(map[string]bool)
+		}
+		for _, name := range c.Tests {
+			if name == "" || seen[c.PkgID][name] {
+				t.Fatalf("empty or repeated test %q in cohort %d", name, id)
+			}
+			seen[c.PkgID][name] = true
+		}
+	}
+	for pid, tests := range seen {
+		names, ok := idx.PkgAllTests[strconv.Itoa(pid)]
+		if !ok || len(names) != len(tests) {
+			t.Fatalf("incomplete test partition for package %d", pid)
+		}
+		for _, name := range names {
+			if !tests[name] {
+				t.Fatalf("missing or repeated test %q for package %d", name, pid)
+			}
+			delete(tests, name)
+		}
+	}
+}
+
 func FuzzDecodeIndex(f *testing.F) {
 	body, err := json.Marshal(validIndex())
 	if err != nil {
@@ -217,15 +261,17 @@ func FuzzDecodeIndex(f *testing.F) {
 			return
 		}
 		// Mutate JSON directly as well as exercising gzip framing and checksums.
+		var input io.Reader = bytes.NewReader(data)
 		if bytes.HasPrefix(data, []byte{0x1f, 0x8b}) {
-			r, err := gzip.NewReader(bytes.NewReader(data))
+			r, err := gzip.NewReader(input)
 			if err != nil {
 				return
 			}
 			defer r.Close()
-			_, _ = decodeIndex(r, 1<<20)
-			return
+			input = r
 		}
-		_, _ = decodeIndex(bytes.NewReader(data), 1<<20)
+		if idx, err := decodeIndex(input, 1<<20); err == nil {
+			assertDecodedIndex(t, idx)
+		}
 	})
 }
