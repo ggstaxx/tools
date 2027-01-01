@@ -25,6 +25,14 @@ import (
 // reporting a result. A part only passes once every one of its tests has.
 func executePartWithRetry(ctx context.Context, p part, o options) (observations, []planfmt.TestEvent, string, []flakyRecord, error) {
 	times, events, out, err := p.exec(ctx, o)
+	firstFailed := make(map[string]bool)
+	for i := range events {
+		ev := &events[i]
+		if ev.Contradiction {
+			ev.FirstAttemptFailed = true
+			firstFailed[ev.Test] = true
+		}
+	}
 	var obs observations
 	obs.observe(times, events)
 	if err == nil || o.retry <= 0 || ctx.Err() != nil {
@@ -41,6 +49,7 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 	// settle records final results, marking tests that failed before as flaky.
 	settle := func(evs []planfmt.TestEvent) {
 		for _, ev := range evs {
+			ev.FirstAttemptFailed = firstFailed[ev.Test]
 			if _, failed := failedOnce[ev.Test]; failed && ev.Test != "" && ev.Test == ev.Parent {
 				if ev.Status == "pass" {
 					ev.Status = "flaky"
@@ -66,7 +75,7 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		if len(failed) == 0 {
 			pkgFailure = true
 		}
-		next := part{pkg: p.pkg, tests: rerun, subSuffix: p.subSuffix}
+		next := part{pkg: p.pkg, tests: rerun, subSuffix: p.subSuffix, spot: p.spot}
 		if len(rerun) == 0 || len(rerun) == len(cur.tests) || len(next.runRegexp()) > planfmt.MaxRunArgBytes {
 			// Nothing to single out (or too much to name): repeat the same run.
 			next = cur
@@ -90,10 +99,10 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		obs.observe(rTimes, events)
 	}
 
-	if err != nil {
-		return obs, append(settled, events...), out, flakies, err
-	}
 	settle(events)
+	if err != nil {
+		return obs, settled, out, flakies, err
+	}
 	if pkgFailure || len(flakies) == 0 {
 		flakies = append(flakies, flakyRecord{pkg: p.ImportPath, test: "(package)"})
 		settled = append(settled, planfmt.TestEvent{
@@ -103,6 +112,14 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		})
 	}
 	return obs, settled, out, flakies, nil
+}
+
+// Go applies -test.count to tests and fuzz seeds, but examples run once.
+func expectedResults(name string, count int) int {
+	if strings.HasPrefix(name, "Example") {
+		return 1
+	}
+	return count
 }
 
 // unsettledTests returns the tests of planned that failed or reported fewer
@@ -115,13 +132,13 @@ func unsettledTests(planned []string, events []planfmt.TestEvent, count int) []s
 			continue
 		}
 		results[ev.Test]++
-		if ev.Status == "fail" {
+		if failedEvent(ev) {
 			failed[ev.Test] = true
 		}
 	}
 	var out []string
 	for _, name := range planned {
-		if failed[name] || results[name] < count {
+		if failed[name] || results[name] < expectedResults(name, count) {
 			out = append(out, name)
 		}
 	}
@@ -132,7 +149,7 @@ func failedTopLevelTests(events []planfmt.TestEvent) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	for _, ev := range events {
-		if ev.Status == "fail" && ev.Test != "" && ev.Test == ev.Parent {
+		if failedEvent(ev) && ev.Test != "" && ev.Test == ev.Parent {
 			if _, ok := seen[ev.Test]; !ok {
 				seen[ev.Test] = struct{}{}
 				out = append(out, ev.Test)
@@ -143,9 +160,22 @@ func failedTopLevelTests(events []planfmt.TestEvent) []string {
 	return out
 }
 
+func failedEvent(ev planfmt.TestEvent) bool {
+	switch ev.Status {
+	case "fail", "panic", "timeout", "no_event":
+		return true
+	}
+	return false
+}
+
 func emitFailureAnnotations(repoRoot string, p *pkg, events []planfmt.TestEvent, execErr error) {
 	emitted := false
 	for _, ev := range events {
+		if ev.Contradiction && ev.Test == ev.Parent {
+			emitGHAAnnotation("error", annotationFile(repoRoot, p.Dir, ev.File), ev.Line, "SOUNDNESS CONTRADICTION "+p.ImportPath+" "+ev.Test, cmp.Or(ev.Detail, execErr.Error()))
+			emitted = true
+			continue
+		}
 		switch ev.Status {
 		case "fail":
 			if ev.Test != "" && ev.Test == ev.Parent {
@@ -243,11 +273,72 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 	}
 	outStr := out.String()
 	times, events := planfmt.ParseTestOutput(p.ImportPath, outStr, wall, err)
+	events, err = p.checkAttempt(events, o.count, err)
 	for i := range events {
 		events[i].Detail = indexfmt.RedactGoFlags(events[i].Detail)
 		events[i].Output = indexfmt.RedactGoFlags(events[i].Output)
 	}
 	return times, events, indexfmt.RedactGoFlags(planfmt.DisplayTestOutput(outStr)), err
+}
+
+// checkAttempt runs before retries can discard evidence. A mixed no_split
+// process may die while an unrelated spot test is running in parallel.
+// Only explicit test failures are attributable in that case.
+func (p part) checkAttempt(events []planfmt.TestEvent, count int, err error) ([]planfmt.TestEvent, error) {
+	mixed := !p.spot && len(p.spotSet) > 0 && slices.ContainsFunc(p.tests, func(name string) bool { return p.spotSet[name] })
+	if mixed {
+		events = slices.DeleteFunc(events, func(ev planfmt.TestEvent) bool {
+			return ev.Unfinished && p.spotSet[ev.Parent]
+		})
+	}
+	results := make(map[string]int, len(p.tests))
+	packageFailure := false
+	for i := range events {
+		ev := &events[i]
+		if ev.Test == "" {
+			packageFailure = true
+			continue
+		}
+		if ev.Test == ev.Parent {
+			results[ev.Test]++
+		}
+		if failedEvent(*ev) && err == nil {
+			err = fmt.Errorf("%s failed despite successful process exit", ev.Test)
+		}
+		if p.spotSet[ev.Parent] {
+			ev.SpotCheck = true
+			ev.Contradiction = failedEvent(*ev)
+			if ev.Status == "skip" {
+				ev.Detail = "unverified (skipped spot check)"
+			}
+		}
+	}
+	// TestMain may exit successfully without invoking m.Run. A successful
+	// process alone is never evidence that the requested tests completed.
+	for _, name := range p.tests {
+		if results[name] >= expectedResults(name, count) {
+			continue
+		}
+		detail := "missing terminal result for " + name
+		if err == nil {
+			err = errors.New(detail)
+		}
+		if p.spot {
+			events = append(events, planfmt.TestEvent{Package: p.ImportPath, Test: name, Parent: name, Status: "no_event", Detail: detail, SpotCheck: true, Contradiction: true})
+		} else if !packageFailure {
+			events = append(events, planfmt.TestEvent{Package: p.ImportPath, Status: "no_event", Detail: detail})
+			packageFailure = true
+		}
+	}
+	if mixed && packageFailure {
+		err = fmt.Errorf("unattributed package failure: %w", err)
+		for i := range events {
+			if events[i].Test == "" {
+				events[i].Detail = "unattributed package failure: " + events[i].Detail
+			}
+		}
+	}
+	return events, err
 }
 
 // observations includes every attempt, even when the public event stream

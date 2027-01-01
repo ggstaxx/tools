@@ -246,3 +246,18 @@ func TestEventsManifestRoundTrip(t *testing.T) {
 		t.Fatalf("legacy file: %+v %v", meta, err)
 	}
 }
+
+func TestJUnitContradictionOverridesStatus(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "junit.xml")
+	var events []TestEvent
+	for _, status := range []string{"pass", "flaky", "skip", "fail"} {
+		events = append(events, TestEvent{Package: "p", Test: "TestA/" + status, Parent: "TestA", Status: status, Contradiction: true})
+	}
+	if err := WriteJUnitXML(path, events); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Count(string(data), `type="soundness_contradiction"`) != len(events) {
+		t.Fatalf("%s %v", data, err)
+	}
+}

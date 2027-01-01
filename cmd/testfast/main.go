@@ -134,15 +134,16 @@ type flakyRecord struct {
 }
 
 type runStats struct {
-	ok         bool
-	packages   int
-	parts      int
-	elapsed    time.Duration
-	built      time.Duration
-	failedPkgs []string
-	flakyTests []flakyRecord
-	results    map[string]map[string]time.Duration
-	modPrefix  string
+	ok             bool
+	packages       int
+	parts          int
+	elapsed        time.Duration
+	built          time.Duration
+	failedPkgs     []string
+	flakyTests     []flakyRecord
+	contradictions []planfmt.TestEvent
+	results        map[string]map[string]time.Duration
+	modPrefix      string
 }
 
 func (o *options) normalize() {
@@ -304,7 +305,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	ok := true
 	failedSet := map[string]struct{}{}
 	flakySet := map[flakyRecord]struct{}{}
-	var allEvents []planfmt.TestEvent
+	var allEvents, contradictions []planfmt.TestEvent
 	results := map[string]map[string]time.Duration{}
 	var totalParts atomic.Int64
 	var mu sync.Mutex
@@ -332,6 +333,17 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 					return
 				}
 				mu.Lock()
+				for _, ev := range events {
+					if ev.Contradiction && ev.Test == ev.Parent {
+						contradictions = append(contradictions, ev)
+						fmt.Printf("SOUNDNESS CONTRADICTION (possible TIA miss): %s %s\n", ev.Package, ev.Test)
+						fmt.Println("  This test was skipped by the TIA plan but failed during spot check.")
+						fmt.Println("  Check for unconfigured deps.assets, deps.binaries, tests.uncertain, or external state.")
+					}
+					if ev.SpotCheck && ev.Status == "skip" {
+						fmt.Printf("SPOT unverified (skipped): %s %s\n", ev.Package, ev.Test)
+					}
+				}
 				if execErr != nil {
 					ok = false
 					failedSet[p.ImportPath] = struct{}{}
@@ -344,7 +356,11 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 				for _, fl := range flakies {
 					flakySet[fl] = struct{}{}
 					if o.ghaAnnotations {
-						emitGHAAnnotation("warning", "", 0, fmt.Sprintf("FLAKY %s %s", fl.pkg, fl.test), "passed after retry")
+						title := "FLAKY"
+						if p.spotSet[fl.test] {
+							title = "SPOT FLAKY"
+						}
+						emitGHAAnnotation("warning", "", 0, fmt.Sprintf("%s %s %s", title, fl.pkg, fl.test), "passed after retry")
 					}
 				}
 				allEvents = append(allEvents, events...)
@@ -359,7 +375,11 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 		if runCtx.Err() != nil {
 			return
 		}
-		buildOnly := hasImpactPlan && plan.Packages[p.ImportPath].Mode == "build_only"
+		var pp planfmt.PackagePlan
+		if hasImpactPlan {
+			pp = plan.Packages[p.ImportPath]
+		}
+		buildOnly := hasImpactPlan && pp.Mode == "build_only" && len(pp.SpotTests) == 0
 		if err := p.build(runCtx, o, buildOnly, hasImpactPlan, topRunExpr); err != nil {
 			if ctx.Err() != nil || (o.failFast && runCtx.Err() != nil) {
 				return
@@ -382,16 +402,16 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			return
 		}
 		p.discovered = slices.Clone(p.tests)
-		mode, selected, filtered, warn := planfmt.ApplyPackagePlan(plan, p.ImportPath, p.tests)
-		if warn != "" {
+		selection := planfmt.ApplyPackagePlanV4(plan, p.ImportPath, p.tests)
+		if selection.Warning != "" {
 			mu.Lock()
-			fmt.Fprintf(os.Stderr, "testfast: %s\n", warn)
+			fmt.Fprintf(os.Stderr, "testfast: %s\n", selection.Warning)
 			mu.Unlock()
 		}
 		if o.failed {
-			selected, filtered = p.selectFailed()
+			selection.Impacted, selection.Filtered = p.selectFailed()
 		}
-		if (o.failed || hasImpactPlan || o.eventsPath != "") && o.run != "" && mode != "build_only" && len(selected) > 0 {
+		if (o.failed || hasImpactPlan || o.eventsPath != "") && o.run != "" && len(selection.Impacted)+len(selection.Spot) > 0 {
 			matched, err := p.listTests(runCtx, cmp.Or(topRunExpr, "."))
 			if err != nil {
 				if ctx.Err() != nil || (o.failFast && runCtx.Err() != nil) {
@@ -411,12 +431,18 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 				mu.Unlock()
 				return
 			}
-			selected = intersectTests(selected, matched)
-			filtered = true
+			selection.Impacted = intersectTests(selection.Impacted, matched)
+			selection.Spot = intersectTests(selection.Spot, matched)
 		}
-		p.planMode = mode
-		p.tests = selected
-		p.filtered = filtered || o.run != ""
+		p.planMode = selection.Mode
+		p.tests = slices.Concat(selection.Impacted, selection.Spot)
+		p.filtered = selection.Filtered || o.run != ""
+		if len(selection.Spot) > 0 {
+			p.spotSet = make(map[string]bool, len(selection.Spot))
+			for _, test := range selection.Spot {
+				p.spotSet[test] = true
+			}
+		}
 
 		if p.planMode == "build_only" {
 			return
@@ -436,6 +462,15 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 		manifest.Completed = runCtx.Err() == nil
 		for _, p := range pkgs {
 			manifest.DiscoveredInventory[p.ImportPath] = p.discovered
+		}
+		if plan != nil {
+			for name := range plan.Packages {
+				if _, built := manifest.DiscoveredInventory[name]; !built {
+					// Package patterns omitted a target. Never attest to an empty inventory.
+					manifest.DiscoveredInventory[name] = nil
+					manifest.Completed = false
+				}
+			}
 		}
 		if err := planfmt.WriteEventsJSONLWithManifest(o.eventsPath, allEvents, manifest); err != nil {
 			fmt.Fprintln(os.Stderr, "testfast: writing events:", err)
@@ -485,15 +520,16 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	})
 
 	stats := runStats{
-		ok:         ok,
-		packages:   len(pkgs),
-		parts:      int(totalParts.Load()),
-		elapsed:    time.Since(began),
-		built:      built,
-		failedPkgs: failedPkgs,
-		flakyTests: flakyTests,
-		results:    results,
-		modPrefix:  modPrefix,
+		ok:             ok,
+		packages:       len(pkgs),
+		parts:          int(totalParts.Load()),
+		elapsed:        time.Since(began),
+		built:          built,
+		failedPkgs:     failedPkgs,
+		flakyTests:     flakyTests,
+		contradictions: contradictions,
+		results:        results,
+		modPrefix:      modPrefix,
 	}
 	report(o, results)
 	for _, fl := range flakyTests {
@@ -514,9 +550,6 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 
 // planMismatch runs before any package can skip discovery or execution.
 func (o options) planMismatch(ctx context.Context, repoRoot, modRoot, modPath string, cfg *config.Config, plan *planfmt.Plan) string {
-	if plan.Mode == "spot" {
-		return "spot execution is not supported yet"
-	}
 	if o.race || o.short || o.count != 1 {
 		return "selective execution requires -count=1 without -race or -short"
 	}
@@ -682,6 +715,12 @@ func writeSummary(w io.Writer, o options, s runStats) error {
 		b.WriteString("\nFailed packages:\n")
 		for _, fp := range s.failedPkgs {
 			fmt.Fprintf(&b, "- `%s`\n", trimModPrefix(fp, s.modPrefix))
+		}
+	}
+	if len(s.contradictions) > 0 {
+		b.WriteString("\n#### Soundness Contradictions\n\n| Package | Test | Status |\n| --- | --- | --- |\n")
+		for _, ev := range s.contradictions {
+			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` |\n", ev.Package, ev.Test, ev.Status)
 		}
 	}
 	if len(s.flakyTests) > 0 {

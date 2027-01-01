@@ -194,11 +194,12 @@ func ParseTestOutput(importPath, out string, wall time.Duration, execErr error) 
 			for _, name := range started {
 				if running[name] {
 					events = append(events, TestEvent{
-						Package: importPath,
-						Test:    name,
-						Parent:  name,
-						Status:  "fail",
-						Detail:  "test did not finish: " + reason,
+						Package:    importPath,
+						Test:       name,
+						Parent:     name,
+						Status:     "fail",
+						Unfinished: true,
+						Detail:     "test did not finish: " + reason,
 					})
 				}
 			}

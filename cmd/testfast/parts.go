@@ -26,6 +26,7 @@ type pkg struct {
 	bin             string
 	tests           []string
 	discovered      []string
+	spotSet         map[string]bool
 	planMode        string
 	filtered        bool
 	previous        map[string]FailureEntry
@@ -37,6 +38,7 @@ type pkg struct {
 type part struct {
 	*pkg
 	tests     []string
+	spot      bool // isolated spot process
 	priority  int
 	cost      time.Duration
 	allTests  bool // true when this single part runs the entire package unfiltered
@@ -282,34 +284,46 @@ func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single
 	if len(p.tests) == 0 && !p.filtered && len(p.previous) > 0 {
 		return []part{{pkg: p, allTests: true, priority: 2}}
 	}
-	var first, rest []string
 	_, all := p.previous["*"]
+	if single {
+		parts := p.singlePart(took, p.filtered, suffix)
+		for i := range parts {
+			parts[i].spot = true
+			for _, name := range parts[i].tests {
+				if _, failed := p.previous[name]; failed || all {
+					parts[i].priority = 2
+				}
+				parts[i].spot = parts[i].spot && p.spotSet[name]
+			}
+		}
+		return parts
+	}
+
+	// Partition before splitting so even short packages use separate processes.
+	var first, rest [2][]string
 	for _, name := range p.tests {
-		if _, ok := p.previous[name]; ok {
-			first = append(first, name)
+		group := 0
+		if p.spotSet[name] {
+			group = 1
+		}
+		if _, failed := p.previous[name]; failed && !all {
+			first[group] = append(first[group], name)
 		} else {
-			rest = append(rest, name)
+			rest[group] = append(rest[group], name)
 		}
 	}
 	var parts []part
-	switch {
-	case single:
-		parts = p.singlePart(took, p.filtered, suffix)
-	case len(first) > 0 && !all:
-		// Both groups must use explicit regexps, even when each fits in one part.
-		parts = p.splitNames(first, took, math.MaxInt64, true, suffix)
-		for i := range parts {
-			parts[i].priority = 2
+	for group := range first {
+		filtered := p.filtered || len(p.spotSet) > 0 || len(first[group]) > 0
+		failed := p.splitNames(first[group], took, math.MaxInt64, true, suffix)
+		groupParts := append(failed, p.splitNames(rest[group], took, want, filtered, suffix)...)
+		for i := range groupParts {
+			groupParts[i].spot = group == 1
+			if all || i < len(failed) {
+				groupParts[i].priority = 2
+			}
 		}
-		parts = append(parts, p.splitNames(rest, took, want, true, suffix)...)
-		return parts
-	default:
-		parts = p.split(took, want, p.filtered, suffix)
-	}
-	if all || len(first) > 0 {
-		for i := range parts {
-			parts[i].priority = 2
-		}
+		parts = append(parts, groupParts...)
 	}
 	return parts
 }

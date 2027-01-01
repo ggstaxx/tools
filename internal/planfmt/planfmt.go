@@ -86,6 +86,7 @@ type TestEvent struct {
 	File               string  `json:"file,omitempty"`   // source file of the failure, as printed by package testing
 	Line               int     `json:"line,omitempty"`   // line in File
 	Output             string  `json:"output,omitempty"` // captured log of a failure (capped)
+	Unfinished         bool    `json:"-"`                // inferred from an interrupted process, no explicit FAIL record
 	SpotCheck          bool    `json:"spot_check,omitempty"`
 	Contradiction      bool    `json:"contradiction,omitempty"`
 	Cached             bool    `json:"cached,omitempty"`
@@ -462,6 +463,9 @@ func WriteJUnitXML(path string, events []TestEvent) error {
 		var suiteMs float64
 
 		for _, ev := range evs {
+			if ev.Contradiction {
+				ev.Status = "soundness_contradiction"
+			}
 			// Skip subtest events when top-level events carry the summary, except
 			// keep subtests if they failed or skipped for visibility.
 			if ev.Test != "" && ev.Parent != "" && ev.Test != ev.Parent && ev.Status == "pass" {

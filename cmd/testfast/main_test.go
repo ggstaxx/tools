@@ -530,7 +530,7 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			ok, err := run(t.Context(), o, []string{"."})
-			if err != nil || ok != (name == "valid") {
+			if err != nil || ok != (name == "valid" || name == "spot") {
 				t.Fatalf("ok=%v err=%v", ok, err)
 			}
 			if ok {
