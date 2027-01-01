@@ -228,7 +228,8 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	}
 	// Changes are judged from the commit the index describes.
 	copts := comparisonOptions{
-		cfg: cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
+		outputs: repoRelFiles(repoRoot, o.outPath, o.indexPath, o.summaryPath),
+		cfg:     cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
 		counts: o.counts, noBaseGraph: o.noBaseGraph, baseGraph: idx.BaseGraph, baseRev: idx.BaseCommit, headRev: headSHA,
 		headInPlace: headSHA == currentSHA && (o.worktree || requireCleanCheckout(ctx, repoRoot) == nil),
 	}
@@ -239,7 +240,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		if headSHA != currentSHA {
 			return fallback("-worktree needs -head to be the checked out commit")
 		}
-		exclude := repoRelFiles(repoRoot, o.outPath, o.indexPath, o.summaryPath)
+		exclude := copts.outputs
 		snap, err := worktree.Take(ctx, repoRoot, exclude)
 		if err != nil {
 			return fallback(fmt.Sprintf("snapshot working tree: %v", err))
@@ -552,7 +553,8 @@ func selectEditedTests(ctx context.Context, c *comparison, lookup *indexLookup, 
 		// Internal and external tests share one name in the index. Only
 		// publish a removal to fillPlan and sampleSpot after checking both.
 		if active && len(res.RemovedTests) > 0 {
-			for path, src := range sources {
+			for _, path := range slices.Sorted(maps.Keys(sources)) {
+				src := sources[path]
 				f, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
 				if err != nil {
 					sel.addAll(e.pkg, e.repoRel, "cannot inspect test declarations in "+path)

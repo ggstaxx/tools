@@ -51,9 +51,9 @@ func buildInput(name string) bool {
 
 // CheckIgnored rejects build inputs git add and ordinary status omit.
 // Scan individual files, including those below ignored directories.
-func CheckIgnored(ctx context.Context, root string, embeds ...string) error {
-	resolved := make(map[string]bool, len(embeds))
-	for _, file := range embeds {
+func CheckIgnored(ctx context.Context, root string, inputs ...string) error {
+	resolved := make(map[string]bool, len(inputs))
+	for _, file := range inputs {
 		resolved[file] = true
 	}
 	cmd := exec.CommandContext(ctx, "git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
@@ -62,12 +62,56 @@ func CheckIgnored(ctx context.Context, root string, embeds ...string) error {
 	if err != nil {
 		return fmt.Errorf("check ignored inputs: %w", err)
 	}
+	var cache string
+	cacheChecked := false
 	for name := range strings.SplitSeq(string(data), "\x00") {
-		if resolved[name] || !strings.HasPrefix(name, ".tia/") && buildInput(name) {
-			return fmt.Errorf("dirty checkout: ignored build input %q", name)
+		if !resolved[name] {
+			if !buildInput(name) {
+				continue
+			}
+			if !cacheChecked {
+				cacheChecked = true
+				cmd := exec.CommandContext(ctx, "go", "env", "GOMODCACHE")
+				cmd.Dir = root
+				if out, err := cmd.Output(); err == nil {
+					if real, err := CheckoutRoot(root); err == nil {
+						cache = ResolvedRel(real, strings.TrimSpace(string(out)))
+					}
+				}
+			}
+			if cachedSource(root, cache, name) {
+				continue
+			}
 		}
+
+		return fmt.Errorf("dirty checkout: ignored build input %q", name)
 	}
 	return nil
+}
+
+// Only exempt read-only sources from a completed versioned module download.
+// Explicitly linked inputs above always take precedence, including local
+// replacements nested under the cache directory.
+func cachedSource(root, cache, name string) bool {
+	if cache == "" || cache == "." {
+		return false
+	}
+	rel, ok := strings.CutPrefix(name, cache+"/")
+	if !ok {
+		return false
+	}
+	module, rest, ok := strings.Cut(rel, "@")
+	version, _, file := strings.Cut(rest, "/")
+	if !ok || !file || !strings.HasPrefix(version, "v") {
+		return false
+	}
+	hash := filepath.Join(root, cache, "cache", "download", module, "@v", version+".ziphash")
+	info, err := os.Lstat(filepath.Join(root, name))
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0222 != 0 {
+		return false
+	}
+	sum, err := os.ReadFile(hash)
+	return err == nil && len(sum) == 47 && strings.HasPrefix(string(sum), "h1:")
 }
 
 // CheckArtifact permits only exact, untracked, non-input paths. Outputs may
@@ -136,7 +180,7 @@ func CheckExclusion(ctx context.Context, root, name string) error {
 		if _, err := indexfmt.ReadIndex(full); err == nil {
 			return nil
 		}
-	} else if planfmt.IsPlanArtifact(full) {
+	} else if _, err := planfmt.ReadPlan(full); err == nil {
 		return nil
 	}
 	return fmt.Errorf("unrecognized tool artifact %q", name)

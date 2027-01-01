@@ -13,12 +13,14 @@ import (
 	"strings"
 
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 type rawDependency struct {
 	name, module, dir, owner string
 	standard                 bool
 	imports                  []string
+	embeds                   []string
 }
 
 // depGraph is the full build graph of one checkout: module packages plus every
@@ -26,12 +28,14 @@ type rawDependency struct {
 // slower to load than pkgGraph and answers questions pkgGraph cannot: which
 // module version provides a package, and what a package already links.
 type depGraph struct {
-	raw     map[string]rawDependency
-	outside string
-	modules map[string]string   // module identities by exact go list ID
-	forward map[string][]string // exact go list IDs, including test variants
-	pkgs    map[string]*depNode
-	rev     map[string]map[string]struct{} // package -> packages whose build or tests import it
+	inputs            map[string]worktree.Inputs
+	raw               map[string]rawDependency
+	outside           string
+	locationDependent bool
+	modules           map[string]string   // module identities by exact go list ID
+	forward           map[string][]string // exact go list IDs, including test variants
+	pkgs              map[string]*depNode
+	rev               map[string]map[string]struct{} // package -> packages whose build or tests import it
 }
 
 type depNode struct {
@@ -86,12 +90,13 @@ func loadDepGraph(ctx context.Context, root, modDir, tags string, extraPkgs []st
 }
 
 func listDepGraph(ctx context.Context, root, modDir, tags string, packages []string) (*depGraph, error) {
-	args := []string{"list", "-deps", "-test", "-json=ImportPath,Name,Dir,Standard,ForTest,Module,Imports"}
+	args := []string{"list", "-deps", "-test", "-json=ImportPath,Name,Dir,Standard,ForTest,Module,Imports," + worktree.InputFields}
 	if tags != "" {
 		args = append(args, "-tags", tags)
 	}
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
+	root, err := worktree.CheckoutRoot(root)
+	if err != nil {
+		return nil, err
 	}
 	g := newDepGraph()
 	for _, batch := range indexfmt.GoListBatches(packages) {
@@ -112,6 +117,7 @@ func listDepGraph(ctx context.Context, root, modDir, tags string, packages []str
 func (g *depGraph) mergeList(root string, out []byte) error {
 	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
 		var p struct {
+			worktree.Inputs
 			ImportPath, Name, Dir, ForTest string
 			Standard                       bool
 			Module                         *listedModule
@@ -120,19 +126,28 @@ func (g *depGraph) mergeList(root string, out []byte) error {
 		if err := dec.Decode(&p); err != nil {
 			return err
 		}
-		dir := resolvedRel(root, p.Dir)
+		dir := worktree.ResolvedRel(root, p.Dir)
+		if p.Module != nil && p.Module.Replace != nil && p.Module.Replace.Version == "" && !filepath.IsLocal(p.Module.Replace.Path) {
+			g.locationDependent = true
+		}
 		if dir == "" && !p.Standard && (p.Module == nil || p.Module.Version == "" || p.Module.Replace != nil && p.Module.Replace.Version == "") {
 			if g.outside == "" || p.ImportPath < g.outside {
 				g.outside = p.ImportPath
 			}
 		}
-		g.add(p.ImportPath, rawDependency{p.Name, p.Module.identity(), dir, p.ForTest, p.Standard, p.Imports})
+		var embeds []string
+		if dir != "" && !p.Standard {
+			g.inputs[p.ImportPath] = p.Inputs
+			embeds = p.Embeds()
+		}
+		g.add(p.ImportPath, rawDependency{p.Name, p.Module.identity(), dir, p.ForTest, p.Standard, p.Imports, embeds})
 	}
 	return nil
 }
 
 func newDepGraph() *depGraph {
 	return &depGraph{
+		inputs:  make(map[string]worktree.Inputs),
 		raw:     make(map[string]rawDependency),
 		modules: make(map[string]string),
 		forward: make(map[string][]string),
@@ -141,18 +156,34 @@ func newDepGraph() *depGraph {
 	}
 }
 
-// root has already been resolved. Versioned vendor packages keep their
-// checkout location just like packages supplied by a local replacement.
-func resolvedRel(root, dir string) string {
-	real, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return ""
+func (g *depGraph) checkInputs(ctx context.Context, root string, outputs []string) error {
+	var files []string
+	for _, id := range slices.Sorted(maps.Keys(g.inputs)) {
+		names, err := g.inputs[id].Check(g.raw[id].dir, outputs)
+		if err != nil {
+			return err
+		}
+		files = append(files, names...)
 	}
-	rel, err := filepath.Rel(root, real)
-	if err != nil || !filepath.IsLocal(rel) {
-		return ""
+	return worktree.CheckIgnored(ctx, root, files...)
+}
+
+// Dependency assets can belong to vendor or nested replacement modules
+// absent from ./... . Preserve their reverse edges through hydration.
+func (g *depGraph) addEmbeds(pg *pkgGraph) {
+	for id, d := range g.raw {
+		owner := stripTestVariant(id)
+		if d.owner != "" {
+			owner = d.owner
+		}
+		for _, file := range d.embeds {
+			name := path.Join(d.dir, file)
+			if pg.embedOwner[name] == nil {
+				pg.embedOwner[name] = map[string]struct{}{}
+			}
+			pg.embedOwner[name][owner] = struct{}{}
+		}
 	}
-	return filepath.ToSlash(rel)
 }
 
 // Preserve exact forward IDs. Only the reverse and ordinary package
@@ -314,21 +345,28 @@ func changedModulePackages(base, head *depGraph) map[string][]string {
 		}
 		out[reason] = append(out[reason], p)
 	}
-	for p, b := range base.pkgs {
-		h := head.pkgs[p]
-		if h == nil {
-			if !b.standard && !strings.HasPrefix(b.module, mainModule) {
-				add(p, b.module, "")
-			}
+	// A dependency imported by external tests may exist only as a ForTest ID.
+	for id, b := range base.raw {
+		h, ok := head.raw[id]
+		if !ok && (b.standard || strings.HasPrefix(b.module, mainModule)) {
 			continue
 		}
 		if b.module != h.module {
-			add(p, b.module, h.module)
+			add(stripTestVariant(id), b.module, h.module)
+			if b.owner != "" {
+				add(b.owner, b.module, h.module)
+			}
+			if h.owner != "" && h.owner != b.owner {
+				add(h.owner, b.module, h.module)
+			}
 		}
 	}
-	for p, h := range head.pkgs {
-		if base.pkgs[p] == nil && !h.standard && !strings.HasPrefix(h.module, mainModule) {
-			add(p, "", h.module)
+	for id, h := range head.raw {
+		if _, ok := base.raw[id]; !ok && !h.standard && !strings.HasPrefix(h.module, mainModule) {
+			add(stripTestVariant(id), "", h.module)
+			if h.owner != "" {
+				add(h.owner, "", h.module)
+			}
 		}
 	}
 	return out
@@ -380,7 +418,7 @@ func snapshotGraph(pg *pkgGraph, dg *depGraph, bins []string) *indexfmt.GraphSna
 				EmbedFiles: n.EmbedFiles, TestEmbedFiles: n.TestEmbedFiles, XTestEmbedFiles: n.XTestEmbedFiles})
 		}
 		if d, ok := dg.raw[id]; ok {
-			g.DepNodes = append(g.DepNodes, indexfmt.DepNodeSnap{ID: paths[id], Name: d.name, ForTest: paths[d.owner], Module: mods[d.module], RelDir: d.dir, Standard: d.standard, Imports: ids(d.imports)})
+			g.DepNodes = append(g.DepNodes, indexfmt.DepNodeSnap{ID: paths[id], Name: d.name, ForTest: paths[d.owner], Module: mods[d.module], RelDir: d.dir, Standard: d.standard, Imports: ids(d.imports), EmbedFiles: d.embeds})
 		}
 	}
 	g.Digest = g.ComputeDigest()
@@ -404,7 +442,7 @@ func hydrateGraph(g *indexfmt.GraphSnapshot, modPath, modRel string) (*pkgGraph,
 	}
 	dg := newDepGraph()
 	for _, d := range g.DepNodes {
-		dg.add(g.Paths[d.ID-1], rawDependency{d.Name, lookup(g.Modules, d.Module), d.RelDir, lookup(g.Paths, d.ForTest), d.Standard, names(d.Imports)})
+		dg.add(g.Paths[d.ID-1], rawDependency{d.Name, lookup(g.Modules, d.Module), d.RelDir, lookup(g.Paths, d.ForTest), d.Standard, names(d.Imports), d.EmbedFiles})
 	}
 	var nodes []pkgGraphNode
 	for _, n := range g.PkgNodes {
@@ -412,5 +450,7 @@ func hydrateGraph(g *indexfmt.GraphSnapshot, modPath, modRel string) (*pkgGraph,
 			Imports: names(n.Imports), TestImports: names(n.TestImports), XTestImports: names(n.XTestImports),
 			EmbedFiles: n.EmbedFiles, TestEmbedFiles: n.TestEmbedFiles, XTestEmbedFiles: n.XTestEmbedFiles})
 	}
-	return buildPkgGraphWithModRel(modPath, modRel, nodes), dg
+	pg := buildPkgGraphWithModRel(modPath, modRel, nodes)
+	dg.addEmbeds(pg)
+	return pg, dg
 }

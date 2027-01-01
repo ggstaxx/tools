@@ -322,9 +322,6 @@ func TestLegacyFullArtifact(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"schema_version":4,"mode":"full"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if !IsPlanArtifact(path) {
-		t.Fatal("legacy output was not recognized")
-	}
 	if _, err := ReadPlan(path); err == nil {
 		t.Fatal("legacy plan accepted for execution")
 	}

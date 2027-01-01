@@ -2,6 +2,7 @@
 package runner
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -297,7 +298,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 		}
 	}
 	if plan.Selective() {
-		if reason := o.planMismatch(ctx, repoRoot, modPrefix, cfg, plan); reason != "" {
+		if reason := o.planMismatch(ctx, repoRoot, modRoot, modPrefix, cfg, plan); reason != "" {
 			fallback = reason
 			fmt.Fprintf(o.Stderr, "testfast: cannot use plan %s (%s); failing open to full run\n", o.PlanPath, reason)
 			plan = nil
@@ -730,7 +731,7 @@ func Report(o Options, stats RunResult) {
 }
 
 // planMismatch runs before any package can skip discovery or execution.
-func (o Options) planMismatch(ctx context.Context, repoRoot, modPath string, cfg *config.Config, plan *planfmt.Plan) string {
+func (o Options) planMismatch(ctx context.Context, repoRoot, modRoot, modPath string, cfg *config.Config, plan *planfmt.Plan) string {
 	if o.Race || o.Short || o.Count != 1 {
 		return "selective execution requires -count=1 without -race or -short"
 	}
@@ -756,7 +757,58 @@ func (o Options) planMismatch(ctx context.Context, repoRoot, modPath string, cfg
 	if plan.PlanDigest != "" && plan.PlanDigest != planfmt.ComputePlanDigest(plan) {
 		return "plan digest mismatch"
 	}
+	if err := o.checkPlanInputs(ctx, repoRoot, modRoot, modPath, cfg, plan.WorktreeExclude); err != nil {
+		return fmt.Sprintf("check plan inputs: %v", err)
+	}
 	return ""
+}
+
+// Resolve patterns again at execution time. Newly ignored matches and
+// excluded outputs are invisible to both status and the worktree digest.
+func (o Options) checkPlanInputs(ctx context.Context, root, modRoot, modPath string, cfg *config.Config, outputs []string) error {
+	root, err := worktree.CheckoutRoot(root)
+	if err != nil {
+		return err
+	}
+	packages := []string{"./..."}
+	for _, bc := range cfg.BinaryConsumers() {
+		bin := config.ResolvePkgSpec(modPath, bc.Binary)
+		rel := strings.TrimPrefix(strings.TrimPrefix(bin, modPath), "/")
+		if _, err := os.Stat(filepath.Join(modRoot, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			packages = append(packages, bin)
+		}
+	}
+	args := append([]string{"list", "-test", "-deps", "-json=Dir,Standard," + worktree.InputFields}, o.build()...)
+	var files []string
+	for _, batch := range indexfmt.GoListBatches(packages) {
+		cmd := o.command(ctx, "go", append(args, batch...)...)
+		cmd.Dir = modRoot
+		out, err := indexfmt.GoOutput(cmd)
+		if err != nil {
+			return err
+		}
+		for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
+			var p struct {
+				worktree.Inputs
+				Dir      string
+				Standard bool
+			}
+			if err := dec.Decode(&p); err != nil {
+				return err
+			}
+			if p.Standard {
+				continue
+			}
+			if dir := worktree.ResolvedRel(root, p.Dir); dir != "" {
+				names, err := p.Check(dir, outputs)
+				if err != nil {
+					return err
+				}
+				files = append(files, names...)
+			}
+		}
+	}
+	return worktree.CheckIgnored(ctx, root, files...)
 }
 
 func (o Options) checkoutIdentity(ctx context.Context, repoRoot string, plan *planfmt.Plan) (digest, reason string) {

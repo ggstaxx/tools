@@ -24,6 +24,7 @@ import (
 
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 // FileChange represents one entry from `git diff -z --name-status --no-renames`.
@@ -780,7 +781,7 @@ func loadPkgGraph(ctx context.Context, modDir, modPath, modRel, tags string, cfg
 }
 
 func listPkgGraph(ctx context.Context, root, modDir, modPath, modRel, tags string, bins []string) (*pkgGraph, error) {
-	root, err := filepath.EvalSymlinks(root)
+	root, err := worktree.CheckoutRoot(root)
 	if err != nil {
 		return nil, err
 	}
@@ -805,7 +806,7 @@ func listPkgGraph(ctx context.Context, root, modDir, modPath, modRel, tags strin
 			if n.ForTest != "" {
 				continue
 			}
-			n.RelDir = resolvedRel(root, n.Dir)
+			n.RelDir = worktree.ResolvedRel(root, n.Dir)
 			// A real command can itself have a path ending in ".test".
 			// Only the synthetic main's ID differs from its source directory.
 			if n.Name == "main" && strings.HasSuffix(n.ImportPath, ".test") && n.RelDir != path.Join(".", modRel, strings.TrimPrefix(n.ImportPath, modPath)) {

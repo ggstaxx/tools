@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"maps"
+	"slices"
 	"strconv"
 )
 
@@ -55,7 +57,8 @@ func Functions(path string, f *ast.File) ([]Function, error) {
 func VarInitClosure(files map[string]*ast.File) (map[string]bool, error) {
 	funcs, methods := map[string][]Function{}, map[string][]Function{}
 	var queue []ast.Node
-	for path, file := range files {
+	for _, path := range slices.Sorted(maps.Keys(files)) {
+		file := files[path]
 		entries, err := Functions(path, file)
 		if err != nil {
 			return nil, err

@@ -21,7 +21,6 @@ import (
 
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
-	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 // A NUL cannot name a filesystem path. Passing this sentinel to os.Stat
@@ -69,6 +68,8 @@ func (v *treeView) ensureDir(ctx context.Context) error {
 	return nil
 }
 
+var errAmbiguousBinary = errors.New("configured binary crosses a non-directory or symlink")
+
 // inspectTree probes binary roots and optionally reads every Go file in
 // changed directories. Use exact names (no pathspec expansion), even for
 // hidden directories, and never confuse a missing entry with a git failure.
@@ -82,6 +83,15 @@ func (v *treeView) inspectTree(ctx context.Context, modPath string, cfg *config.
 		return fmt.Errorf("list git tree %s: %w", shortSHA(v.rev), err)
 	}
 	trees := map[string]bool{".": true}
+	nonTrees := map[string]bool{}
+	blocked := func(dir string) bool {
+		for ; dir != "." && dir != "/"; dir = path.Dir(dir) {
+			if nonTrees[dir] {
+				return true
+			}
+		}
+		return false
+	}
 	var names []string
 	var requests strings.Builder
 	ambiguous := false
@@ -98,6 +108,7 @@ func (v *treeView) inspectTree(ctx context.Context, modPath string, cfg *config.
 			trees[name] = true
 			continue
 		}
+		nonTrees[name] = true
 		if fields[1] != "blob" || fields[0] == "120000" || path.Base(name) == ".gitattributes" {
 			ambiguous = true
 			continue
@@ -111,7 +122,11 @@ func (v *treeView) inspectTree(ctx context.Context, modPath string, cfg *config.
 	for _, bc := range bins {
 		bin := config.ResolvePkgSpec(modPath, bc.Binary)
 		rel := strings.TrimPrefix(strings.TrimPrefix(bin, modPath), "/")
-		if trees[path.Join(".", v.modRel, rel)] {
+		dir := path.Join(".", v.modRel, rel)
+		if blocked(dir) {
+			return fmt.Errorf("%w: %s", errAmbiguousBinary, bin)
+		}
+		if trees[dir] {
 			v.binaries = append(v.binaries, bin)
 		}
 	}
@@ -125,10 +140,34 @@ func (v *treeView) inspectTree(ctx context.Context, modPath string, cfg *config.
 	}
 	v.sources = map[string]map[string][]byte{}
 	for dir := range dirs {
+		if blocked(dir) {
+			return fmt.Errorf("non-directory ancestor of %q", dir)
+		}
 		v.sources[dir] = map[string][]byte{}
 	}
 	if len(names) == 0 {
 		return nil
+	}
+	// A repository's info/attributes and global attributes can transform
+	// files even if the tree contains no .gitattributes.
+	attrs := []string{"filter", "text", "eol", "ident", "working-tree-encoding"}
+	check := exec.CommandContext(ctx, "git", append([]string{"check-attr", "-z", "--stdin"}, attrs...)...)
+	check.Dir, check.Env, check.Stdin = v.repoRoot, v.gitEnv, strings.NewReader(strings.Join(names, "\x00")+"\x00")
+	result, err := check.Output()
+	if err != nil {
+		return err
+	}
+	fields := strings.Split(string(result), "\x00")
+	if len(fields) != 3*len(attrs)*len(names)+1 {
+		return errors.New("ambiguous git attributes")
+	}
+	for i, name := range names {
+		for j, attr := range attrs {
+			k := 3 * (i*len(attrs) + j)
+			if fields[k] != name || fields[k+1] != attr || fields[k+2] != "unspecified" {
+				return fmt.Errorf("checkout attribute %s on %q", attr, name)
+			}
+		}
 	}
 	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch")
 	cmd.Dir, cmd.Env, cmd.Stdin = v.repoRoot, v.gitEnv, strings.NewReader(requests.String())
@@ -223,6 +262,7 @@ type comparison struct {
 }
 
 type comparisonOptions struct {
+	outputs         []string
 	counts          *comparisonCounts
 	baseGraph       *indexfmt.GraphSnapshot
 	noBaseGraph     bool
@@ -289,15 +329,18 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 		if err != nil {
 			return nil, err
 		}
-		if len(pg.embedOwner) > 0 {
-			if err := worktree.CheckIgnored(ctx, v.root, slices.Sorted(maps.Keys(pg.embedOwner))...); err != nil {
-				return nil, err
-			}
-		}
 		dg, err := v.depGraph(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("linked dependencies (check for local replacements outside checkout): %w", err)
 		}
+		var outputs []string
+		if v == c.head {
+			outputs = o.outputs
+		}
+		if err := dg.checkInputs(ctx, v.root, outputs); err != nil {
+			return nil, err
+		}
+		dg.addEmbeds(pg)
 		if dg.outside != "" {
 			return nil, fmt.Errorf("mutable dependency %s outside checkout", dg.outside)
 		}
@@ -410,6 +453,17 @@ func (c *comparison) classify(ctx context.Context) (*changeSet, error) {
 		}
 
 		if isTestdataPath(modRelPath) {
+			// A fixture can also be a compiled input of a configured binary.
+			if strings.HasSuffix(modRelPath, ".go") || isPackageNativeSource(modRelPath) {
+				users, err := c.dependentsOfDir(ctx, path.Dir(repoRel))
+				if err != nil {
+					return nil, err
+				}
+				for _, pkg := range users {
+					addWide(pkg, repoRel, "linked testdata source changed: "+repoRel)
+					matchedAsset = true
+				}
+			}
 			if owner := enclosingTestdataPkg(c.modPath, modRelPath, c.graph); owner != "" {
 				cs.local = append(cs.local, cause{owner, repoRel, "testdata changed: " + repoRel})
 				continue

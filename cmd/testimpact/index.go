@@ -276,7 +276,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	if err := screenLineDirectives(modRoot); err != nil {
 		return err
 	}
-	snapshot, mutable, err := captureGraph(ctx, repoRoot, modRoot, modPath, modRel, baseCommit, o.tags, cfg)
+	snapshot, mutable, err := captureGraph(ctx, repoRoot, modRoot, modPath, modRel, baseCommit, o.tags, cfg, repoRelFiles(repoRoot, o.outPath, o.prevPath))
 	if err != nil {
 		return err
 	}
@@ -1034,25 +1034,26 @@ func recordFreshTraces(ctx context.Context, store *verdict.Store, root string, c
 
 // captureGraph is independent of the shard's target patterns and any reuse.
 // Run it inside the clean-checkout window, before trusting previous hits.
-func captureGraph(ctx context.Context, root, modDir, modPath, modRel, rev, tags string, cfg *config.Config) (*indexfmt.GraphSnapshot, bool, error) {
+func captureGraph(ctx context.Context, root, modDir, modPath, modRel, rev, tags string, cfg *config.Config, outputs []string) (*indexfmt.GraphSnapshot, bool, error) {
 	v := &treeView{repoRoot: root, rev: rev, modRel: modRel}
 	if err := v.inspectTree(ctx, modPath, cfg, nil); err != nil {
+		if errors.Is(err, errAmbiguousBinary) {
+			return nil, true, nil
+		}
 		return nil, false, err
 	}
 	pg, err := listPkgGraph(ctx, root, modDir, modPath, modRel, tags, v.binaries)
 	if err != nil {
 		return nil, false, err
 	}
-	if len(pg.embedOwner) > 0 {
-		if err := worktree.CheckIgnored(ctx, root, slices.Sorted(maps.Keys(pg.embedOwner))...); err != nil {
-			return nil, false, err
-		}
-	}
 	dg, err := loadDepGraph(ctx, root, modDir, tags, v.binaries)
 	if err != nil {
 		return nil, false, err
 	}
-	if dg.outside != "" {
+	if err := dg.checkInputs(ctx, root, outputs); err != nil {
+		return nil, false, err
+	}
+	if dg.outside != "" || dg.locationDependent {
 		return nil, true, nil
 	}
 	cmd := exec.CommandContext(ctx, "go", "env", "GOMODCACHE")
@@ -1065,7 +1066,7 @@ func captureGraph(ctx context.Context, root, modDir, modPath, modRel, rev, tags 
 	// A new module cache need not exist yet. Resolve its closest existing parent.
 	for cache != "" {
 		if _, err := filepath.EvalSymlinks(cache); err == nil {
-			if resolvedRel(root, cache) != "" {
+			if worktree.ResolvedRel(root, cache) != "" {
 				return nil, false, nil
 			}
 			break

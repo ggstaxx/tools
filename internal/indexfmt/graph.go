@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"regexp"
 	"strings"
 )
 
@@ -35,13 +36,14 @@ type PkgNodeSnap struct {
 }
 
 type DepNodeSnap struct {
-	ID       int    `json:"id"` // 1-based exact go list ImportPath ID
-	Name     string `json:"n,omitempty"`
-	ForTest  int    `json:"ft,omitempty"` // 0 = absent; 1..len(Paths) = index into Paths
-	Module   int    `json:"m,omitempty"`  // 0 = std/nil; 1..len(Modules) = index into Modules
-	RelDir   string `json:"d,omitempty"`  // repo-relative slash path if inside checkout (incl. vendor/); "" if outside
-	Standard bool   `json:"s,omitempty"`
-	Imports  []int  `json:"i,omitempty"` // 1-based exact raw go list Forward import IDs (pre-mergeList)
+	EmbedFiles []string `json:"e,omitempty"`
+	ID         int      `json:"id"` // 1-based exact go list ImportPath ID
+	Name       string   `json:"n,omitempty"`
+	ForTest    int      `json:"ft,omitempty"` // 0 = absent; 1..len(Paths) = index into Paths
+	Module     int      `json:"m,omitempty"`  // 0 = std/nil; 1..len(Modules) = index into Modules
+	RelDir     string   `json:"d,omitempty"`  // repo-relative slash path if inside checkout (incl. vendor/); "" if outside
+	Standard   bool     `json:"s,omitempty"`
+	Imports    []int    `json:"i,omitempty"` // 1-based exact raw go list Forward import IDs (pre-mergeList)
 }
 
 // ComputeDigest excludes Digest itself. The wire representation has no maps.
@@ -53,6 +55,14 @@ func (g GraphSnapshot) ComputeDigest() string {
 
 func relative(s string) bool {
 	return len(s) <= 4096 && fs.ValidPath(s) && !strings.ContainsAny(s, "\\:\x00")
+}
+
+// An external source must resolve to a version, including after replacement.
+var versionedModule = regexp.MustCompile(`^[^@ \t\\:]+@v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?( h1:\S+){0,2}$`)
+
+func immutableModule(id string) bool {
+	original, replacement, ok := strings.Cut(id, " => ")
+	return versionedModule.MatchString(original) && (!ok || versionedModule.MatchString(replacement) && !strings.HasPrefix(replacement, ".") && !strings.HasPrefix(replacement, "/"))
 }
 
 func validateGraph(idx *Index) error {
@@ -90,6 +100,9 @@ func validateGraph(idx *Index) error {
 		if n.ID <= last || !valid(n.ID) || n.Module < 0 || n.Module > len(g.Modules) || n.RelDir != "" && !relative(n.RelDir) || len(n.Name) > 4096 {
 			return fmt.Errorf("invalid dependency node %d", n.ID)
 		}
+		if !n.Standard && n.RelDir == "" && (n.Module == 0 || !immutableModule(g.Modules[n.Module-1])) {
+			return fmt.Errorf("missing checkout directory for dependency %d", n.ID)
+		}
 		deps[n.ID] = n
 		last = n.ID
 	}
@@ -97,6 +110,12 @@ func validateGraph(idx *Index) error {
 	for _, n := range g.DepNodes {
 		if n.ForTest != 0 && (!valid(n.ForTest) || deps[n.ForTest] == nil || deps[n.ForTest].ForTest != 0) {
 			return fmt.Errorf("missing test owner %d", n.ForTest)
+		}
+		budget -= len(n.EmbedFiles)
+		for _, file := range n.EmbedFiles {
+			if n.RelDir == "" || !relative(file) || file == "." {
+				return fmt.Errorf("invalid embedded dependency file %q", file)
+			}
 		}
 		budget -= len(n.Imports)
 		if budget < 0 {
@@ -111,7 +130,7 @@ func validateGraph(idx *Index) error {
 	pkgs := map[string]bool{}
 	last = 0
 	for _, n := range g.PkgNodes {
-		if n.ImportPath <= last || !valid(n.ImportPath) || deps[n.ImportPath] == nil || deps[n.ImportPath].ForTest != 0 || !relative(n.RelDir) {
+		if n.ImportPath <= last || !valid(n.ImportPath) || deps[n.ImportPath] == nil || deps[n.ImportPath].ForTest != 0 || !relative(n.RelDir) || n.RelDir != deps[n.ImportPath].RelDir {
 			return fmt.Errorf("invalid package node %d", n.ImportPath)
 		}
 		last = n.ImportPath

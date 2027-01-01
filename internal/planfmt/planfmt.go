@@ -140,20 +140,6 @@ func ReadPlan(path string) (*Plan, error) {
 	return p, nil
 }
 
-// IsPlanArtifact lets worktree snapshots exclude a previous full-run
-// report left in the output path after an upgrade. No legacy plan can be
-// loaded for execution through ReadPlan.
-func IsPlanArtifact(path string) bool {
-	p, err := readPlanFile(path)
-	if err != nil {
-		return false
-	}
-	if p.SchemaVersion == 4 && p.Scope == "single" && p.Mode == "full" {
-		return p.validatePackages() == nil
-	}
-	return ValidatePlan(p) == nil
-}
-
 func readPlanFile(path string) (*Plan, error) {
 	f, err := os.Open(path)
 	if err != nil {

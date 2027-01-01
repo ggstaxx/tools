@@ -18,6 +18,9 @@ func graphFixture() *GraphSnapshot {
 }
 
 var graphCorruptions = []func(*GraphSnapshot){
+	func(g *GraphSnapshot) { g.DepNodes[1].RelDir = "" },
+	func(g *GraphSnapshot) { g.DepNodes[1].RelDir = ""; g.Modules[0] = "ex.test/lib@v1.0.0 => ./lib" },
+	func(g *GraphSnapshot) { g.PkgNodes[0].RelDir = "wrong" },
 	func(g *GraphSnapshot) { g.Paths[0] = g.Paths[1] },
 	func(g *GraphSnapshot) { g.Modules = nil },
 	func(g *GraphSnapshot) { g.Binaries = []string{"missing"} },
@@ -86,6 +89,9 @@ func FuzzGraphSnapshotDecode(f *testing.F) {
 		seed(g)
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {
+		if len(b) > 1<<20 {
+			return
+		}
 		var g GraphSnapshot
 		if json.Unmarshal(b, &g) != nil {
 			return
@@ -94,7 +100,10 @@ func FuzzGraphSnapshotDecode(f *testing.F) {
 		idx.BaseGraph = &g
 		idx.GraphSnapshotVersion = CurrentGraphSnapshotVersion
 		if ValidateIndex(idx, ValidateOptions{}) != nil {
-			return
+			g.Digest = g.ComputeDigest()
+			if ValidateIndex(idx, ValidateOptions{}) != nil {
+				return
+			}
 		}
 		data, err := json.Marshal(&g)
 		if err != nil {

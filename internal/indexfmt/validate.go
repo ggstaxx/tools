@@ -2,6 +2,8 @@ package indexfmt
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -84,7 +86,8 @@ func ValidateIndex(idx *Index, opts ValidateOptions) error {
 			return fmt.Errorf("incomplete cohort partition for %s", idx.Packages[pid])
 		}
 	}
-	for sym, ids := range idx.Symbols {
+	for _, sym := range slices.Sorted(maps.Keys(idx.Symbols)) {
+		ids := idx.Symbols[sym]
 		prev := -1
 		for _, id := range ids {
 			if id <= prev || id >= len(idx.Cohorts) {

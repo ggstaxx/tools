@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/planfmt"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
@@ -136,6 +137,8 @@ func TestPlanCheckoutMismatch(t *testing.T) {
 	snap.Close()
 	plan := planfmt.Plan{Mode: "impact", HeadCommit: head, WorktreeTree: snap.Tree, WorktreeExclude: []string{"plan.json"}}
 	writeFiles(t, dir, map[string]string{"plan.json": "{\"schema_version\":4,\"mode\":\"full\"}", "ignored": "x"})
+	check("legacy exclusion", plan, "unrecognized tool artifact")
+	writeFiles(t, dir, map[string]string{"plan.json": fmt.Sprintf(`{"schema_version":%d,"mode":"full"}`, planfmt.SchemaVersion)})
 	check("same worktree", plan, "")
 	invalid := plan
 	invalid.WorktreeExclude = []string{"a.txt"}
@@ -215,4 +218,48 @@ func TestNoSplitOversize(t *testing.T) {
 	if err := p.prepareSingle(Options{Run: "Test"}); err != nil || p.original != "Test" {
 		t.Fatal(err)
 	}
+}
+
+func TestPlanRechecksEmbeds(t *testing.T) {
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "config", "user.email", "test@example.com")
+	gitIn(t, dir, "config", "user.name", "Test")
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module ex.test/m\n\ngo 1.27\n", ".gitignore": "p/data/ignored.txt\n",
+		"p/data/a.txt": "a", "p/data/a.json": "{}",
+		"p/x_test.go": "package p_test\nimport (\"testing\";\"embed\")\n//go:embed data/*.txt data/*.json\nvar data embed.FS\nfunc TestX(t *testing.T){}\n",
+	})
+	gitIn(t, dir, "add", ".")
+	gitIn(t, dir, "commit", "-qm", "base")
+	ctx := t.Context()
+	o := Options{Count: 1}
+	o.identity.GOOS = "test"
+	cfg := config.Default()
+	p := &planfmt.Plan{Mode: "impact", HeadCommit: gitIn(t, dir, "rev-parse", "HEAD"), ModulePath: "ex.test/m", ConfigDigest: cfg.PlanDigest("ex.test/m"), BuildIdentityDigest: o.identity.Digest()}
+	check := func(want string) {
+		t.Helper()
+		reason := o.planMismatch(ctx, dir, dir, p.ModulePath, cfg, p)
+		if (reason == "") != (want == "") || !strings.Contains(reason, want) {
+			t.Fatalf("want %q got %q", want, reason)
+		}
+	}
+	check("")
+	writeFiles(t, dir, map[string]string{"p/data/ignored.txt": "bad"})
+	check("ignored.txt")
+	if err := os.Remove(filepath.Join(dir, "p/data/ignored.txt")); err != nil {
+		t.Fatal(err)
+	}
+	const out = "p/data/plan.json"
+	p.WorktreeExclude = []string{out}
+	snap, err := worktree.Take(ctx, dir, p.WorktreeExclude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.WorktreeTree = snap.Tree
+	snap.Close()
+	if err := planfmt.WritePlan(filepath.Join(dir, out), &planfmt.Plan{SchemaVersion: planfmt.SchemaVersion, Mode: "full"}); err != nil {
+		t.Fatal(err)
+	}
+	check(out)
 }

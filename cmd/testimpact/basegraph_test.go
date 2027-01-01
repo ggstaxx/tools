@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -44,7 +46,11 @@ func assertPlanParity(t testing.TB, o planOptions, wantCheckouts int) []byte {
 	if fast.checkouts != wantCheckouts || wantCheckouts == 0 && fast.lists != 0 || wantCheckouts > 0 && fast.lists < 2 {
 		t.Fatalf("unexpected BASE operations %+v, reference %+v", fast, slow)
 	}
-	if slow.checkouts > 0 && slow.lists < 2 {
+	p, err := planfmt.ReadPlan(o.outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Mode != "full" && (o.baseDir == "" || p.StaleCommits > 0) && (p.IndexCommit != p.HeadCommit || p.WorktreeTree != "") && (slow.checkouts < 1 || slow.lists < 2) {
 		t.Fatalf("missing BASE lists %+v", slow)
 	}
 	return got
@@ -160,7 +166,29 @@ func TestGraphCacheInCheckout(t *testing.T) {
 	r := newDemoRepo(t, map[string]string{"go.mod": "module ex.test/m\n\ngo 1.27\n", "use/x_test.go": "package use\nimport \"testing\"\nfunc TestX(t *testing.T){}\n"})
 	r.write(map[string]string{".gitignore": ".cache/\n"})
 	r.commit()
-	t.Setenv("GOMODCACHE", filepath.Join(r.dir, ".cache", "mod"))
+	// Reuse the already downloaded project dependency as a local proxy.
+	original, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(strings.TrimSpace(string(original)), "cache", "download"))}
+	t.Setenv("GOPROXY", proxy.String())
+	t.Setenv("GOSUMDB", "off")
+	cache := filepath.Join(r.dir, ".cache", "mod")
+	t.Setenv("GOMODCACHE", cache)
+	t.Cleanup(func() {
+		cmd := exec.Command("go", "clean", "-modcache")
+		cmd.Env = append(os.Environ(), "GOMODCACHE="+cache)
+		if err := cmd.Run(); err != nil {
+			t.Error(err)
+		}
+	})
+	if out, err := exec.Command("go", "mod", "download", "github.com/goccy/go-yaml@v1.19.2").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(cache, "github.com/goccy/go-yaml@v1.19.2/go.mod")); err != nil {
+		t.Fatal(err)
+	}
 	o := graphIndexOptions(t)
 	if err := buildIndex(t.Context(), o, []string{"./..."}); err != nil {
 		t.Fatal(err)
@@ -273,8 +301,12 @@ func benchmarkGraph(b *testing.B, disable bool) {
 	}
 	o.noBaseGraph = disable
 	for b.Loop() {
+		o.counts = &comparisonCounts{}
 		if err := generatePlan(b.Context(), o, []string{"./..."}); err != nil {
 			b.Fatal(err)
+		}
+		if disable && (o.counts.checkouts < 1 || o.counts.lists < 2) || !disable && *o.counts != (comparisonCounts{}) {
+			b.Fatal(*o.counts)
 		}
 		if !bytes.Equal(want, readPlanBytes(b, o.outPath)) {
 			b.Fatal("plan differs")
@@ -354,4 +386,192 @@ func TestGitTreePackageFiles(t *testing.T) {
 			t.Fatal("accepted symlink")
 		}
 	}
+}
+
+const graphModule = "module ex.test/m\n\ngo 1.27\n"
+const graphUse = "package use\nimport \"testing\"\nfunc TestX(t *testing.T){}\n"
+
+func (r *demoRepo) assertFresh(pkg string) {
+	r.t.Helper()
+	for _, disable := range []bool{false, true} {
+		o := graphIndexOptions(r.t)
+		o.prevPath = r.index
+		o.noBaseGraph = disable
+		if err := buildIndex(r.t.Context(), o, []string{"./..."}); err != nil {
+			r.t.Fatal(err)
+		}
+		idx := readGraphIndex(r.t, o.outPath)
+		if !slices.Contains(idx.Packages, pkg) || idx.ReuseGen[pkg] != 0 {
+			r.t.Fatalf("stale or missing %s (disable=%v): %v", pkg, disable, idx.ReuseGen)
+		}
+	}
+}
+
+func TestTestdataBinarySource(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{
+		"go.mod": graphModule, "root_test.go": "package m\nimport \"testing\"\nfunc TestRoot(t *testing.T){}\n",
+		"use/x_test.go": graphUse, "testdata/tool/main.go": "package main\nfunc main(){}\n",
+		".github/testtools.yaml": "version: 1\ndeps:\n  binaries:\n    testdata/tool: [use]\n",
+	})
+	r.write(map[string]string{"testdata/tool/main.go": "package main\nfunc main(){println(1)}\n"})
+	r.commit()
+	if p := r.plan(nil); p.Packages["ex.test/m/use"].Mode != "all" {
+		t.Fatal(modes(p))
+	}
+	r.assertFresh("ex.test/m/use")
+}
+
+func TestNestedDependencyEmbed(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{
+		"go.mod":            graphModule + "require ex.test/ext v1.0.0\nreplace ex.test/ext => ./nested\n",
+		"nested/go.mod":     "module ex.test/ext\n\ngo 1.27\n",
+		"nested/ext.go":     "package ext\nimport \"embed\"\n//go:embed data/*.txt\nvar FS embed.FS\n",
+		"nested/data/a.txt": "a", ".gitignore": "nested/data/b.txt\n",
+		"use/x_test.go": "package use\nimport (\"testing\"; _ \"ex.test/ext\")\nfunc TestX(t *testing.T){}\n",
+	})
+	const ignored = "nested/data/b.txt"
+	r.write(map[string]string{ignored: "b"})
+	if p := r.plan(func(o *planOptions) { o.worktree = true }); p.Mode != "full" || !strings.Contains(p.FallbackReason, ignored) {
+		t.Fatal(p)
+	}
+	if err := buildIndex(t.Context(), graphIndexOptions(t), []string{"./..."}); err == nil || !strings.Contains(err.Error(), ignored) {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ignored); err != nil {
+		t.Fatal(err)
+	}
+	r.write(map[string]string{"nested/data/a.txt": "changed"})
+	r.commit()
+	if got := modes(r.plan(nil)); got != "use=all" {
+		t.Fatal(got)
+	}
+	r.assertFresh("ex.test/m/use")
+}
+
+func TestEmbedOutput(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{"go.mod": graphModule, "p/data/a.json": "{}",
+		"p/x_test.go": "package p_test\nimport (\"testing\"; \"embed\")\n//go:embed data/*.json\nvar data embed.FS\nfunc TestX(t *testing.T){}\n"})
+	o := graphIndexOptions(t)
+	o.outPath = "p/data/index.json"
+	if err := buildIndex(t.Context(), o, []string{"./..."}); err == nil || !strings.Contains(err.Error(), o.outPath) {
+		t.Fatal(err)
+	}
+	const out = "p/data/plan.json"
+	if p := r.plan(func(o *planOptions) { o.worktree = true; o.outPath = out }); p.Mode != "full" || !strings.Contains(p.FallbackReason, out) {
+		t.Fatal(p)
+	}
+}
+
+func TestForTestReplace(t *testing.T) {
+	const mod = graphModule + "require ex.test/ext v1.0.0\nreplace ex.test/ext => ./"
+	files := map[string]string{"go.mod": mod + "v1\n",
+		"p/p.go": "package p\nconst X=1\n", "p/internal_test.go": "package p\nconst Internal=true\n",
+		"p/external_test.go": "package p_test\nimport (\"testing\";\"ex.test/ext\")\nfunc TestX(t *testing.T){_ = ext.F()}\n"}
+	for _, v := range []string{"1", "2"} {
+		files["v"+v+"/go.mod"] = "module ex.test/ext\n\ngo 1.27\n"
+		files["v"+v+"/x.go"] = "package ext\nimport \"ex.test/m/p\"\nfunc F()int{return p.X+" + v + "}\n"
+	}
+	r := newDemoRepo(t, files)
+	g := readGraphIndex(t, r.index).BaseGraph
+	if !slices.Contains(g.Paths, "ex.test/ext [ex.test/m/p.test]") {
+		t.Fatal("missing variant")
+	}
+	r.write(map[string]string{"go.mod": mod + "v2\n"})
+	r.commit()
+	if got := modes(r.plan(nil)); got != "p=all" {
+		t.Fatal(got)
+	}
+	r.assertFresh("ex.test/m/p")
+}
+
+func TestIgnoredTiaReplace(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{"go.mod": graphModule, "use/x_test.go": graphUse, ".gitignore": ".tia/\n"})
+	r.write(map[string]string{"go.mod": graphModule + "require ex.test/lib v1.0.0\nreplace ex.test/lib => ./.tia/lib\n",
+		".tia/lib/go.mod": "module ex.test/lib\n\ngo 1.27\n", ".tia/lib/x.go": "package lib\n",
+		"use/x_test.go": "package use\nimport (\"testing\"; _ \"ex.test/lib\")\nfunc TestX(t *testing.T){}\n"})
+	r.commit()
+	if err := buildIndex(t.Context(), graphIndexOptions(t), []string{"./..."}); err == nil || !strings.Contains(err.Error(), ".tia/lib/") {
+		t.Fatal(err)
+	}
+	if p := r.plan(func(o *planOptions) { o.worktree = true }); p.Mode != "full" || !strings.Contains(p.FallbackReason, ".tia/lib/") {
+		t.Fatal(p)
+	}
+}
+
+func TestSymlinkBinary(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{"go.mod": graphModule, "use/x_test.go": graphUse, ".tool/main.go": "package main\nfunc main(){}\n",
+		".github/testtools.yaml": "version: 1\ndeps:\n  binaries:\n    cmd/alias: [use]\n"})
+	if err := os.Mkdir("cmd", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../.tool", "cmd/alias"); err != nil {
+		t.Skip(err)
+	}
+	r.commit()
+	if p := r.plan(nil); p.Mode != "full" || !strings.Contains(p.FallbackReason, "symlink") {
+		t.Fatal(p)
+	}
+	o := graphIndexOptions(t)
+	o.prevPath = r.index
+	if err := buildIndex(t.Context(), o, []string{"./..."}); err != nil {
+		t.Fatal(err)
+	}
+	if idx := readGraphIndex(t, o.outPath); idx.BaseGraph != nil || len(idx.ReuseGen) != 0 {
+		t.Fatal("reused symlink binary")
+	}
+}
+
+func TestRelativeBaseDir(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{"go.mod": graphModule, "use/x_test.go": graphUse})
+	base := filepath.Join(t.TempDir(), "base")
+	r.git("worktree", "add", "-q", "--detach", base, r.base)
+	r.write(map[string]string{"use/x_test.go": graphUse + "\n"})
+	r.commit()
+	rel, err := filepath.Rel(r.dir, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := graphPlanOptions(r)
+	o.baseDir = rel
+	if err := generatePlan(t.Context(), o, []string{"./..."}); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := planfmt.ReadPlan(o.outPath); err != nil || p.Mode != "impact" {
+		t.Fatal(p, err)
+	}
+}
+
+func TestLocationDependentReplace(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{"go.mod": graphModule, "use/x_test.go": graphUse,
+		"lib/go.mod": "module ex.test/lib\n\ngo 1.27\n", "lib/x.go": "package lib\n"})
+	for _, target := range []string{filepath.ToSlash(filepath.Join(r.dir, "lib")), "../" + filepath.Base(r.dir) + "/lib"} {
+		r.write(map[string]string{"go.mod": graphModule + "require ex.test/lib v1.0.0\nreplace ex.test/lib => " + target + "\n",
+			"use/x_test.go": "package use\nimport (\"testing\"; _ \"ex.test/lib\")\nfunc TestX(t *testing.T){}\n"})
+		r.commit()
+		o := graphIndexOptions(t)
+		if err := buildIndex(t.Context(), o, []string{"./..."}); err != nil {
+			t.Fatal(err)
+		}
+		if idx := readGraphIndex(t, o.outPath); idx.BaseGraph != nil {
+			t.Fatalf("captured %s", target)
+		}
+	}
+}
+
+func TestNonDirectoryBaseAncestor(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{"go.mod": graphModule, "use/x_test.go": graphUse, "LICENSE": "original"})
+	if err := os.Remove("LICENSE"); err != nil {
+		t.Fatal(err)
+	}
+	r.write(map[string]string{"LICENSE/x.go": "package use\n", "LICENSE/x_test.go": graphUse})
+	r.commit()
+	assertPlanParity(t, graphPlanOptions(r), 1)
+}
+
+func TestEffectiveGitAttributes(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{"go.mod": graphModule, "use/x_test.go": graphUse, "use/_inactive.go": "package use\n"})
+	r.write(map[string]string{"use/x_test.go": graphUse + "\n"})
+	r.commit()
+	r.write(map[string]string{".git/info/attributes": "use/_inactive.go working-tree-encoding=UTF-16\n"})
+	assertPlanParity(t, graphPlanOptions(r), 1)
 }
