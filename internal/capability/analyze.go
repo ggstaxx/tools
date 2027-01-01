@@ -1,38 +1,25 @@
 package capability
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
 	"go/ast"
 	"go/constant"
-	"go/importer"
-	"go/parser"
 	"go/token"
 	"go/types"
-	"io"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-)
 
-type listed struct {
-	ImportPath, Dir, Export, ForTest                                                                        string
-	Module                                                                                                  *struct{ Main bool }
-	Standard                                                                                                bool
-	CompiledGoFiles, CgoFiles, CFiles, SFiles, SysoFiles, CXXFiles, MFiles, FFiles, SwigFiles, SwigCXXFiles []string
-}
+	"github.com/ggstaxx/tools/internal/typeload"
+)
 
 // Analyzer holds the type information for one test binary.
 type Analyzer struct {
 	root, moduleDir, dir, path string
 	specs                      map[*types.TypeName]*ast.TypeSpec
 	fs                         *token.FileSet
-	info                       types.Info
+	info                       *types.Info
 	local                      map[*types.Package]bool
 	funcs                      map[*types.Func]*ast.FuncDecl
 	symbols                    map[string][]ast.Node
@@ -46,144 +33,46 @@ type Analyzer struct {
 // throughout this binary, including imports from the external test package.
 // On load or type errors the returned nil analyzer grades all cohorts Unknown.
 func Load(ctx context.Context, in PackageInput) (*Analyzer, error) {
-	if in.ImportPath == "" || strings.HasPrefix(in.ImportPath, "-") {
-		return nil, fmt.Errorf("invalid import path %q", in.ImportPath)
-	}
-	args := []string{"list", "-compiled", "-export", "-deps", "-test", "-json=ImportPath,Dir,Export,ForTest,Module,Standard,CompiledGoFiles,CgoFiles,CFiles,SFiles,SysoFiles,CXXFiles,MFiles,FFiles,SwigFiles,SwigCXXFiles"}
-	if in.Tags != "" {
-		args = append(args, "-tags", in.Tags)
-	}
-	cmd := exec.CommandContext(ctx, "go", append(args, in.ImportPath)...)
-	cmd.Dir = in.ModuleDir
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("go list %s: %w", in.ImportPath, err)
-	}
-	moduleDir, err := canonicalDir(in.ModuleDir)
+	c, err := typeload.Load(ctx, typeload.Request{
+		ModuleDir: in.ModuleDir, Root: in.Root, ImportPath: in.ImportPath, Tags: in.Tags,
+		LinkedPackages: in.LinkedPackages,
+	})
 	if err != nil {
 		return nil, err
 	}
-	root := moduleDir
-	if in.Root != "" {
-		root, err = canonicalDir(in.Root)
-		if err != nil {
-			return nil, err
-		}
-	}
 	a := &Analyzer{
-		specs:     map[*types.TypeName]*ast.TypeSpec{},
-		moduleDir: moduleDir, root: root, path: in.ImportPath, fs: token.NewFileSet(),
+		moduleDir: c.ModuleDir, root: c.Root, dir: c.Target.Meta.Dir, path: in.ImportPath,
+		fs: c.Fset, info: c.Info,
+		specs:   map[*types.TypeName]*ast.TypeSpec{},
 		direct:  map[*ast.Ident]bool{},
 		local:   map[*types.Package]bool{},
 		funcs:   map[*types.Func]*ast.FuncDecl{},
 		symbols: map[string][]ast.Node{},
-		info: types.Info{
-			Types: map[ast.Expr]types.TypeAndValue{},
-			Defs:  map[*ast.Ident]types.Object{},
-			Uses:  map[*ast.Ident]types.Object{},
-		},
 	}
-	pkgs := map[string]listed{}
-	ids := map[string]bool{}
-	for d := json.NewDecoder(bytes.NewReader(out)); d.More(); {
-		var p listed
-		if err := d.Decode(&p); err != nil {
-			return nil, err
-		}
-		ids[p.ImportPath] = true
-		if p.Module != nil && p.Module.Main {
-			if real, e := filepath.EvalSymlinks(p.Dir); e == nil {
-				p.Dir = real
-			}
-		}
-		name, _, _ := strings.Cut(p.ImportPath, " [")
-		if p.ForTest != "" || pkgs[name].ForTest == "" {
-			pkgs[name] = p
-		}
-	}
-	for name, p := range pkgs {
-		if p.Standard || name == in.ImportPath+".test" {
+	for name, p := range c.LinkedByPath {
+		if p.Standard {
 			continue
 		}
-		if p.Module == nil || !p.Module.Main {
+		if !p.ModuleMain {
 			a.risks = append(a.risks, "external:"+name)
 			continue
 		}
-		if len(p.CgoFiles)+len(p.CFiles)+len(p.SFiles)+len(p.SysoFiles)+len(p.CXXFiles)+len(p.MFiles)+len(p.FFiles)+len(p.SwigFiles)+len(p.SwigCXXFiles) > 0 {
+		if p.HasNativeFiles {
 			a.risks = append(a.risks, "native:"+name)
 		}
+		a.local[c.PackagesByID[p.ID].Pkg] = true
 	}
-	for _, id := range in.LinkedPackages {
-		if !ids[id] && pkgs[id].ImportPath == "" {
-			a.risks = append(a.risks, "unreviewed:"+id)
-		}
+	for _, id := range c.MissingLinked {
+		a.risks = append(a.risks, "unreviewed:"+id)
 	}
-	p := pkgs[in.ImportPath]
-	if p.Module == nil || !p.Module.Main {
-		return nil, fmt.Errorf("missing main module package %s", in.ImportPath)
-	}
-	a.dir = p.Dir
-	gc := importer.ForCompiler(a.fs, "gc", func(path string) (io.ReadCloser, error) { return os.Open(pkgs[path].Export) })
-	checked := map[string]*types.Package{}
-	var check importFunc
-	check = func(path string) (*types.Package, error) {
-		p := pkgs[path]
-		if p.Standard || p.Module == nil || !p.Module.Main {
-			return gc.Import(path)
-		}
-		if pkg, ok := checked[path]; ok {
-			if pkg == nil {
-				return nil, fmt.Errorf("import cycle at %s", path)
-			}
-			return pkg, nil
-		}
-		checked[path] = nil
-		var files []*ast.File
-		for _, name := range p.CompiledGoFiles {
-			if !filepath.IsAbs(name) {
-				name = filepath.Join(p.Dir, name)
-			}
-			f, err := parser.ParseFile(a.fs, name, nil, parser.ParseComments|parser.SkipObjectResolution)
-			if err != nil {
-				return nil, err
-			}
-			files = append(files, f)
-		}
-		cfg := types.Config{Importer: check}
-		pkg, err := cfg.Check(path, a.fs, files, &a.info)
-		if err != nil {
-			return nil, err
-		}
-		checked[path] = pkg
-		a.local[pkg] = true
-		for _, f := range files {
-			a.index(f)
-		}
-		return pkg, nil
-	}
-	for name, p := range pkgs {
-		if name != in.ImportPath+".test" && p.Module != nil && p.Module.Main {
-			if _, err := check(name); err != nil {
-				return nil, err
+	for _, p := range c.PackagesByID {
+		if a.local[p.Pkg] {
+			for _, f := range p.Files {
+				a.index(f)
 			}
 		}
 	}
 	return a, nil
-}
-
-type importFunc func(string) (*types.Package, error)
-
-func (f importFunc) Import(path string) (*types.Package, error) { return f(path) }
-
-func canonicalDir(dir string) (string, error) {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return "", err
-	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		return real, nil
-	}
-	return abs, nil
 }
 
 func relativePath(base, path string) string {
