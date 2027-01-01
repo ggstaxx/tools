@@ -18,6 +18,7 @@ import (
 
 func validIndex() *Index {
 	return &Index{
+		AnalysisVersion: CurrentAnalysisVersion, CapabilityRulesVersion: CurrentCapabilityRulesVersion,
 		SchemaVersion: SchemaVersion, SymbolKeyVersion: CurrentSymbolKeyVersion, BaseCommit: "abc", ModulePath: "m",
 		CoverPkg: "./...", CoverMode: "count", MaxCohortTests: 10, Shards: []string{"a"}, Packages: []string{"m/pkg"},
 		PkgAllTests: map[string][]string{"0": {"TestA", "TestB"}},
@@ -47,10 +48,18 @@ func TestValidateIndex(t *testing.T) {
 		"empty":        func(i *Index) { i.Cohorts[1].Tests = nil },
 		"id":           func(i *Index) { i.Cohorts[1].ID = 2 },
 		"pid":          func(i *Index) { i.Cohorts[1].PkgID = -1 },
-		"tier":         func(i *Index) { i.Cohorts[0].CacheEligible = true },
-		"unordered":    func(i *Index) { i.Symbols["sym"] = []int{1, 0} },
-		"repeated":     func(i *Index) { i.Symbols["sym"] = []int{0, 0} },
-		"range":        func(i *Index) { i.Symbols["sym"] = []int{2} },
+		"no rules":     func(i *Index) { i.CapabilityRulesVersion = 0 },
+		"invalid tier": func(i *Index) { i.Cohorts[0].Tier = "other" },
+		"uncertain eligible": func(i *Index) {
+			c := &i.Cohorts[0]
+			c.Uncertain = true
+			c.CacheEligible = true
+			c.Tier = capability.TierPure
+		},
+		"tier":      func(i *Index) { i.Cohorts[0].CacheEligible = true },
+		"unordered": func(i *Index) { i.Symbols["sym"] = []int{1, 0} },
+		"repeated":  func(i *Index) { i.Symbols["sym"] = []int{0, 0} },
+		"range":     func(i *Index) { i.Symbols["sym"] = []int{2} },
 	} {
 		idx := validIndex()
 		mutate(idx)

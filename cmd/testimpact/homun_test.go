@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ggstaxx/tools/internal/capability"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 	"github.com/ironpark/homun"
@@ -300,20 +301,22 @@ func TestHomunMergeIndexesInvariants(t *testing.T) {
 			}
 
 			shards[si] = &Index{
-				SchemaVersion:     indexfmt.SchemaVersion,
-				ModulePath:        "mod",
-				SymbolKeyVersion:  indexfmt.CurrentSymbolKeyVersion,
-				CoverPkg:          "./...",
-				CoverMode:         "count",
-				MaxCohortTests:    10,
-				BuildIdentity:     ident,
-				BaseCommit:        "deadbeef",
-				Shards:            []string{fmt.Sprintf("shard-%d", si)},
-				Packages:          pkgs,
-				Cohorts:           cohorts,
-				Symbols:           syms,
-				PkgAllTests:       pkgAll,
-				UnindexedPackages: []string{fmt.Sprintf("example.com/mod/e2e%d", si)},
+				SchemaVersion:          indexfmt.SchemaVersion,
+				ModulePath:             "mod",
+				SymbolKeyVersion:       indexfmt.CurrentSymbolKeyVersion,
+				AnalysisVersion:        indexfmt.CurrentAnalysisVersion,
+				CapabilityRulesVersion: indexfmt.CurrentCapabilityRulesVersion,
+				CoverPkg:               "./...",
+				CoverMode:              "count",
+				MaxCohortTests:         10,
+				BuildIdentity:          ident,
+				BaseCommit:             "deadbeef",
+				Shards:                 []string{fmt.Sprintf("shard-%d", si)},
+				Packages:               pkgs,
+				Cohorts:                cohorts,
+				Symbols:                syms,
+				PkgAllTests:            pkgAll,
+				UnindexedPackages:      []string{fmt.Sprintf("example.com/mod/e2e%d", si)},
 			}
 		}
 
@@ -528,7 +531,9 @@ func TestHomunSpotSampling(t *testing.T) {
 		mode := t.Draw("mode", gen.OneOf("build_only", "select", "all"))
 		t.CoverOneOf("mode", 15, mode, "build_only", "select", "all")
 		names := []string{"TestA", "TestB", "TestC", "TestD"}
-		lookup := &indexLookup{tests: map[string][]string{"p": names}}
+		lookup := &indexLookup{idx: &Index{AnalysisVersion: indexfmt.CurrentAnalysisVersion}, tests: map[string][]string{"p": names}, cohorts: map[string][]Cohort{"p": {
+			{Tests: names[:1], Tier: capability.TierPure}, {Tests: names[1:2], Tier: capability.TierNonDet}, {Tests: names[2:3], Tier: capability.TierHostEffectful}, {Tests: names[3:], Tier: capability.TierUnknown},
+		}}}
 		pp := planfmt.PackagePlan{Mode: mode}
 		want := names
 		switch mode {

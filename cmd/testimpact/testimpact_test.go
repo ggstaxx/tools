@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ggstaxx/tools/internal/capability"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
@@ -191,35 +192,39 @@ func TestMergeIndexes(t *testing.T) {
 
 	ident := BuildIdentity{GoVersion: "go1.27.5", GOOS: "linux", GOARCH: "amd64", CGOEnabled: "0", GoWorkDigest: "off"}
 	s1 := &Index{
-		SchemaVersion:     indexfmt.SchemaVersion,
-		ModulePath:        "mod",
-		SymbolKeyVersion:  indexfmt.CurrentSymbolKeyVersion,
-		CoverPkg:          "./...",
-		CoverMode:         "count",
-		MaxCohortTests:    10,
-		BuildIdentity:     ident,
-		BaseCommit:        "abc123",
-		Shards:            []string{"core"},
-		Packages:          []string{"mod/core"},
-		Cohorts:           []Cohort{{ID: 0, PkgID: 0, Name: "a_test.go", Tests: []string{"TestCoreA"}}},
-		Symbols:           map[string][]int{"shared/util.go::Fn": {0}},
-		PkgAllTests:       map[string][]string{"0": {"TestCoreA"}},
-		UnindexedPackages: []string{"mod/e2e"},
+		SchemaVersion:          indexfmt.SchemaVersion,
+		ModulePath:             "mod",
+		SymbolKeyVersion:       indexfmt.CurrentSymbolKeyVersion,
+		AnalysisVersion:        indexfmt.CurrentAnalysisVersion,
+		CapabilityRulesVersion: indexfmt.CurrentCapabilityRulesVersion,
+		CoverPkg:               "./...",
+		CoverMode:              "count",
+		MaxCohortTests:         10,
+		BuildIdentity:          ident,
+		BaseCommit:             "abc123",
+		Shards:                 []string{"core"},
+		Packages:               []string{"mod/core"},
+		Cohorts:                []Cohort{{ID: 0, PkgID: 0, Name: "a_test.go", Tests: []string{"TestCoreA"}}},
+		Symbols:                map[string][]int{"shared/util.go::Fn": {0}},
+		PkgAllTests:            map[string][]string{"0": {"TestCoreA"}},
+		UnindexedPackages:      []string{"mod/e2e"},
 	}
 	s2 := &Index{
-		SchemaVersion:    indexfmt.SchemaVersion,
-		ModulePath:       "mod",
-		SymbolKeyVersion: indexfmt.CurrentSymbolKeyVersion,
-		CoverPkg:         "./...",
-		CoverMode:        "count",
-		MaxCohortTests:   10,
-		BuildIdentity:    ident,
-		BaseCommit:       "abc123",
-		Shards:           []string{"ui"},
-		Packages:         []string{"mod/ui"},
-		Cohorts:          []Cohort{{ID: 0, PkgID: 0, Name: "b_test.go", Tests: []string{"TestUIB"}}},
-		Symbols:          map[string][]int{"shared/util.go::Fn": {0}},
-		PkgAllTests:      map[string][]string{"0": {"TestUIB"}},
+		SchemaVersion:          indexfmt.SchemaVersion,
+		ModulePath:             "mod",
+		SymbolKeyVersion:       indexfmt.CurrentSymbolKeyVersion,
+		AnalysisVersion:        indexfmt.CurrentAnalysisVersion,
+		CapabilityRulesVersion: indexfmt.CurrentCapabilityRulesVersion,
+		CoverPkg:               "./...",
+		CoverMode:              "count",
+		MaxCohortTests:         10,
+		BuildIdentity:          ident,
+		BaseCommit:             "abc123",
+		Shards:                 []string{"ui"},
+		Packages:               []string{"mod/ui"},
+		Cohorts:                []Cohort{{ID: 0, PkgID: 0, Name: "b_test.go", Tier: capability.TierPure, CacheEligible: true, TierReasons: []string{"retained"}, Tests: []string{"TestUIB"}}},
+		Symbols:                map[string][]int{"shared/util.go::Fn": {0}},
+		PkgAllTests:            map[string][]string{"0": {"TestUIB"}},
 	}
 
 	duplicate := *s2
@@ -230,6 +235,9 @@ func TestMergeIndexes(t *testing.T) {
 	merged, err := mergeIndexes([]*Index{s1, s2})
 	if err != nil {
 		t.Fatalf("mergeIndexes: %v", err)
+	}
+	if c := merged.Cohorts[1]; c.Tier != capability.TierPure || !c.CacheEligible || len(c.TierReasons) != 1 || c.TierReasons[0] != "retained" {
+		t.Fatalf("lost capabilities: %+v", c)
 	}
 	if len(merged.Packages) != 2 || len(merged.Cohorts) != 2 {
 		t.Fatalf("unexpected merged counts: %+v", merged)

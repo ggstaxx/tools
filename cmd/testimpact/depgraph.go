@@ -19,8 +19,9 @@ import (
 // slower to load than pkgGraph and answers questions pkgGraph cannot: which
 // module version provides a package, and what a package already links.
 type depGraph struct {
-	pkgs map[string]*depNode
-	rev  map[string]map[string]struct{} // package -> packages whose build or tests import it
+	forward map[string][]string // exact go list IDs, including test variants
+	pkgs    map[string]*depNode
+	rev     map[string]map[string]struct{} // package -> packages whose build or tests import it
 }
 
 type depNode struct {
@@ -67,12 +68,15 @@ func (m *listedModule) identity() string {
 // loadDepGraph lists the dependency closure of ./... (plus extraPkgs) in
 // modDir. root is the checkout root that relDir values are relative to.
 func loadDepGraph(ctx context.Context, root, modDir, tags string, extraPkgs []string) (*depGraph, error) {
+	return listDepGraph(ctx, root, modDir, tags, append([]string{"./..."}, extraPkgs...))
+}
+
+func listDepGraph(ctx context.Context, root, modDir, tags string, packages []string) (*depGraph, error) {
 	args := []string{"list", "-deps", "-test", "-json=ImportPath,Name,Dir,Standard,ForTest,Module,Imports"}
 	if tags != "" {
 		args = append(args, "-tags", tags)
 	}
-	args = append(args, "./...")
-	args = append(args, extraPkgs...)
+	args = append(args, packages...)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = modDir
 	out, err := indexfmt.GoOutput(cmd)
@@ -82,7 +86,7 @@ func loadDepGraph(ctx context.Context, root, modDir, tags string, extraPkgs []st
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved
 	}
-	g := &depGraph{pkgs: make(map[string]*depNode), rev: make(map[string]map[string]struct{})}
+	g := &depGraph{forward: map[string][]string{}, pkgs: make(map[string]*depNode), rev: make(map[string]map[string]struct{})}
 	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
 		var p struct {
 			ImportPath, Name, Dir, ForTest string
@@ -93,6 +97,7 @@ func loadDepGraph(ctx context.Context, root, modDir, tags string, extraPkgs []st
 		if err := dec.Decode(&p); err != nil {
 			return nil, err
 		}
+		g.forward[p.ImportPath] = slices.Clone(p.Imports)
 		for i, imp := range p.Imports {
 			p.Imports[i] = stripTestVariant(imp)
 		}
@@ -123,6 +128,26 @@ func loadDepGraph(ctx context.Context, root, modDir, tags string, extraPkgs []st
 		}
 	}
 	return g, nil
+}
+
+// linkedPackages follows the synthetic binary's imports before the reverse
+// graph collapses variants. Other packages' test-only imports stay isolated.
+func (g *depGraph) linkedPackages(pkg string) []string {
+	seen := map[string]bool{}
+	queue := []string{pkg + ".test"}
+	var ids []string
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+		queue = append(queue, g.forward[id]...)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 func stripTestVariant(importPath string) string {

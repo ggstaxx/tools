@@ -8,11 +8,13 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
 func runExplainCmd(args []string) error {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	indexPath := fs.String("index", "", "optional coverage index for cohort tier summary")
 	planPath := fs.String("plan", "", "path to plan.json")
 	pkgFilter := fs.String("pkg", "", "optional package import path or substring filter")
 	if err := fs.Parse(args); err != nil {
@@ -24,6 +26,23 @@ func runExplainCmd(args []string) error {
 	plan, err := planfmt.ReadPlan(*planPath)
 	if err != nil {
 		return err
+	}
+	if *indexPath != "" {
+		idx, err := indexfmt.ReadIndex(*indexPath)
+		if err != nil {
+			return err
+		}
+		if idx.ModulePath != plan.ModulePath || idx.BaseCommit != plan.IndexCommit || idx.BuildIdentity.Digest() != plan.BuildIdentityDigest {
+			return fmt.Errorf("index does not match plan")
+		}
+		var cohorts []Cohort
+		for _, c := range idx.Cohorts {
+			pkg := idx.Packages[c.PkgID]
+			if _, ok := plan.Packages[pkg]; ok && strings.Contains(pkg, *pkgFilter) {
+				cohorts = append(cohorts, c)
+			}
+		}
+		fmt.Println(tierSummary(cohorts))
 	}
 	return writeExplain(os.Stdout, plan, *pkgFilter)
 }

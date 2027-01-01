@@ -44,6 +44,7 @@ func runMergeCmd(args []string) error {
 	}
 	fmt.Printf("testimpact merge: %d shards -> %d pkgs (%d unindexed), %d cohorts, %d symbols\n",
 		len(shards), len(merged.Packages), len(merged.UnindexedPackages), len(merged.Cohorts), len(merged.Symbols))
+	fmt.Println(tierSummary(merged.Cohorts))
 	return nil
 }
 

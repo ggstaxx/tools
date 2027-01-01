@@ -16,8 +16,8 @@ import (
 const (
 	SchemaVersion                 = 4
 	CurrentSymbolKeyVersion       = 2
-	CurrentAnalysisVersion        = 0
-	CurrentCapabilityRulesVersion = 0
+	CurrentAnalysisVersion        = 1
+	CurrentCapabilityRulesVersion = capability.CurrentRulesVersion
 )
 
 // Cohort is a deterministic, process-level group of tests within one package.

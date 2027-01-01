@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/capability"
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
@@ -424,6 +426,10 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 		PkgAllTests:            pkgAllTests,
 		UnindexedPackages:      unindexedPkgs,
 	}
+	sameCommit := reuse != nil && reuse.reusable && reuse.prev.BaseCommit == baseCommit
+	if err := analyzeIndex(ctx, idx, cfg, repoRoot, modRoot, o.tags, o.jobs, sameCommit); err != nil {
+		return err
+	}
 	if err := indexfmt.ValidateIndex(idx, indexfmt.ValidateOptions{}); err != nil {
 		return err
 	}
@@ -451,6 +457,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 		float64(sizeBytes)/1024.0, time.Since(began).Seconds(), buildElapsed.Seconds(),
 		runWall.Seconds(), totalRunCPU.Seconds(), totalDecCPU.Seconds(),
 	)
+	fmt.Println(tierSummary(idx.Cohorts))
 	return nil
 }
 
@@ -832,4 +839,70 @@ func requireCleanCheckout(ctx context.Context, root string, outputs ...string) e
 		return fmt.Errorf("dirty checkout: %q (requires clean tracked and untracked inputs)", record)
 	}
 	return nil
+}
+
+// coveredSymbols converts module-relative coverage keys to the checkout paths
+// used by the analyzer. Package initializers are already unconditional roots.
+func coveredSymbols(idx *Index) [][]string {
+	out := make([][]string, len(idx.Cohorts))
+	for sym, ids := range idx.Symbols {
+		if strings.HasSuffix(sym, "::#pkginit") || strings.Contains(sym, "::init#") {
+			continue
+		}
+		for _, id := range ids {
+			out[id] = append(out[id], repoRelFromMod(idx.ModuleRel, sym))
+		}
+	}
+	return out
+}
+
+func analyzeIndex(ctx context.Context, idx *Index, cfg *config.Config, root, modDir, tags string, jobs int, sameCommit bool) error {
+	groups := make(map[string][]int)
+	for i, c := range idx.Cohorts {
+		pkg := idx.Packages[c.PkgID]
+		// Coverage reuse does not prove that linked code is unchanged. Refresh
+		// across commits. Even at the same commit consumer rules can change outside
+		// IndexDigest, so revisit current consumers and possible former consumers.
+		if sameCommit && idx.ReuseGen[pkg] > 0 {
+			assets, binaries := cfg.DependencyConsumer(pkg, idx.ModulePath)
+			if !assets && !binaries && c.Tier != capability.TierHostEffectful && c.Tier != capability.TierUnknown {
+				continue
+			}
+		}
+		groups[pkg] = append(groups[pkg], i)
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	pkgs := slices.Sorted(maps.Keys(groups))
+	graph, err := listDepGraph(ctx, root, modDir, tags, pkgs)
+	if err != nil {
+		return err
+	}
+	hits := coveredSymbols(idx)
+	runPool(min(jobs, 4), pkgs, func(pkg string) {
+		a, err := capability.Load(ctx, capability.PackageInput{ModuleDir: modDir, Root: root, ImportPath: pkg, Tags: tags, LinkedPackages: graph.linkedPackages(pkg)})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "testimpact index: %s capability unknown: %v\n", pkg, err)
+		}
+		assets, binaries := cfg.DependencyConsumer(pkg, idx.ModulePath)
+		for _, i := range groups[pkg] {
+			c := &idx.Cohorts[i]
+			result := a.Analyze(capability.CohortInput{CoveredSymbols: hits[i], Uncertain: c.Uncertain, AssetOrBinaryConsumer: assets || binaries, AlwaysAll: cfg.IsAlwaysAllPackage(pkg, idx.ModulePath)})
+			c.Tier, c.CacheEligible, c.TierReasons = result.Tier, result.CacheEligible, result.Reasons
+		}
+	})
+	return ctx.Err()
+}
+
+func tierSummary(cohorts []Cohort) string {
+	counts := map[capability.Tier]int{}
+	eligible := 0
+	for _, c := range cohorts {
+		counts[c.Tier]++
+		if c.CacheEligible {
+			eligible++
+		}
+	}
+	return fmt.Sprintf("tiers: %d pure, %d target_pure, %d sandboxed, %d nondet, %d host_effectful, %d unknown (%d cache-eligible)", counts[capability.TierPure], counts[capability.TierTargetPure], counts[capability.TierSandboxed], counts[capability.TierNonDet], counts[capability.TierHostEffectful], counts[capability.TierUnknown], eligible)
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ggstaxx/tools/internal/capability"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -113,5 +114,25 @@ func TestSpotSurvivingExternalTest(t *testing.T) {
 	p := r.plan(func(o *planOptions) { o.mode = "spot"; o.spotPercentSet = true; o.spotPercent = 100; o.worktree = true })
 	if pp := p.Packages["ex.test/p"]; pp.Mode != "all" || len(pp.SpotTests) != 0 {
 		t.Fatalf("%+v", p)
+	}
+}
+
+func TestSpotTierWeight(t *testing.T) {
+	const pkg = "ex.test/p"
+	for _, tier := range []capability.Tier{capability.TierPure, capability.TierTargetPure, capability.TierSandboxed, capability.TierUnknown, capability.TierNonDet, capability.TierHostEffectful} {
+		for _, version := range []int{0, 1} {
+			lookup := newIndexLookup(&Index{AnalysisVersion: version, Packages: []string{pkg}, PkgAllTests: map[string][]string{"0": {"TestA"}}, Cohorts: []Cohort{{Tests: []string{"TestA"}, Tier: tier}}})
+			plan := &planfmt.Plan{Mode: "spot", Packages: map[string]planfmt.PackagePlan{pkg: {Mode: "build_only"}}}
+			for n := 0; n <= 100; n++ {
+				sampleSpot(plan, lookup, &selection{}, n, "seed")
+				threshold := 44
+				if version == 1 && !tier.Cacheable() {
+					threshold = 15
+				}
+				if (plan.SpotTotalTests == 1) != (n >= threshold) {
+					t.Fatalf("version %d tier %q at %d%%: %+v", version, tier, n, plan)
+				}
+			}
+		}
 	}
 }

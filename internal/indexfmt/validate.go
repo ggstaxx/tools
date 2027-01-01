@@ -63,7 +63,7 @@ func ValidateIndex(idx *Index, opts ValidateOptions) error {
 		if c.ID != i || c.PkgID < 0 || c.PkgID >= len(remaining) || len(c.Tests) == 0 {
 			return fmt.Errorf("invalid cohort %d", i)
 		}
-		if !c.Tier.Valid() || c.CacheEligible && (!c.Tier.Cacheable() || c.Uncertain || idx.AnalysisVersion == 0) {
+		if !c.Tier.Valid() || c.CacheEligible && (!c.Tier.Cacheable() || c.Uncertain) {
 			return fmt.Errorf("invalid capability metadata for cohort %d", i)
 		}
 		for _, name := range c.Tests {

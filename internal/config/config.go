@@ -451,6 +451,29 @@ func (c *Config) BinaryConsumers() []BinaryConsumer {
 	return c.binarySpecs
 }
 
+// DependencyConsumer reports whether a package consumes any configured
+// assets or binaries, independent of which files have changed.
+func (c *Config) DependencyConsumer(importPath, modPath string) (assets, binaries bool) {
+	if c == nil {
+		return
+	}
+	for _, rule := range c.compiledAssets {
+		for _, pat := range rule.packages {
+			if pat.Match(importPath, modPath) {
+				assets = true
+			}
+		}
+	}
+	for _, rule := range c.binarySpecs {
+		for _, pat := range rule.Consumers {
+			if pat.Match(importPath, modPath) {
+				binaries = true
+			}
+		}
+	}
+	return
+}
+
 // IsAlwaysAllPackage reports whether importPath matches tests.always_all.
 func (c *Config) IsAlwaysAllPackage(importPath, modPath string) bool {
 	if c == nil {

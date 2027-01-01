@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ggstaxx/tools/internal/capability"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -72,12 +73,27 @@ func sampleSpot(plan *planfmt.Plan, lookup *indexLookup, sel *selection, percent
 			continue
 		}
 		pp.SpotTests = nil
+		elevated := map[string]bool{}
+		if lookup.idx != nil && lookup.idx.AnalysisVersion >= 1 {
+			for _, c := range lookup.cohorts[pkg] {
+				switch c.Tier {
+				case capability.TierNonDet, capability.TierHostEffectful, capability.TierUnknown:
+					for _, name := range c.Tests {
+						elevated[name] = true
+					}
+				}
+			}
+		}
 		for _, name := range lookup.tests[pkg] {
 			// fillPlan sorts impacted names.
 			if _, impacted := slices.BinarySearch(pp.Tests, name); impacted || sel.removed[pkg][name] {
 				continue
 			}
-			if isSpotSelected(seed, pkg, name, percent) {
+			rate := percent
+			if elevated[name] {
+				rate = min(percent*3, 100)
+			}
+			if isSpotSelected(seed, pkg, name, rate) {
 				pp.SpotTests = append(pp.SpotTests, name)
 			}
 		}
