@@ -26,6 +26,8 @@ import (
 const defaultMaxStaleCommits = 20
 
 type planOptions struct {
+	pinned                  *Index
+	result                  *planfmt.Plan
 	counts                  *comparisonCounts
 	noBaseGraph             bool
 	indexPath               string
@@ -121,6 +123,10 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 			plan.Packages[pkg] = planfmt.PackagePlan{Mode: "all", Reason: reason, Reasons: []string{reason}}
 		}
 		plan.PlanDigest = planfmt.ComputePlanDigest(plan)
+		if o.result != nil {
+			*o.result = *plan
+			return nil
+		}
 		if err := planfmt.WritePlan(o.outPath, plan); err != nil {
 			return err
 		}
@@ -191,12 +197,15 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		return fallback(fmt.Sprintf("cannot resolve HEAD: %v", err))
 	}
 
-	if o.indexPath == "" {
-		return fallback("no index path supplied")
-	}
-	idx, err := indexfmt.ReadIndex(o.indexPath)
-	if err != nil {
-		return fallback(fmt.Sprintf("failed to load index: %v", err))
+	idx := o.pinned
+	if idx == nil {
+		if o.indexPath == "" {
+			return fallback("no index path supplied")
+		}
+		idx, err = indexfmt.ReadIndex(o.indexPath)
+		if err != nil {
+			return fallback(fmt.Sprintf("failed to load index: %v", err))
+		}
 	}
 	lookup := newIndexLookup(idx)
 	if idx.ModulePath != modPath || idx.ModuleRel != modRel {
@@ -275,6 +284,10 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	sampleSpot(plan, lookup, sel, percent, o.spotSeed)
 	fillDiagnostics(plan, lookup, sel)
 	plan.PlanDigest = planfmt.ComputePlanDigest(plan)
+	if o.result != nil {
+		*o.result = *plan
+		return nil
+	}
 	if err := planfmt.WritePlan(o.outPath, plan); err != nil {
 		return err
 	}

@@ -326,3 +326,15 @@ func TestLegacyFullArtifact(t *testing.T) {
 		t.Fatal("legacy plan accepted for execution")
 	}
 }
+
+func TestPreflightManifestRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	m := RunManifest{Preflight: true, OmittedPackages: []string{"a", "b"}, OmissionReasons: map[string]string{"a": "depth 2 exceeds 1", "b": "depth 3 exceeds 1"}}
+	if err := WriteEventsJSONLWithManifest(path, nil, m); err != nil {
+		t.Fatal(err)
+	}
+	_, got, err := ReadEventsAndManifest(path)
+	if err != nil || got == nil || !got.Preflight || got.Completed || !slices.Equal(got.OmittedPackages, m.OmittedPackages) || got.OmissionReasons["b"] != m.OmissionReasons["b"] {
+		t.Fatalf("%+v %v", got, err)
+	}
+}

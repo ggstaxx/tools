@@ -672,3 +672,43 @@ func TestNoSplitWidensHelperPlanBeforeBuild(t *testing.T) {
 		}
 	}
 }
+
+func TestSettledSummary(t *testing.T) {
+	r := RunResult{Events: []planfmt.TestEvent{
+		{Package: "z", Test: "TestParent/child", Parent: "TestParent", Status: "fail", Output: "secret"},
+		{Package: "z", Test: "TestParent", Parent: "TestParent", Status: "fail", Detail: "secret"},
+		{Package: "z", Test: "TestPass", Parent: "TestPass", Status: "pass"},
+		{Package: "z", Test: "TestPass", Parent: "TestPass", Status: "pass"},
+		{Package: "z", Test: "TestSkip", Parent: "TestSkip", Status: "skip"},
+		{Package: "z", Test: "TestRetry", Parent: "TestRetry", Status: "flaky"},
+		{Package: "z", Test: "TestCache", Parent: "TestCache", Status: "pass", Cached: true},
+		{Package: "z", Test: "TestSpot", Parent: "TestSpot", Status: "fail", Contradiction: true},
+		{Package: "z", Status: "no_event", VerdictContradiction: true},
+		{Package: "c", Status: "timeout"},
+		{Package: "b", Status: "panic"},
+		{Package: "a", Status: "build_fail"},
+	}}
+	r.summarizeEvents()
+	if r.Passed != 1 || r.Skipped != 1 || r.Flaky != 1 || r.Failed != 2 || len(r.Failures) != 7 || r.Failures[0].Package != "a" || strings.Contains(fmt.Sprint(r.Failures), "secret") {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestPreflightDoesNotWriteVerdicts(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{"go.mod": "module example.com/preflight\n\ngo 1.25\n", "p_test.go": "package p\nimport \"testing\"\nfunc TestMustNotRun(t *testing.T){t.Fail()}\n"})
+	plan := committedPlan(t, dir)
+	depth := 1
+	plan.Packages[plan.ModulePath] = planfmt.PackagePlan{Mode: "all", Depth: &depth}
+	plan.PlanDigest = planfmt.ComputePlanDigest(&plan)
+	tmp := t.TempDir()
+	o := Options{Plan: &plan, HasPlan: true, MaxDepthSet: true, Count: 1, NoCache: true, EventsPath: filepath.Join(tmp, "events.jsonl"), Verdicts: VerdictOptions{Enabled: true, Explicit: true, Out: filepath.Join(tmp, "verdicts")}}
+	r, err := Run(t.Context(), o, nil)
+	if err != nil || !r.OK || !r.Manifest.Preflight || r.Manifest.Completed || r.Packages != 0 || len(plan.Packages) != 1 || !slices.Equal(r.Manifest.OmittedPackages, []string{plan.ModulePath}) {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if _, err := os.Stat(o.Verdicts.Out); !os.IsNotExist(err) {
+		t.Fatal("preflight exported verdicts")
+	}
+}

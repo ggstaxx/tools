@@ -12,7 +12,12 @@ import (
 // WithLock runs fn under an exclusive OS lock. The sibling lock file must
 // remain in place forever so all contenders lock the same file across renames.
 func WithLock(ctx context.Context, target string, fn func() error) error {
-	wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+	return WithLockTimeout(ctx, target, 2*time.Second, fn)
+}
+
+// WithLockTimeout bounds lock acquisition only. The caller controls fn's lifetime.
+func WithLockTimeout(ctx context.Context, target string, timeout time.Duration, fn func() error) error {
+	wait, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := wait.Err(); err != nil {
 		return err

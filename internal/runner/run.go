@@ -37,6 +37,8 @@ type Options struct {
 	Plan        *planfmt.Plan
 	HasPlan     bool
 	PlanLoadErr error
+	MaxDepth    int
+	MaxDepthSet bool // distinguishes explicit zero from unlimited for existing callers
 
 	Verdicts       VerdictOptions
 	useVerdicts    bool
@@ -79,21 +81,24 @@ type FlakyRecord struct {
 }
 
 type RunResult struct {
-	EffectiveMode, FallbackReason string
-	CachedHits                    int
-	Events                        []planfmt.TestEvent
-	Manifest                      planfmt.RunManifest
-	Slowest, SubtestSlowest       []TimingRow
-	verdictSummary                string
-	VerdictContradictions         []planfmt.TestEvent
-	OK                            bool
-	Packages                      int
-	Parts                         int
-	Elapsed                       time.Duration
-	Built                         time.Duration
-	FailedPkgs                    []string
-	FlakyTests                    []FlakyRecord
-	Contradictions                []planfmt.TestEvent
+	Passed, Failed, Skipped, Flaky int
+	Selected, Spot                 int
+	Failures                       []planfmt.TestEvent
+	EffectiveMode, FallbackReason  string
+	CachedHits                     int
+	Events                         []planfmt.TestEvent
+	Manifest                       planfmt.RunManifest
+	Slowest, SubtestSlowest        []TimingRow
+	verdictSummary                 string
+	VerdictContradictions          []planfmt.TestEvent
+	OK                             bool
+	Packages                       int
+	Parts                          int
+	Elapsed                        time.Duration
+	Built                          time.Duration
+	FailedPkgs                     []string
+	FlakyTests                     []FlakyRecord
+	Contradictions                 []planfmt.TestEvent
 
 	modPrefix string
 }
@@ -218,7 +223,11 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	}
 	// Probes must neither import nor publish portable verdicts.
 	var vr *verdictRun
-	if !o.Subtests {
+	depthLimited := o.MaxDepth > 0 || o.MaxDepthSet && o.MaxDepth == 0
+	if depthLimited && o.Plan != nil && o.Plan.Mode == "shadow" {
+		return RunResult{}, errors.New("-depth cannot be combined with -mode shadow")
+	}
+	if !o.Subtests && !depthLimited {
 		o.Verdicts.Disable = o.Verdicts.Disable || o.verdictCacheDisabled()
 		if o.Verdicts.Check == "" {
 			o.Verdicts.Check = "shadow"
@@ -332,6 +341,28 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 		manifest.CheckoutDigest = strings.TrimSpace(string(head))
 	}
 	hasImpactPlan := plan.Selective()
+	if depthLimited {
+		if !hasImpactPlan {
+			fmt.Fprintln(o.Stderr, "testimpact run: ignoring -depth for full run")
+		} else {
+			manifest.Preflight = true
+			manifest.OmissionReasons = map[string]string{}
+			pkgs = slices.DeleteFunc(pkgs, func(p *pkg) bool {
+				d := plan.Packages[p.ImportPath].Depth
+				if d == nil || *d <= o.MaxDepth {
+					return false
+				}
+				manifest.OmittedPackages = append(manifest.OmittedPackages, p.ImportPath)
+				manifest.OmissionReasons[p.ImportPath] = fmt.Sprintf("depth %d exceeds %d", *d, o.MaxDepth)
+				return true
+			})
+			slices.Sort(manifest.OmittedPackages)
+			fmt.Fprintf(o.Stdout, "Preflight: complete=false, omitted %d packages\n", len(manifest.OmittedPackages))
+			for _, name := range manifest.OmittedPackages {
+				fmt.Fprintf(o.Stdout, "  %s (%s)\n", name, manifest.OmissionReasons[name])
+			}
+		}
+	}
 
 	var took timingCache
 	var timingPath, failurePath string
@@ -603,7 +634,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	q.Close()
 	execWg.Wait()
 
-	manifest.Completed = !o.Subtests && runCtx.Err() == nil && runErr == nil
+	manifest.Completed = !manifest.Preflight && !o.Subtests && runCtx.Err() == nil && runErr == nil
 	for _, p := range pkgs {
 		manifest.DiscoveredInventory[p.ImportPath] = p.discovered
 	}
@@ -697,6 +728,11 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 		stats.EffectiveMode = plan.Mode
 		stats.FallbackReason = plan.FallbackReason
 	}
+	for _, p := range pkgs {
+		stats.Selected += len(p.tests) - len(p.spotSet)
+		stats.Spot += len(p.spotSet)
+	}
+	stats.summarizeEvents()
 	return stats, runErr
 }
 
@@ -1029,4 +1065,58 @@ func appendSummary(path string, o Options, s RunResult) error {
 	}
 	defer f.Close()
 	return writeSummary(f, o, s)
+}
+
+// summarizeEvents counts each settled parent once, even under -count or retry.
+// Package diagnostics belong in failures but do not represent additional tests.
+func (r *RunResult) summarizeEvents() {
+	type key struct{ pkg, test string }
+	const (
+		cached = iota
+		skip
+		pass
+		flaky
+		failed
+	)
+	settled := map[key]int{}
+	for _, e := range r.Events {
+		k := key{e.Package, e.Test}
+		var result int
+		switch {
+		case e.Contradiction || e.VerdictContradiction:
+			result = failed
+		case e.Cached:
+			result = cached
+		case e.Status == "pass":
+			result = pass
+		case e.Status == "skip":
+			result = skip
+		case e.Status == "flaky":
+			result = flaky
+		default:
+			result = failed
+		}
+		if result == failed {
+			// Do not expose subprocess output, environment or command line arguments.
+			r.Failures = append(r.Failures, planfmt.TestEvent{Package: e.Package, Test: e.Test, Status: e.Status, Contradiction: e.Contradiction, VerdictContradiction: e.VerdictContradiction})
+		}
+		if e.Test != "" && e.Test == e.Parent {
+			settled[k] = max(settled[k], result)
+		}
+	}
+	for _, v := range settled {
+		switch v {
+		case pass:
+			r.Passed++
+		case skip:
+			r.Skipped++
+		case flaky:
+			r.Flaky++
+		case failed:
+			r.Failed++
+		}
+	}
+	slices.SortFunc(r.Failures, func(a, b planfmt.TestEvent) int {
+		return cmp.Or(strings.Compare(a.Package, b.Package), strings.Compare(a.Test, b.Test), strings.Compare(a.Status, b.Status))
+	})
 }

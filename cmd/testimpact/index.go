@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -28,6 +30,7 @@ import (
 )
 
 type indexOptions struct {
+	diagnostics    io.Writer
 	counts         *comparisonCounts
 	noBaseGraph    bool
 	recordTraces   bool
@@ -122,7 +125,7 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 		return nil
 	}
 	fail := func(reason string) *prevReuseState {
-		fmt.Fprintf(os.Stderr, "testimpact index: cannot reuse -prev %s (%s); performing full index\n", o.prevPath, reason)
+		fmt.Fprintf(cmp.Or(o.diagnostics, io.Writer(os.Stderr)), "testimpact index: cannot reuse -prev %s (%s); performing full index\n", o.prevPath, reason)
 		return &prevReuseState{invalidationNote: reason}
 	}
 	prev, err := indexfmt.ReadIndex(o.prevPath)
@@ -232,9 +235,6 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 }
 
 func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
-	began := time.Now()
-	o.jobs = max(o.jobs, 1)
-
 	repoRoot, modRoot, modRel, err := resolveModuleLayout(ctx)
 	if err != nil {
 		return err
@@ -242,6 +242,21 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig, modRoot)
 	if err != nil {
 		return err
+	}
+	listDir, err := os.Getwd()
+	if err != nil {
+		listDir = modRoot
+	}
+	return buildIndexAt(ctx, o, patterns, repoRoot, modRoot, modRel, listDir, cfg, nil)
+}
+
+// buildIndexAt collects in the supplied checkout without changing the process
+// directory. With result set the caller validates identity before publication.
+func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRoot, modRoot, modRel, listDir string, cfg *config.Config, result *Index) error {
+	began := time.Now()
+	o.jobs = max(o.jobs, 1)
+	if o.diagnostics == nil {
+		o.diagnostics = os.Stderr
 	}
 	baseCommit, err := gitOutput(ctx, repoRoot, "rev-parse", "HEAD")
 	if err != nil {
@@ -263,10 +278,6 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	}
 	cfgDigest := cfg.IndexDigest(modPath)
 
-	listDir, err := os.Getwd()
-	if err != nil {
-		listDir = modRoot
-	}
 	pkgs, err := listPackagesWithTests(ctx, listDir, o.tags, patterns)
 	if err != nil {
 		return err
@@ -482,7 +493,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 		idx.GraphSnapshotVersion = indexfmt.CurrentGraphSnapshotVersion
 	}
 	sameCommit := reuse != nil && reuse.reusable && reuse.prev.BaseCommit == baseCommit
-	if err := analyzeIndex(ctx, idx, cfg, repoRoot, modRoot, o.tags, o.jobs, sameCommit); err != nil {
+	if err := analyzeIndexTo(ctx, idx, cfg, repoRoot, modRoot, o.tags, sameCommit, o.jobs, o.diagnostics); err != nil {
 		return err
 	}
 	if err := indexfmt.ValidateIndex(idx, indexfmt.ValidateOptions{}); err != nil {
@@ -498,6 +509,10 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 		if err := recordFreshTraces(ctx, store, modRoot, cfg, idx, jobs, o.tags); err != nil {
 			return err
 		}
+	}
+	if result != nil {
+		*result = *idx
+		return nil
 	}
 	if err := indexfmt.WriteIndex(o.outPath, idx); err != nil {
 		return fmt.Errorf("write index: %w", err)
@@ -920,6 +935,11 @@ func coveredSymbols(idx *Index) [][]string {
 }
 
 func analyzeIndex(ctx context.Context, idx *Index, cfg *config.Config, root, modDir, tags string, jobs int, sameCommit bool) error {
+	return analyzeIndexTo(ctx, idx, cfg, root, modDir, tags, sameCommit, jobs, os.Stderr)
+}
+
+func analyzeIndexTo(ctx context.Context, idx *Index, cfg *config.Config, root, modDir, tags string, sameCommit bool, jobs int, diagnostics io.Writer) error {
+	var mu sync.Mutex
 	groups := make(map[string][]int)
 	for i, c := range idx.Cohorts {
 		pkg := idx.Packages[c.PkgID]
@@ -946,7 +966,9 @@ func analyzeIndex(ctx context.Context, idx *Index, cfg *config.Config, root, mod
 	runPool(min(jobs, 4), pkgs, func(pkg string) {
 		a, err := capability.Load(ctx, capability.PackageInput{ModuleDir: modDir, Root: root, ImportPath: pkg, Tags: tags, LinkedPackages: graph.linkedPackages(pkg)})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "testimpact index: %s capability unknown: %v\n", pkg, err)
+			mu.Lock()
+			fmt.Fprintf(diagnostics, "testimpact index: %s capability unknown: %v\n", pkg, err)
+			mu.Unlock()
 		}
 		assets, binaries := cfg.DependencyConsumer(pkg, idx.ModulePath)
 		for _, i := range groups[pkg] {

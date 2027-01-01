@@ -100,6 +100,9 @@ type TestEvent struct {
 
 // RunManifest is the final events.jsonl record (status "run_manifest").
 type RunManifest struct {
+	Preflight           bool                `json:"preflight,omitempty"`
+	OmittedPackages     []string            `json:"omitted_packages,omitempty"`
+	OmissionReasons     map[string]string   `json:"omission_reasons,omitempty"`
 	Scope               string              `json:"scope,omitempty"`
 	Status              string              `json:"status"`
 	SchemaVersion       int                 `json:"schema_version"`

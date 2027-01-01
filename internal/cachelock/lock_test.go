@@ -128,3 +128,19 @@ func TestMalformedData(t *testing.T) {
 		}
 	}
 }
+
+func TestWithLockTimeout(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "index")
+	err := WithLockTimeout(t.Context(), target, 10*time.Minute, func() error {
+		return WithLockTimeout(t.Context(), target, 20*time.Millisecond, func() error {
+			t.Fatal("acquired a held lock")
+			return nil
+		})
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if err := WithLock(t.Context(), target, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
