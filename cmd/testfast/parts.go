@@ -45,6 +45,7 @@ type pkg struct {
 }
 
 type part struct {
+	match *verdictMatch
 	*pkg
 	tests     []string
 	spot      bool // isolated spot process
@@ -83,7 +84,7 @@ func (p *pkg) build(ctx context.Context, o options, buildOnly, hasImpactPlan boo
 		return nil
 	}
 	listExpr := "."
-	if !o.failed && !hasImpactPlan && o.eventsPath == "" && topRunExpr != "" {
+	if !o.useVerdicts && !o.failed && !hasImpactPlan && o.eventsPath == "" && topRunExpr != "" {
 		listExpr = topRunExpr
 	}
 	tests, err := p.listTests(ctx, listExpr)
@@ -362,9 +363,14 @@ func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single
 		return parts
 	}
 
+	return p.scheduleNames(p.tests, took, want, p.filtered, suffix)
+}
+
+func (p *pkg) scheduleNames(names []string, took map[string]time.Duration, want time.Duration, filteredSelection bool, suffix string) []part {
+	_, all := p.previous["*"]
 	// Partition before splitting so even short packages use separate processes.
 	var first, rest [2][]string
-	for _, name := range p.tests {
+	for _, name := range names {
 		group := 0
 		if p.spotSet[name] {
 			group = 1
@@ -377,7 +383,7 @@ func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single
 	}
 	var parts []part
 	for group := range first {
-		filtered := p.filtered || len(p.spotSet) > 0 || len(first[group]) > 0
+		filtered := filteredSelection || len(p.spotSet) > 0 || len(first[group]) > 0
 		failed := p.splitNames(first[group], took, math.MaxInt64, true, suffix)
 		groupParts := append(failed, p.splitNames(rest[group], took, want, filtered, suffix)...)
 		for i := range groupParts {

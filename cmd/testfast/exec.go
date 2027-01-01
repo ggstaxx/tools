@@ -24,7 +24,21 @@ import (
 // tests that failed plus tests a crash, timeout, or early exit kept from
 // reporting a result. A part only passes once every one of its tests has.
 func executePartWithRetry(ctx context.Context, p part, o options) (observations, []planfmt.TestEvent, string, []flakyRecord, error) {
+	if p.match != nil {
+		if cached := p.match.probeHit(ctx); len(cached) > 0 {
+			return observations{}, cached, "", nil, nil
+		}
+		// WaitDelay is never a clean exit for a verdict.
+		o.strictWait = true
+	}
+	began := time.Now()
 	times, events, out, err := p.exec(ctx, o)
+	if p.match != nil {
+		if verdictErr := p.match.finish(ctx, events, time.Since(began), err); verdictErr != nil {
+			err = errors.Join(err, verdictErr)
+			o.retry = 0
+		}
+	}
 	firstFailed := make(map[string]bool)
 	for i := range events {
 		ev := &events[i]
@@ -164,7 +178,11 @@ func emitFailureAnnotations(repoRoot string, p *pkg, events []planfmt.TestEvent,
 	emitted := false
 	for _, ev := range events {
 		if ev.Contradiction && ev.Test == ev.Parent {
-			emitGHAAnnotation("error", annotationFile(repoRoot, p.Dir, ev.File), ev.Line, "SOUNDNESS CONTRADICTION "+p.ImportPath+" "+ev.Test, cmp.Or(ev.Detail, execErr.Error()))
+			title := "SOUNDNESS CONTRADICTION "
+			if ev.VerdictContradiction {
+				title = "VERDICT CONTRADICTION "
+			}
+			emitGHAAnnotation("error", annotationFile(repoRoot, p.Dir, ev.File), ev.Line, title+p.ImportPath+" "+ev.Test, cmp.Or(ev.Detail, execErr.Error()))
 			emitted = true
 			continue
 		}

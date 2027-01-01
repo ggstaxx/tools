@@ -239,12 +239,23 @@ func (s *Store) catalog(ctx context.Context, pkg string, tests []string, fn func
 	if s.Root == "" || pkg == "" || !validSet(tests) {
 		return fmt.Errorf("invalid trace catalog input")
 	}
+	return readCatalog(ctx, s.tracePath(pkg, tests), pkg, tests, fn)
+}
+
+func (s *Store) traceDir(pkg string) string {
 	p := start(KeyDomain)
 	p.add("package", pkg)
+	return filepath.Join(s.Root, "traces", p.hex())
+}
+
+func (s *Store) tracePath(pkg string, tests []string) string {
 	c := start(KeyDomain)
 	c.add("cohort")
 	c.list(tests)
-	path := filepath.Join(s.Root, "traces", p.hex(), c.hex()+".json")
+	return filepath.Join(s.traceDir(pkg), c.hex()+".json")
+}
+
+func readCatalog(ctx context.Context, path, pkg string, tests []string, fn func(string, []Trace) error) error {
 	return cachelock.WithLock(ctx, path, func() error {
 		data, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -259,6 +270,9 @@ func (s *Store) catalog(ctx context.Context, pkg string, tests []string, fn func
 		}
 		if len(traces) == 0 || len(traces) > MaxTracesPerCohort {
 			return fmt.Errorf("invalid trace count")
+		}
+		if tests == nil {
+			tests = traces[0].Tests
 		}
 		for _, t := range traces {
 			if !t.valid() || t.Package != pkg || !slices.Equal(t.Tests, tests) {
@@ -303,4 +317,52 @@ func (s *Store) LoadTraces(ctx context.Context, pkg string, sortedTests []string
 	var out []Trace
 	err := s.catalog(ctx, pkg, sortedTests, func(_ string, traces []Trace) error { out = traces; return nil })
 	return out, err
+}
+
+// StoreDir resolves the shared CLI cache location after flag and environment overrides.
+func StoreDir(override string) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "ggstaxx-testfast", "verdicts"), nil
+}
+
+// PackageTraces reads candidate cohorts before the binary is built. Each
+// catalog is locked and validated exactly as for an exact test-set lookup.
+func (s *Store) PackageTraces(ctx context.Context, pkg string) ([]Trace, error) {
+	if s.Mode == ModeOff {
+		return nil, nil
+	}
+	if s.Root == "" || pkg == "" {
+		return nil, fmt.Errorf("invalid trace catalog input")
+	}
+	dir := s.traceDir(pkg)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []Trace
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		err := readCatalog(ctx, filepath.Join(dir, e.Name()), pkg, nil, func(path string, ts []Trace) error {
+			if len(ts) > 0 && path != s.tracePath(pkg, ts[0].Tests) {
+				return fmt.Errorf("misplaced catalog trace")
+			}
+			out = append(out, ts...)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

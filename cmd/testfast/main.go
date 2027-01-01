@@ -34,6 +34,7 @@ import (
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/verdict"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
 
@@ -41,6 +42,8 @@ import (
 var version = "dev"
 
 type options struct {
+	verdicts       verdictOptions
+	useVerdicts    bool
 	identity       indexfmt.BuildIdentity
 	jobs           int
 	buildJobs      int
@@ -74,6 +77,7 @@ type options struct {
 
 func main() {
 	var o options
+	o.verdicts.flags(flag.CommandLine)
 	defaultJobs := max(runtime.NumCPU()/2, 2)
 	flag.IntVar(&o.jobs, "j", defaultJobs, "test processes to run at a time")
 	flag.IntVar(&o.buildJobs, "build-jobs", min(defaultJobs, 8), "concurrent go test -c build processes")
@@ -106,8 +110,18 @@ func main() {
 		fmt.Printf("testfast %s\n", version)
 		return
 	}
+	if mode := o.verdicts.check; mode != "shadow" && mode != "spot" && mode != "trust" {
+		fmt.Fprintln(os.Stderr, "invalid -verdict-check (want shadow, spot or trust)")
+		os.Exit(2)
+	}
+	if n := o.verdicts.percent; n < 0 || n > 100 {
+		fmt.Fprintln(os.Stderr, "invalid -verdict-spot-percent (want 0..100)")
+		os.Exit(2)
+	}
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "verdict-cache":
+			o.verdicts.explicit = true
 		case "part":
 			o.partSet = true
 		case "strict-wait":
@@ -135,16 +149,18 @@ type flakyRecord struct {
 }
 
 type runStats struct {
-	ok             bool
-	packages       int
-	parts          int
-	elapsed        time.Duration
-	built          time.Duration
-	failedPkgs     []string
-	flakyTests     []flakyRecord
-	contradictions []planfmt.TestEvent
-	results        map[string]map[string]time.Duration
-	modPrefix      string
+	verdictSummary        string
+	verdictContradictions []planfmt.TestEvent
+	ok                    bool
+	packages              int
+	parts                 int
+	elapsed               time.Duration
+	built                 time.Duration
+	failedPkgs            []string
+	flakyTests            []flakyRecord
+	contradictions        []planfmt.TestEvent
+	results               map[string]map[string]time.Duration
+	modPrefix             string
 }
 
 func (o *options) normalize() {
@@ -170,6 +186,10 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	}
 	repoRoot, modRoot := discoverRoots(ctx)
 	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig, modRoot)
+	if err != nil {
+		return false, err
+	}
+	vr, err := o.verdicts.start(cfg, modRoot)
 	if err != nil {
 		return false, err
 	}
@@ -229,7 +249,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			plan = loaded
 		}
 	}
-	if plan.Selective() || !o.noCache || o.eventsPath != "" {
+	if vr != nil || plan.Selective() || !o.noCache || o.eventsPath != "" {
 		o.identity, err = indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags)
 		if err != nil {
 			if o.failed {
@@ -250,6 +270,10 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	}
 	if o.planPath != "" && plan == nil {
 		o.noCache = true
+	}
+	if vr != nil {
+		vr.identity, vr.module = o.identity, modPrefix
+		o.useVerdicts = !o.short && !o.race && o.count == 1 && !o.failed && slash < 0 && (o.planPath == "" || plan != nil && plan.Mode == "impact") && o.identity.GOOS != "" && !o.identity.HasUnsafeGoFlags()
 	}
 	// Verify the requested count before normalization clamps it to one.
 	o.normalize()
@@ -314,7 +338,9 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	ok := true
 	failedSet := map[string]struct{}{}
 	flakySet := map[flakyRecord]struct{}{}
-	var allEvents, contradictions []planfmt.TestEvent
+	var allEvents, contradictions, verdictContradictions []planfmt.TestEvent
+	var passes []verdict.PassRow
+	var hits, cached, recorded int
 	results := map[string]map[string]time.Duration{}
 	var totalParts atomic.Int64
 	var mu sync.Mutex
@@ -338,12 +364,29 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 				if ctx.Err() != nil {
 					return
 				}
-				if runCtx.Err() != nil && o.failFast && execErr != nil && errors.Is(runCtx.Err(), context.Canceled) {
+				if p.match == nil && runCtx.Err() != nil && o.failFast && execErr != nil && errors.Is(runCtx.Err(), context.Canceled) {
 					return
 				}
 				mu.Lock()
+				if m := p.match; m != nil {
+					if m.probe.Hit {
+						hits++
+					}
+					if m.probe.Skip {
+						cached += len(p.tests)
+					}
+					if m.pass != nil {
+						recorded++
+						if vr.out != "" {
+							passes = append(passes, *m.pass)
+						}
+					}
+				}
 				for _, ev := range events {
-					if ev.Contradiction && ev.Test == ev.Parent {
+					if ev.VerdictContradiction {
+						verdictContradictions = append(verdictContradictions, ev)
+						fmt.Printf("VERDICT CONTRADICTION: %s %s (%s)\n", ev.Package, cmp.Or(ev.Test, strings.Join(p.tests, ",")), ev.Status)
+					} else if ev.Contradiction && ev.Test == ev.Parent {
 						contradictions = append(contradictions, ev)
 						fmt.Printf("SOUNDNESS CONTRADICTION (possible TIA miss): %s %s\n", ev.Package, ev.Test)
 						fmt.Println("  This test was skipped by the TIA plan but failed during spot check.")
@@ -389,6 +432,10 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			pp = plan.Packages[p.ImportPath]
 		}
 		buildOnly := hasImpactPlan && pp.Mode == "build_only" && len(pp.SpotTests) == 0
+		var matches []*verdictMatch
+		if o.useVerdicts && (!hasImpactPlan || pp.Mode == "select" && len(pp.SpotTests) == 0) {
+			matches = vr.beforeBuild(runCtx, p.ImportPath)
+		}
 		if err := p.build(runCtx, o, buildOnly, hasImpactPlan, topRunExpr); err != nil {
 			if ctx.Err() != nil || (o.failFast && runCtx.Err() != nil) {
 				return
@@ -420,7 +467,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 		if o.failed {
 			selection.Impacted, selection.Filtered = p.selectFailed()
 		}
-		if (o.failed || hasImpactPlan || o.eventsPath != "") && o.run != "" && len(selection.Impacted)+len(selection.Spot) > 0 {
+		if (o.useVerdicts || o.failed || hasImpactPlan || o.eventsPath != "") && o.run != "" && len(selection.Impacted)+len(selection.Spot) > 0 {
 			matched, err := p.listTests(runCtx, cmp.Or(topRunExpr, "."))
 			if err != nil {
 				if ctx.Err() != nil || (o.failFast && runCtx.Err() != nil) {
@@ -467,7 +514,16 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 				return
 			}
 		}
-		pkgParts := p.schedule(took[p.key(o)], o.part, keepSingle, subSuffix)
+		if hasImpactPlan && p.planMode != "select" {
+			matches = nil
+		}
+		times := took[p.key(o)]
+		pkgParts, remaining := p.verdictParts(matches, times, keepSingle)
+		if len(pkgParts) == 0 {
+			pkgParts = p.schedule(times, o.part, keepSingle, subSuffix)
+		} else if len(remaining) > 0 {
+			pkgParts = append(pkgParts, p.scheduleNames(remaining, times, o.part, true, subSuffix)...)
+		}
 		if o.failFast && plan != nil {
 			pp := plan.Packages[p.ImportPath]
 			if pp.Mode != "build_only" {
@@ -504,6 +560,12 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
+	}
+	if vr != nil && vr.out != "" {
+		if err := verdict.SavePortable(vr.out, vr.in, passes); err != nil {
+			ok = false
+			runErr = errors.Join(runErr, fmt.Errorf("writing -verdicts-out: %w", err))
+		}
 	}
 	if o.junitPath != "" {
 		if err := planfmt.WriteJUnitXML(o.junitPath, allEvents); err != nil {
@@ -556,6 +618,11 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 		contradictions: contradictions,
 		results:        results,
 		modPrefix:      modPrefix,
+	}
+	if vr != nil {
+		stats.verdictSummary = fmt.Sprintf("Verdict cache: %d cohort hits, %d cached tests, %d recorded passes", hits, cached, recorded)
+		stats.verdictContradictions = verdictContradictions
+		fmt.Println(stats.verdictSummary)
 	}
 	report(o, results)
 	for _, fl := range flakyTests {
@@ -739,6 +806,15 @@ func writeSummary(w io.Writer, o options, s runStats) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "### %s\n\n", heading)
 	fmt.Fprintf(&b, "`%s` — %d packages in %d parts, %.1fs (%.1fs building)\n", verdict, s.packages, s.parts, s.elapsed.Seconds(), s.built.Seconds())
+	if s.verdictSummary != "" {
+		fmt.Fprintf(&b, "\n%s\n", s.verdictSummary)
+	}
+	if len(s.verdictContradictions) > 0 {
+		b.WriteString("\n#### VERDICT CONTRADICTION\n\n")
+		for _, ev := range s.verdictContradictions {
+			fmt.Fprintf(&b, "- `%s` `%s` (%s)\n", ev.Package, cmp.Or(ev.Test, "(package)"), ev.Status)
+		}
+	}
 	if len(s.failedPkgs) > 0 {
 		b.WriteString("\nFailed packages:\n")
 		for _, fp := range s.failedPkgs {

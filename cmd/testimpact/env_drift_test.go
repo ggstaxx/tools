@@ -18,6 +18,7 @@ import (
 func TestEnvAndToolchainDrift(t *testing.T) {
 	classes := map[string]string{}
 	for class, keys := range map[string]string{
+		"exec_only":      "GGSTAXX_VERDICT_DIR GGSTAXX_NO_VERDICT_CACHE",
 		"build_identity": "GOVERSION GOOS GOARCH CGO_ENABLED GOEXPERIMENT GOFIPS140 GODEBUG GOFLAGS GOWORK",
 		"arch_level":     "GOAMD64 GOARM64 GO386 GOARM GOMIPS GOMIPS64 GOPPC64 GORISCV64 GOWASM",
 		"cgo_flag":       "CC CXX CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAGS CGO_FFLAGS CGO_LDFLAGS",

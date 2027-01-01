@@ -99,6 +99,7 @@ type compiledAssetRule struct {
 
 // TestsConfig controls testimpact indexing/uncertainty and testfast execution.
 type TestsConfig struct {
+	VerdictCache     *bool    `yaml:"verdict_cache,omitempty" json:"verdict_cache,omitempty"`
 	AlwaysAll        []string `yaml:"always_all,omitempty" json:"always_all,omitempty"`
 	Uncertain        []string `yaml:"uncertain,omitempty" json:"uncertain,omitempty"`
 	DefaultUncertain *bool    `yaml:"default_uncertain,omitempty" json:"default_uncertain,omitempty"`
@@ -712,4 +713,12 @@ func (c *Config) PlanDigest(modPath string) string {
 	data, _ := json.Marshal(payload)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// VerdictCache reports the experimental cache setting and whether it was specified.
+func (c *Config) VerdictCache() (bool, bool) {
+	if c == nil || c.Tests.VerdictCache == nil {
+		return false, false
+	}
+	return *c.Tests.VerdictCache, true
 }

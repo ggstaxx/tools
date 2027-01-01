@@ -77,21 +77,22 @@ type PackagePlan struct {
 // TestEvent is a structured per-test or package-level execution record written
 // as JSON Lines by testfast -events and consumed by testimpact shadow.
 type TestEvent struct {
-	Package            string  `json:"package"`
-	Test               string  `json:"test,omitempty"`
-	Parent             string  `json:"parent,omitempty"`
-	Status             string  `json:"status"` // pass | fail | skip | flaky | build_fail | panic | timeout | no_event
-	DurationMs         float64 `json:"duration_ms,omitempty"`
-	Detail             string  `json:"detail,omitempty"`
-	File               string  `json:"file,omitempty"`          // source file of the failure, as printed by package testing
-	Line               int     `json:"line,omitempty"`          // line in File
-	Output             string  `json:"output,omitempty"`        // captured log of a failure (capped)
-	Unfinished         bool    `json:"-"`                       // inferred from an interrupted process, no explicit FAIL record
-	ProcessScope       string  `json:"process_scope,omitempty"` // impacted, spot, or mixed on package failures
-	SpotCheck          bool    `json:"spot_check,omitempty"`
-	Contradiction      bool    `json:"contradiction,omitempty"`
-	Cached             bool    `json:"cached,omitempty"`
-	FirstAttemptFailed bool    `json:"first_attempt_failed,omitempty"`
+	Package              string  `json:"package"`
+	Test                 string  `json:"test,omitempty"`
+	Parent               string  `json:"parent,omitempty"`
+	Status               string  `json:"status"` // pass | fail | skip | flaky | build_fail | panic | timeout | no_event
+	DurationMs           float64 `json:"duration_ms,omitempty"`
+	Detail               string  `json:"detail,omitempty"`
+	File                 string  `json:"file,omitempty"`          // source file of the failure, as printed by package testing
+	Line                 int     `json:"line,omitempty"`          // line in File
+	Output               string  `json:"output,omitempty"`        // captured log of a failure (capped)
+	Unfinished           bool    `json:"-"`                       // inferred from an interrupted process, no explicit FAIL record
+	ProcessScope         string  `json:"process_scope,omitempty"` // impacted, spot, or mixed on package failures
+	SpotCheck            bool    `json:"spot_check,omitempty"`
+	VerdictContradiction bool    `json:"verdict_contradiction,omitempty"`
+	Contradiction        bool    `json:"contradiction,omitempty"`
+	Cached               bool    `json:"cached,omitempty"`
+	FirstAttemptFailed   bool    `json:"first_attempt_failed,omitempty"`
 }
 
 // RunManifest is the final events.jsonl record (status "run_manifest").
@@ -473,7 +474,9 @@ func WriteJUnitXML(path string, events []TestEvent) error {
 		var suiteMs float64
 
 		for _, ev := range evs {
-			if ev.Contradiction {
+			if ev.VerdictContradiction {
+				ev.Status = "verdict_contradiction"
+			} else if ev.Contradiction {
 				ev.Status = "soundness_contradiction"
 			}
 			// Skip subtest events when top-level events carry the summary, except

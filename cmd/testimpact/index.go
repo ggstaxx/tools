@@ -23,10 +23,13 @@ import (
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/verdict"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 type indexOptions struct {
+	recordTraces   bool
+	verdictDir     string
 	maxReuseGen    int
 	outPath        string
 	prevPath       string
@@ -48,11 +51,13 @@ type listedPkg struct {
 }
 
 type builtPkg struct {
-	pkgID    int
-	info     listedPkg
-	bin      string
-	allTests []string
-	cohorts  []CohortSpec
+	linkedMain []string
+	preSnap    string
+	pkgID      int
+	info       listedPkg
+	bin        string
+	allTests   []string
+	cohorts    []CohortSpec
 }
 
 type cohortJob struct {
@@ -73,6 +78,8 @@ type cohortResult struct {
 func runIndexCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("index", flag.ContinueOnError)
 	var o indexOptions
+	fs.BoolVar(&o.recordTraces, "record-traces", false, "record experimental verdict traces for eligible cohorts")
+	fs.StringVar(&o.verdictDir, "verdict-dir", os.Getenv("GGSTAXX_VERDICT_DIR"), "verdict store directory (enables trace recording)")
 	fs.StringVar(&o.outPath, "out", "tia-index.json.gz", "output path for gzipped JSON index")
 	fs.IntVar(&o.maxReuseGen, "max-reuse-gen", 20, "maximum consecutive reuses per package (0 disables the cap)")
 	fs.StringVar(&o.prevPath, "prev", "", "optional previous index.json.gz for sound incremental re-indexing")
@@ -338,10 +345,44 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 		})
 	}
 
+	var store *verdict.Store
+	if (o.recordTraces || o.verdictDir != "") && len(toBuild) > 0 {
+		dir, err := verdict.StoreDir(o.verdictDir)
+		if err != nil {
+			return err
+		}
+		store = &verdict.Store{Root: dir, Mode: verdict.ModeReadWrite}
+		var names []string
+		for _, bp := range toBuild {
+			names = append(names, bp.info.ImportPath)
+		}
+		graph, err := listDepGraph(ctx, repoRoot, modRoot, o.tags, names)
+		if err != nil {
+			return err
+		}
+		for _, bp := range toBuild {
+			pkg := bp.info.ImportPath
+			main := map[string]bool{pkg: true}
+			for _, id := range graph.linkedPackages(pkg) {
+				name := stripTestVariant(id)
+				if node := graph.pkgs[name]; name != pkg+".test" && node != nil && node.module == mainModule {
+					main[name] = true
+				}
+			}
+			bp.linkedMain = slices.Sorted(maps.Keys(main))
+		}
+	}
 	buildBegan := time.Now()
 	var buildErr error
 	var buildMu sync.Mutex
 	runPool(min(o.jobs, 4), toBuild, func(bp *builtPkg) {
+		if store != nil {
+			snap, err := verdict.SnapshotModuleFiles(ctx, modRoot, bp.linkedMain, o.tags)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "testimpact index: cannot snapshot %s: %v\n", bp.info.ImportPath, err)
+			}
+			bp.preSnap = snap
+		}
 		if err := buildCoveredBinary(ctx, modRoot, o, bp); err != nil {
 			buildMu.Lock()
 			if buildErr == nil {
@@ -445,6 +486,11 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	if head, err := gitOutput(ctx, repoRoot, "rev-parse", "HEAD"); err != nil || head != baseCommit {
 		return fmt.Errorf("HEAD changed while indexing")
 	}
+	if store != nil {
+		if err := recordFreshTraces(ctx, store, modRoot, cfg, idx, jobs, o.tags); err != nil {
+			return err
+		}
+	}
 	if err := indexfmt.WriteIndex(o.outPath, idx); err != nil {
 		return fmt.Errorf("write index: %w", err)
 	}
@@ -544,6 +590,9 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 	hasSkip := false
 	_, events := planfmt.ParseTestOutput(job.pkg.info.ImportPath, out.String(), runDur, nil)
 	for _, ev := range events {
+		if ev.Status != "pass" && ev.Status != "skip" {
+			return cohortResult{err: fmt.Errorf("unexpected %s result for %s", ev.Status, ev.Test)}
+		}
 		if ev.Status == "skip" {
 			hasSkip = true
 		}
@@ -911,4 +960,66 @@ func tierSummary(cohorts []Cohort) string {
 		}
 	}
 	return fmt.Sprintf("tiers: %d pure, %d target_pure, %d sandboxed, %d nondet, %d host_effectful, %d unknown (%d cache-eligible)", counts[capability.TierPure], counts[capability.TierTargetPure], counts[capability.TierSandboxed], counts[capability.TierNonDet], counts[capability.TierHostEffectful], counts[capability.TierUnknown], eligible)
+}
+
+// Only jobs that actually ran under coverage have a pre-build snapshot.
+// Reused cohorts in idx are deliberately unreachable from this loop.
+func recordFreshTraces(ctx context.Context, store *verdict.Store, root string, cfg *config.Config, idx *Index, jobs []cohortJob, tags string) error {
+	hits := make([][]string, len(idx.Cohorts))
+	for sym, ids := range idx.Symbols {
+		for _, id := range ids {
+			hits[id] = append(hits[id], sym)
+		}
+	}
+	flags := verdict.ExecFlags{Count: 1}
+	stable := map[*builtPkg]bool{}
+	for _, job := range jobs {
+		bp := job.pkg
+		pkg := bp.info.ImportPath
+		c := idx.Cohorts[job.cohortID]
+		if ok, _ := verdict.CheckEligibility(cfg, idx.ModulePath, pkg, c, flags); !ok || bp.preSnap == "" || len(hits[c.ID]) == 0 {
+			continue
+		}
+		if _, checked := stable[bp]; !checked {
+			post, err := verdict.SnapshotModuleFiles(ctx, root, bp.linkedMain, tags)
+			stable[bp] = err == nil && post == bp.preSnap
+			if !stable[bp] {
+				fmt.Fprintf(os.Stderr, "testimpact index: skipping traces for %s (unstable or unreadable inputs)\n", pkg)
+			}
+		}
+		if !stable[bp] {
+			continue
+		}
+		syms := hits[c.ID]
+		slices.Sort(syms)
+		cone, err := verdict.ComputeConeDigest(ctx, verdict.ConeInput{
+			ModRoot:                root,
+			Package:                pkg,
+			CoveredSymbols:         syms,
+			BuildIdentity:          idx.BuildIdentity,
+			ConfigDigest:           idx.ConfigDigest,
+			AnalysisVersion:        idx.AnalysisVersion,
+			CapabilityRulesVersion: idx.CapabilityRulesVersion,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "testimpact index: skipping trace for %s: %v\n", pkg, err)
+			continue
+		}
+		trace := verdict.Trace{
+			Package:                pkg,
+			Tests:                  c.Tests,
+			CoveredSymbols:         syms,
+			ConeDigest:             cone,
+			BuildIdentityDigest:    idx.BuildIdentity.Digest(),
+			ConfigDigest:           idx.ConfigDigest,
+			AnalysisVersion:        idx.AnalysisVersion,
+			CapabilityRulesVersion: idx.CapabilityRulesVersion,
+			ExecFlags:              flags,
+			Origin:                 "index",
+		}
+		if err := store.RecordTrace(ctx, trace); err != nil {
+			return fmt.Errorf("record trace for %s: %w", pkg, err)
+		}
+	}
+	return ctx.Err()
 }

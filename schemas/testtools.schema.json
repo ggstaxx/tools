@@ -121,6 +121,11 @@
           "default": 0,
           "description": "Default testfast flaky-test retry count. Overridden by CLI -retry."
         },
+        "verdict_cache": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable experimental testfast verdict caching with shadow verification by default."
+        },
         "strict_wait": {
           "type": "boolean",
           "description": "Default testfast -strict-wait behavior. Overridden by CLI -strict-wait."

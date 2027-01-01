@@ -37,6 +37,7 @@ func TestConfigFieldsDrift(t *testing.T) {
 		"tests.no_split":          {execOnly, "tests: {no_split: [./pkg]}"},
 		"tests.retry":             {execOnly, "tests: {retry: 1}"},
 		"tests.part":              {execOnly, "tests: {part: 3s}"},
+		"tests.verdict_cache":     {execOnly, "tests: {verdict_cache: true}"},
 		"tests.strict_wait":       {execOnly, "tests: {strict_wait: true}"},
 	}
 	decode := func(s string) *Config {
@@ -105,6 +106,9 @@ func TestConfigFieldsDrift(t *testing.T) {
 			node["type"], node["minLength"] = "string", 1
 		case reflect.Bool:
 			node["type"] = "boolean"
+			if path == "tests.verdict_cache" {
+				node["default"] = false
+			}
 			if path == "files.default_ignore" || path == "tests.default_uncertain" {
 				node["default"] = true
 			}

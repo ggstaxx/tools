@@ -305,3 +305,15 @@ func TestSpotPercent(t *testing.T) {
 		}
 	}
 }
+
+func TestVerdictCache(t *testing.T) {
+	for input, want := range map[string]bool{"": false, "tests: {verdict_cache: false}": false, "tests: {verdict_cache: true}": true} {
+		cfg, err := DecodeBytes([]byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, set := cfg.VerdictCache(); got != want || set != (input != "") {
+			t.Errorf("%q: got %v, set %v", input, got, set)
+		}
+	}
+}
