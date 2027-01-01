@@ -51,7 +51,7 @@ func TestEnvAndToolchainDrift(t *testing.T) {
 	for k := range env {
 		check("go env", k)
 	}
-	for _, dir := range []string{"cmd/testimpact", "cmd/testfast", "internal/indexfmt", "internal/config", "internal/worktree", "internal/runner", "internal/capability", "internal/verdict"} {
+	for _, dir := range []string{"cmd/testimpact", "cmd/testfast", "internal/indexfmt", "internal/config", "internal/worktree", "internal/runner", "internal/typeload", "internal/capability", "internal/verdict"} {
 		paths, err := filepath.Glob(filepath.Join("../..", dir, "*.go"))
 		if err != nil || len(paths) == 0 {
 			t.Fatalf("scan %s: %v", dir, err)
@@ -244,7 +244,7 @@ func auditEnvFile(t *testing.T, fs *token.FileSet, f *ast.File, check func(strin
 				// Forwarded worktree slices and the caller-supplied runner environment.
 				if src, ok := rhs.(*ast.SelectorExpr); ok {
 					key := filepath.Base(pos.Filename) + ":" + identName(src.X) + "." + src.Sel.Name
-					if key == "run.go:o.Env" || key == "changes.go:v.gitEnv" || key == "worktree.go:s.Env" || key == "worktree_test.go:s.Env" {
+					if key == "run.go:o.Env" || key == "load.go:req.Env" || key == "changes.go:v.gitEnv" || key == "worktree.go:s.Env" || key == "worktree_test.go:s.Env" {
 						continue
 					}
 				}

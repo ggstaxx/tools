@@ -74,20 +74,22 @@ func Load(ctx context.Context, req Request) (*Closure, error) {
 	if req.ImportPath == "" || strings.HasPrefix(req.ImportPath, "-") {
 		return nil, fmt.Errorf("invalid import path %q", req.ImportPath)
 	}
-	run := func(args ...string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, "go", args...)
-		cmd.Dir, cmd.Env = req.ModuleDir, req.Env
-		return cmd.Output()
-	}
 	args := []string{"list", "-compiled", "-export", "-deps", "-test", "-json=ImportPath,Name,Dir,Export,ForTest,Module,Standard,Imports,ImportMap,GoFiles,CompiledGoFiles,CgoFiles,CFiles,SFiles,SysoFiles,CXXFiles,MFiles,FFiles,SwigFiles,SwigCXXFiles"}
 	if req.Tags != "" {
 		args = append(args, "-tags", req.Tags)
 	}
-	out, err := run(append(args, req.ImportPath)...)
+	args = append(args, req.ImportPath)
+	listCmd := exec.CommandContext(ctx, "go", args...)
+	listCmd.Dir = req.ModuleDir
+	listCmd.Env = req.Env
+	out, err := listCmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("go list %s: %w", req.ImportPath, err)
 	}
-	arch, err := run("env", "GOARCH")
+	envCmd := exec.CommandContext(ctx, "go", "env", "GOARCH")
+	envCmd.Dir = req.ModuleDir
+	envCmd.Env = req.Env
+	arch, err := envCmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("go env GOARCH: %w", err)
 	}
