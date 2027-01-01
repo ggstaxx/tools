@@ -154,11 +154,28 @@ func (s *scan) classify(c *ast.CallExpr, path, recv, name string) {
 		return
 	}
 	for _, arg := range c.Args {
-		if _, ok := s.info.TypeOf(arg).Underlying().(*types.Signature); ok && !s.callback(arg) {
+		// A single multi-valued expression supplies separate arguments.
+		// No callback returned this way has a directly provable body.
+		if tuple, ok := s.info.TypeOf(arg).(*types.Tuple); ok {
+			sig := s.info.TypeOf(c.Fun).Underlying().(*types.Signature)
+			if hasCallback(sig.Params()) || hasCallback(tuple) {
+				s.mark(TierHostEffectful, tag+":callback")
+			}
+		} else if _, ok := s.info.TypeOf(arg).Underlying().(*types.Signature); ok && !s.callback(arg) {
 			s.mark(TierHostEffectful, tag+":callback")
 		}
 	}
 }
+
+func hasCallback(tuple *types.Tuple) bool {
+	for i := 0; i < tuple.Len(); i++ {
+		if _, ok := tuple.At(i).Type().Underlying().(*types.Signature); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func memory(t types.Type) bool {
 	switch types.TypeString(t, nil) {
 	case "*bytes.Buffer", "*bytes.Reader", "*strings.Reader", "*strings.Builder":
@@ -232,7 +249,10 @@ func (s *scan) inspectType(t types.Type, mode string, seen map[types.Type]bool) 
 	}
 	names := "String GoString Format Error"
 	if mode != "fmt" {
-		names = "MarshalText UnmarshalText MarshalJSON UnmarshalJSON MarshalXML UnmarshalXML MarshalXMLAttr UnmarshalXMLAttr"
+		names = "MarshalText UnmarshalText AppendText MarshalJSON UnmarshalJSON MarshalXML UnmarshalXML MarshalXMLAttr UnmarshalXMLAttr"
+		if mode == "encoding/json" {
+			names += " IsZero MarshalJSONTo UnmarshalJSONFrom"
+		}
 	}
 	for _, name := range strings.Fields(names) {
 		obj, _, _ := types.LookupFieldOrMethod(t, true, nil, name)

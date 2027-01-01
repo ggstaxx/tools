@@ -51,8 +51,8 @@ func Worst(a, b Tier) Tier {
 // CurrentRulesVersion changes whenever the eligibility rules change.
 const CurrentRulesVersion = 1
 
-// PackageInput identifies one test binary. Root is the checkout root used for
-// symbol and audit paths (default ModuleDir). LinkedPackages can supplement
+// PackageInput identifies one test binary. ModuleDir anchors coverage
+// symbols. Root anchors audit paths (default ModuleDir). LinkedPackages can supplement
 // the graph from go list with exact test variant IDs or ordinary import paths.
 type PackageInput struct {
 	ModuleDir, Root, ImportPath, Tags string

@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -28,15 +29,16 @@ type listed struct {
 
 // Analyzer holds the type information for one test binary.
 type Analyzer struct {
-	root, dir, path string
-	fs              *token.FileSet
-	info            types.Info
-	local           map[*types.Package]bool
-	funcs           map[*types.Func]*ast.FuncDecl
-	symbols         map[string][]ast.Node
-	direct          map[*ast.Ident]bool
-	roots           []ast.Node
-	risks           []string
+	root, moduleDir, dir, path string
+	specs                      map[*types.TypeName]*ast.TypeSpec
+	fs                         *token.FileSet
+	info                       types.Info
+	local                      map[*types.Package]bool
+	funcs                      map[*types.Func]*ast.FuncDecl
+	symbols                    map[string][]ast.Node
+	direct                     map[*ast.Ident]bool
+	roots                      []ast.Node
+	risks                      []string
 }
 
 // Load asks Go for a single binary's complete forward closure. With one
@@ -57,19 +59,20 @@ func Load(ctx context.Context, in PackageInput) (*Analyzer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("go list %s: %w", in.ImportPath, err)
 	}
-	root := in.Root
-	if root == "" {
-		root = in.ModuleDir
-	}
-	root, err = filepath.Abs(root)
+	moduleDir, err := canonicalDir(in.ModuleDir)
 	if err != nil {
 		return nil, err
 	}
-	if real, e := filepath.EvalSymlinks(root); e == nil {
-		root = real
+	root := moduleDir
+	if in.Root != "" {
+		root, err = canonicalDir(in.Root)
+		if err != nil {
+			return nil, err
+		}
 	}
 	a := &Analyzer{
-		root: root, path: in.ImportPath, fs: token.NewFileSet(),
+		specs:     map[*types.TypeName]*ast.TypeSpec{},
+		moduleDir: moduleDir, root: root, path: in.ImportPath, fs: token.NewFileSet(),
 		direct:  map[*ast.Ident]bool{},
 		local:   map[*types.Package]bool{},
 		funcs:   map[*types.Func]*ast.FuncDecl{},
@@ -172,8 +175,19 @@ type importFunc func(string) (*types.Package, error)
 
 func (f importFunc) Import(path string) (*types.Package, error) { return f(path) }
 
-func (a *Analyzer) rel(path string) string {
-	rel, err := filepath.Rel(a.root, path)
+func canonicalDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real, nil
+	}
+	return abs, nil
+}
+
+func relativePath(base, path string) string {
+	rel, err := filepath.Rel(base, path)
 	if err != nil {
 		return filepath.ToSlash(path)
 	}
@@ -181,7 +195,7 @@ func (a *Analyzer) rel(path string) string {
 }
 
 func (a *Analyzer) index(f *ast.File) {
-	file := a.rel(a.fs.PositionFor(f.Pos(), false).Filename)
+	file := relativePath(a.moduleDir, a.fs.PositionFor(f.Pos(), false).Filename)
 	for _, g := range f.Comments {
 		for _, c := range g.List {
 			if strings.HasPrefix(c.Text, "//go:linkname") {
@@ -189,18 +203,25 @@ func (a *Analyzer) index(f *ast.File) {
 			}
 		}
 	}
+	initIndex := 0
+	pkgInit := file + "::#pkginit"
 	for _, d := range f.Decls {
 		switch n := d.(type) {
 		case *ast.FuncDecl:
 			fn := a.info.Defs[n.Name].(*types.Func)
 			a.funcs[fn] = n
 			name := fn.Name()
-			if recv := fn.Signature().Recv(); recv != nil {
-				name = receiver(recv.Type()) + "." + name
+			if n.Recv != nil {
+				name = receiverBaseName(n.Recv.List[0].Type) + "." + name
+			} else if name == "init" {
+				a.roots = append(a.roots, n)
+				a.symbols[pkgInit] = append(a.symbols[pkgInit], n)
+				name += "#" + strconv.Itoa(initIndex)
+				initIndex++
 			}
 			key := file + "::" + name
 			a.symbols[key] = append(a.symbols[key], n)
-			if name == "init" || strings.HasSuffix(file, "_test.go") {
+			if strings.HasSuffix(file, "_test.go") {
 				a.roots = append(a.roots, n)
 			}
 			if name == "TestMain" && strings.HasSuffix(file, "_test.go") {
@@ -210,6 +231,15 @@ func (a *Analyzer) index(f *ast.File) {
 				a.risks = append(a.risks, "missing-body:"+name)
 			}
 		case *ast.GenDecl:
+			switch n.Tok {
+			case token.TYPE:
+				for _, spec := range n.Specs {
+					ts := spec.(*ast.TypeSpec)
+					a.specs[a.info.Defs[ts.Name].(*types.TypeName)] = ts
+				}
+			case token.VAR, token.CONST:
+				a.symbols[pkgInit] = append(a.symbols[pkgInit], n)
+			}
 			if n.Tok == token.VAR || n.Tok == token.CONST || strings.HasSuffix(file, "_test.go") {
 				a.roots = append(a.roots, n)
 			}
@@ -219,6 +249,20 @@ func (a *Analyzer) index(f *ast.File) {
 	// its initial state, even when that writer was absent from the trace.
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch x := n.(type) {
+		case *ast.Ident:
+			// Even a value copy (including a composite literal element) can
+			// share mutable storage with a global.
+			if v, ok := a.info.Uses[x].(*types.Var); ok && global(v) && a.local[v.Pkg()] && mutableReference(v.Type()) {
+				a.risks = append(a.risks, "mutable-global:"+v.Name())
+			}
+		case *ast.CompositeLit:
+			for _, elem := range x.Elts {
+				if pair, ok := elem.(*ast.KeyValueExpr); ok {
+					a.escape(pair.Key)
+					elem = pair.Value
+				}
+				a.escape(elem)
+			}
 		case *ast.AssignStmt:
 			for _, e := range x.Lhs {
 				a.write(e)
@@ -269,6 +313,34 @@ func (a *Analyzer) index(f *ast.File) {
 	})
 }
 
+// Coverage uses the receiver spelling in the declaration, even for aliases.
+func receiverBaseName(e ast.Expr) string {
+	e = ast.Unparen(e)
+	if p, ok := e.(*ast.StarExpr); ok {
+		e = p.X
+	}
+	return targetIdent(e).Name
+}
+
+// Value recursion ends at indirections, so recursive types terminate here.
+func mutableReference(t types.Type) bool {
+	switch x := t.Underlying().(type) {
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Interface:
+		return true
+	case *types.Basic:
+		return x.Kind() == types.UnsafePointer
+	case *types.Array:
+		return mutableReference(x.Elem())
+	case *types.Struct:
+		for i := 0; i < x.NumFields(); i++ {
+			if mutableReference(x.Field(i).Type()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Conservatively treat escaping mutable references as possible writes.
 // Following arbitrary pointer aliases requires a whole-program analysis.
 func (a *Analyzer) escapeReceiver(e ast.Expr) {
@@ -281,11 +353,8 @@ func (a *Analyzer) escapeReceiver(e ast.Expr) {
 }
 
 func (a *Analyzer) escape(e ast.Expr) {
-	if t := a.info.TypeOf(e); t != nil {
-		switch t.Underlying().(type) {
-		case *types.Pointer, *types.Slice, *types.Map:
-			a.write(e)
-		}
+	if t := a.info.TypeOf(e); t != nil && mutableReference(t) {
+		a.write(e)
 	}
 }
 
@@ -371,16 +440,17 @@ func (a *Analyzer) Analyze(c CohortInput) Result {
 	return r
 }
 
-func (s *scan) audit(c *ast.CallExpr, path, name string) {
+func (s *scan) audit(c *ast.CallExpr, fn *types.Func) {
+	path, name := fn.Pkg().Path(), fn.Name()
 	pos := s.fs.PositionFor(c.Pos(), false)
-	f := AuditFinding{Package: s.path, File: s.rel(pos.Filename), Line: pos.Line, Detail: path + "." + name, Confidence: "high"}
+	f := AuditFinding{Package: s.path, File: relativePath(s.root, pos.Filename), Line: pos.Line, Detail: path + "." + name, Confidence: "high"}
 	switch {
 	case path == "os/exec" && !s.always:
 		f.Kind = "exec"
 		f.Confidence = "advisory"
 	case path == "os" && (name == "Chdir" || name == "Setenv"):
 		f.Kind = "process_global"
-	case path == "os" && (name == "ReadFile" || name == "Open") && !s.always && len(c.Args) > 0:
+	case path == "os" && fn.Signature().Recv() == nil && (name == "ReadFile" || name == "Open") && !s.always && len(c.Args) > 0:
 		val := s.info.Types[c.Args[0]].Value
 		if val == nil || val.Kind() != constant.String {
 			return
@@ -392,7 +462,7 @@ func (s *scan) audit(c *ast.CallExpr, path, name string) {
 		if !filepath.IsAbs(file) {
 			file = filepath.Join(s.dir, file)
 		}
-		rel := s.rel(file)
+		rel := relativePath(s.root, file)
 		if !filepath.IsLocal(rel) || slices.Contains(strings.Split(rel, "/"), "testdata") {
 			return
 		}
@@ -410,6 +480,18 @@ func (s *scan) visit(root ast.Node) {
 	}
 	s.seen[root] = true
 	ast.Inspect(root, func(n ast.Node) bool {
+		if e, ok := n.(ast.Expr); ok {
+			if t := s.info.TypeOf(e); t != nil {
+				switch u := types.Unalias(t).Underlying().(type) {
+				case *types.Chan:
+					s.mark(TierNonDet, "channel")
+				case *types.Basic:
+					if u.Kind() == types.UnsafePointer {
+						s.mark(TierHostEffectful, "unsafe.Pointer")
+					}
+				}
+			}
+		}
 		switch x := n.(type) {
 		case *ast.GoStmt:
 			s.mark(TierNonDet, "go")
@@ -452,6 +534,9 @@ func (s *scan) visit(root ast.Node) {
 					s.mark(TierTargetPure, path+"."+name)
 				}
 			case *types.TypeName:
+				if spec := s.specs[o]; spec != nil {
+					s.visit(spec)
+				}
 				switch path {
 				case "testing/fstest":
 					if name == "MapFS" || name == "MapFile" {
@@ -529,6 +614,6 @@ func (s *scan) call(c *ast.CallExpr) {
 		recv = receiver(r.Type())
 	}
 	path := fn.Pkg().Path()
-	s.audit(c, path, fn.Name())
+	s.audit(c, fn)
 	s.classify(c, path, recv, fn.Name())
 }

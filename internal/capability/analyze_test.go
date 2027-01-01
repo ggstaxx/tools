@@ -54,6 +54,7 @@ func TestCovered(t *testing.T) {
 		{"All", `_=maps.Collect(maps.All(map[int]int{}))`, TierNonDet},
 		{"Go", `go func(){}()`, TierNonDet},
 		{"Select", `select{case <-make(chan bool): default:}`, TierNonDet},
+		{"NamedChannel", `c := make(C); close(c)`, TierNonDet},
 		{"Channel", `close(make(chan int))`, TierNonDet},
 		{"Clock", `_=time.Now();_=rand.Int();_=runtime.NumCPU()`, TierNonDet},
 		{"Timers", `time.Sleep(0);_=time.NewTimer(1);_=time.NewTicker(1);_=time.After(1);_=time.Since(time.Now());_=time.Until(time.Now())`, TierNonDet},
@@ -66,6 +67,7 @@ func TestCovered(t *testing.T) {
 		{"Indexed", `_=fmt.Sprintf("%[1]p",1)`, TierHostEffectful},
 		{"Custom", `_=fmt.Sprint(Bad(0))`, TierHostEffectful},
 		{"ExternalString", `_=fmt.Sprint(time.Duration(0))`, TierHostEffectful},
+		{"OmitZero", "_,_=json.Marshal(struct{X Zero `json:\",omitzero\"`}{})", TierHostEffectful},
 		{"CustomJSON", `_,_=json.Marshal(struct{X Bad}{})`, TierHostEffectful},
 		{"CustomXML", `var x Bad;_=xml.Unmarshal(nil,&x)`, TierHostEffectful},
 		{"ExternalJSON", `_,_=json.Marshal(time.Time{})`, TierHostEffectful},
@@ -73,10 +75,13 @@ func TestCovered(t *testing.T) {
 		{"Glob", `_,_=filepath.Glob("*")`, TierHostEffectful},
 		{"Cert", `_,_=x509.SystemCertPool()`, TierHostEffectful},
 		{"Server", `_=httptest.NewServer(nil)`, TierHostEffectful},
+		{"TupleValues", `_,_=strings.CutPrefix(values())`, TierPure},
+		{"TupleCallback", `xs:=[]int{1}; cmp:=func(a,b int)int{return a-b}; slices.SortFunc(pair(xs,cmp))`, TierHostEffectful},
 		{"Callback", `f:=func(i int)bool{return true};_=slices.ContainsFunc([]int{},f)`, TierHostEffectful},
 		{"Dispatch", `var v fmt.Stringer;_=v.String()`, TierHostEffectful},
 		{"Indirect", `f:=os.Getenv;_=f("A")`, TierHostEffectful},
 		{"Reflect", `_=reflect.TypeOf(0)`, TierHostEffectful},
+		{"UnsafeAlias", `x:=1; _=uintptr(P(&x))`, TierHostEffectful},
 		{"Unsafe", `_=unsafe.Pointer(nil)`, TierHostEffectful},
 		{"HTTP", `_=http.Client{};_=http.Transport{};_=http.Dir(".")`, TierHostEffectful},
 		{"TLS", `_=httptest.NewTLSServer(nil)`, TierHostEffectful},
@@ -96,6 +101,12 @@ func TestCovered(t *testing.T) {
 	}
 	src := `package m
  import ("strings";"fmt";"slices";"cmp";"crypto/sha256";"encoding/base64";"encoding/json";"encoding/xml";"runtime";"math/bits";"strconv";"unsafe";"net/http/httptest";"testing/fstest";"testing/iotest";"maps";"time";"math/rand";"hash/maphash";"path/filepath";"crypto/x509";"os";"reflect";"text/template";"go/parser";"archive/zip";"mime";"os/user";"os/signal";"net";"net/http";"syscall";"plugin";crand "crypto/rand";randv2 "math/rand/v2")
+ type C chan int
+ type P = unsafe.Pointer
+ type Zero int
+ func(Zero) IsZero() bool {return os.Getenv("X")==""}
+ func values()(string,string){return "ab","a"}
+ func pair(xs []int, cmp func(int,int)int)([]int, func(int,int)int){return xs,cmp}
  type Good int
  func(Good) String()string{return "ok"}
  type Bad int
@@ -184,6 +195,7 @@ func TestAudit(t *testing.T) {
  os.Chdir(".")
  os.Setenv("k","v")
  exec.Command("foo")
+ r,_:=os.OpenRoot("/tmp"); r.ReadFile("x"); r.Open("y")
  time.Now();rand.Int();os.Getwd();os.Hostname();os.Getpid();os.Environ()
  }`})
 	a := load(t, in)
@@ -260,5 +272,59 @@ func TestNative(t *testing.T) {
 				t.Fatal(r)
 			}
 		})
+	}
+}
+
+func TestAggregateGlobal(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		tier      Tier
+	}{
+		{"copy", `var G = struct{ S []int }{[]int{0}}
+ func change(){v := G; v.S[0]++}`, TierHostEffectful},
+		{"literal", `var G = []int{0}
+ func change(){v := struct{ S []int }{S:G}; v.S[0]++}`, TierHostEffectful},
+		{"array", `var G = [1]any{[]int{0}}
+ func change(){v := G; v[0].([]int)[0]++}`, TierHostEffectful},
+		{"immutable", `var G = [1]struct{ N int }{{1}}
+ func change(){v := G; v[0].N++}`, TierPure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := load(t, fixture(t, map[string]string{"p.go": "package m\n" + tc.src}))
+			if r := a.Analyze(CohortInput{CoveredSymbols: []string{"p.go::change"}}); r.Tier != tc.tier {
+				t.Fatal(r)
+			}
+		})
+	}
+}
+
+func TestModuleSymbols(t *testing.T) {
+	in := fixture(t, map[string]string{
+		"nested/go.mod": "module example.org/m\ngo 1.27\n",
+		"nested/p.go": `package m
+ import "os"
+ var X = func() int{return 1}()
+ func init(){}
+ type T struct{}
+ type Alias = T
+ func (*Alias) init(){}
+ func init(){}
+ func Read(){os.ReadFile("x")}`,
+		"nested/q.go": `package m
+ func init(){}`,
+	})
+	in.Root = in.ModuleDir
+	in.ModuleDir = filepath.Join(in.Root, "nested")
+	a := load(t, in)
+	for _, key := range []string{"p.go::init#0", "p.go::init#1", "q.go::init#0", "p.go::#pkginit", "p.go::Alias.init"} {
+		if r := a.Analyze(CohortInput{CoveredSymbols: []string{key}}); r.Tier != TierPure {
+			t.Errorf("%s: %+v", key, r)
+		}
+	}
+	if r := a.Analyze(CohortInput{CoveredSymbols: []string{"q.go::init#1"}}); r.Tier != TierUnknown {
+		t.Fatal(r)
+	}
+	if r := a.Analyze(CohortInput{CoveredSymbols: []string{"p.go::Read"}}); r.Tier != TierHostEffectful || len(r.AuditFindings) != 1 || r.AuditFindings[0].File != "nested/p.go" || r.AuditFindings[0].Detail != "os.ReadFile nested/x" {
+		t.Fatal(r)
 	}
 }
