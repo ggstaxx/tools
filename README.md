@@ -2,6 +2,8 @@
 
 Lightweight Go developer & CI acceleration tools for large multi-package Go repositories.
 
+For a visual deep dive into the core mental model, soundness guarantees, zero-worktree `BaseGraph` planning, closed-world helper narrowing, capability tiers, verdict caching, and `go.work` workspace isolation, see **[Concept & Architecture Guide (`docs/architecture.md`)](docs/architecture.md)**.
+
 ## v0.7.0 Migration Note
 
 Upgrade both tools together. `indexfmt.SchemaVersion = 5` and `planfmt.SchemaVersion = 5` cover indexes, plans and run manifests. Move old artifacts aside, change your CI cache key to `tia-v5-`, re-index a clean base checkout and regenerate plans. Version 4 indexes cannot be merged or reused with `-prev`.

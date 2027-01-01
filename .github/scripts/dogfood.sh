@@ -9,6 +9,12 @@ commit_fixture() {
 # A clean, deterministic module with one pure cohort, independent of the PR diff.
 tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fixture.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+export GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+export GOPATH="${GOPATH:-$(go env GOPATH)}"
+export HOME="$tmp/home"
+export XDG_CACHE_HOME="$tmp/xdg"
+mkdir -p "$HOME" "$XDG_CACHE_HOME"
+unset GOWORK
 git init -q "$tmp/repo"
 cd "$tmp/repo"
 go mod init example.test/fixture
