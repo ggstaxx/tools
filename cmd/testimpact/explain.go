@@ -114,6 +114,9 @@ func writeExplain(w io.Writer, p *planfmt.Plan, pkgFilter string) error {
 		default:
 			fmt.Fprintf(&b, "  [%s]%s %s\n", pp.Mode, spot, name)
 		}
+		if pp.Depth != nil {
+			fmt.Fprintf(&b, "    depth: %d\n", *pp.Depth)
+		}
 		if len(pp.SpotTests) > 0 {
 			fmt.Fprintf(&b, "    spot tests: %s\n", strings.Join(pp.SpotTests, ", "))
 		}

@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
 	"os"
 	"os/exec"
@@ -16,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/indexfmt"
 )
 
 // treeView is one side of a comparison: a git revision and a directory it is
@@ -164,6 +168,7 @@ type cause struct {
 // its content.
 type goFileEdit struct {
 	pkg, repoRel, modRelPath, status string
+	result                           GoDiffResult
 }
 
 // changeSet is the file-level verdict on a comparison.
@@ -216,7 +221,6 @@ func (c *comparison) classify(ctx context.Context) (*changeSet, error) {
 
 		if isTestdataPath(modRelPath) {
 			if owner := enclosingTestdataPkg(c.modPath, modRelPath, c.graph); owner != "" {
-				touched[owner] = struct{}{}
 				cs.local = append(cs.local, cause{owner, repoRel, "testdata changed: " + repoRel})
 				continue
 			}
@@ -227,7 +231,6 @@ func (c *comparison) classify(ctx context.Context) (*changeSet, error) {
 		}
 
 		pkgPath := importPathForFile(c.modPath, modRelPath)
-		touched[pkgPath] = struct{}{}
 
 		if isPackageNativeSource(modRelPath) {
 			if c.graph.nodes[pkgPath] != nil {
@@ -274,11 +277,36 @@ func (c *comparison) classify(ctx context.Context) (*changeSet, error) {
 		cs.wide = append(cs.wide, causes...)
 	}
 
+	if len(cs.edits)+len(cs.wide) > 0 {
+		base, head, err := c.depGraphs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Merge edges before traversal: a path may cross external modules
+		// or combine edges from different revisions.
+		for _, g := range []*depGraph{base, head} {
+			c.graph.union(&pkgGraph{revDeps: g.rev})
+		}
+		if err := c.analyzeEdits(ctx, cs); err != nil {
+			return nil, err
+		}
+	}
+	for _, e := range cs.edits {
+		if !e.result.TestOnly {
+			touched[e.pkg] = struct{}{}
+		}
+	}
 	for _, w := range cs.wide {
 		touched[w.pkg] = struct{}{}
 	}
 	for _, bc := range c.cfg.BinaryConsumers() {
-		deps := c.graph.transitiveForwardDeps(config.ResolvePkgSpec(c.modPath, bc.Binary))
+		bin := config.ResolvePkgSpec(c.modPath, bc.Binary)
+		deps := c.graph.transitiveForwardDeps(bin)
+		for pkg := range touched {
+			if c.base.deps != nil && c.head.deps != nil && (c.base.deps.links(bin, pkg) || c.head.deps.links(bin, pkg)) {
+				deps[pkg] = struct{}{}
+			}
+		}
 		for dep := range deps {
 			if _, hit := touched[dep]; hit {
 				for _, consumer := range config.ExpandPatterns(c.modPath, bc.Consumers, knownPkgs) {
@@ -496,4 +524,178 @@ func (c *comparison) importChangeReason(ctx context.Context, pkg string, baseImp
 		}
 	}
 	return ""
+}
+
+// packageSyntax includes inactive files and internal and external tests. A
+// binding's identity includes its file and kind so moves and replacements
+// cannot disappear when comparing the two sets.
+type packageSyntax struct {
+	bindings map[string]map[string]bool
+	dot      bool
+	reached  map[string]bool
+}
+
+func readPackage(v *treeView, dir string) (packageSyntax, error) {
+	p := packageSyntax{bindings: map[string]map[string]bool{}}
+	files := map[string]*ast.File{}
+	abs := filepath.Join(v.modDir, filepath.FromSlash(dir))
+	entries, err := os.ReadDir(abs)
+	if err != nil && !os.IsNotExist(err) {
+		return p, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(abs, e.Name()), nil, parser.SkipObjectResolution)
+		if err != nil {
+			return p, err
+		}
+		files[path.Join(dir, e.Name())] = file
+		bind := func(name, kind string) {
+			if name == "_" {
+				return
+			}
+			if p.bindings[name] == nil {
+				p.bindings[name] = map[string]bool{}
+			}
+			p.bindings[name][e.Name()+":"+kind] = true
+		}
+		for _, imp := range fileImports(file) {
+			name := imp.name
+			if name == "" {
+				if dep := v.deps.pkgs[imp.path]; dep != nil {
+					name = dep.name
+				} else {
+					name = path.Base(imp.path)
+				}
+			}
+			if name == "." {
+				p.dot = true
+			}
+			bind(name, "import "+imp.path)
+		}
+		for _, d := range file.Decls {
+			switch x := d.(type) {
+			case *ast.FuncDecl:
+				if x.Recv == nil && x.Name.Name != "init" {
+					bind(x.Name.Name, "func")
+				}
+			case *ast.GenDecl:
+				for _, spec := range x.Specs {
+					switch y := spec.(type) {
+					case *ast.TypeSpec:
+						bind(y.Name.Name, "type")
+					case *ast.ValueSpec:
+						for _, id := range y.Names {
+							bind(id.Name, x.Tok.String())
+						}
+					}
+				}
+			}
+		}
+	}
+	p.reached, err = indexfmt.VarInitClosure(files)
+	return p, err
+}
+
+func packageGuard(base, head packageSyntax, e goFileEdit) string {
+	// Non-isolated test edits (including shared helpers) do not carry
+	// individual changed keys. Conservatively consider the entire file.
+	if !e.result.Isolated {
+		for _, reached := range []map[string]bool{base.reached, head.reached} {
+			for sym := range reached {
+				if strings.HasPrefix(sym, e.modRelPath+"::") {
+					return "package variable initializer depends on " + e.modRelPath
+				}
+			}
+		}
+	}
+	for _, name := range slices.Concat(e.result.AddedFuncs, e.result.RemovedFuncs, e.result.AddedTests, e.result.RemovedTests) {
+		sym := e.modRelPath + "::" + name
+		if base.reached[sym] || head.reached[sym] {
+			return "package variable initializer depends on " + sym
+		}
+	}
+	for _, sym := range e.result.ChangedFuncs {
+		if e.result.TestOnly {
+			sym = e.modRelPath + "::" + sym
+		}
+		if base.reached[sym] || head.reached[sym] {
+			return "package variable initializer depends on " + sym
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(base.bindings)) {
+		old, now := base.bindings[name], head.bindings[name]
+		removed, added := false, false
+		for id := range old {
+			removed = removed || !now[id]
+		}
+		for id := range now {
+			added = added || !old[id]
+		}
+		if removed && added {
+			return "declaration replaced or moved to another file: " + name
+		}
+	}
+	for _, name := range slices.Concat(e.result.AddedFuncs, e.result.AddedDecls, e.result.AddedTests) {
+		if base.dot || head.dot || len(base.bindings[name]) > 0 || len(head.bindings[name]) != 1 || isPredeclared(name) {
+			return "possible name collision: " + name
+		}
+	}
+	return ""
+}
+
+// analyzeEdits leaves only isolated, meaningful edits for the two consumers.
+// A test helper may be shared by every test in its package.
+func (c *comparison) analyzeEdits(ctx context.Context, cs *changeSet) error {
+	byPkg := map[string][]goFileEdit{}
+	for _, e := range cs.edits {
+		byPkg[e.pkg] = append(byPkg[e.pkg], e)
+	}
+	cs.edits = nil
+	for _, pkg := range slices.Sorted(maps.Keys(byPkg)) {
+		edits := byPkg[pkg]
+		dir := path.Dir(edits[0].modRelPath)
+		base, be := readPackage(c.base, dir)
+		head, he := readPackage(c.head, dir)
+		if err := errors.Join(be, he); err != nil {
+			cs.wide = append(cs.wide, cause{pkg, edits[0].repoRel, "cannot inspect package: " + err.Error()})
+			continue
+		}
+		for _, e := range edits {
+			test := strings.HasSuffix(e.modRelPath, "_test.go")
+			if e.status == "M" {
+				b, err := c.base.show(ctx, e.repoRel)
+				if err != nil {
+					return err
+				}
+				h, err := c.head.show(ctx, e.repoRel)
+				if err != nil {
+					return err
+				}
+				e.result = classifyGoFileChangeWith(b, h, e.modRelPath, func(b, h []importSpec) string { return c.importChangeReason(ctx, pkg, b, h) })
+			} else {
+				e.result.Reason = "go file " + e.status
+			}
+			r := e.result
+			guard := packageGuard(base, head, e)
+			if guard != "" || !r.Isolated {
+				dst := &cs.wide
+				reason := r.Reason
+				if guard != "" && r.Isolated {
+					reason = guard
+				}
+				if test && guard == "" {
+					dst = &cs.local
+				}
+				*dst = append(*dst, cause{pkg, e.repoRel, e.repoRel + ": " + reason})
+				continue
+			}
+			if r.Reordered || len(r.ChangedFuncs)+len(r.AddedFuncs)+len(r.RemovedFuncs)+len(r.AddedTests)+len(r.RemovedTests)+len(r.AddedDecls) > 0 {
+				cs.edits = append(cs.edits, e)
+			}
+		}
+	}
+	return nil
 }

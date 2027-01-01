@@ -113,3 +113,15 @@ sendLoop:
 	close(next)
 	wg.Wait()
 }
+
+// prioritizeDirect preserves failure-first ordering and leaves spot probes alone.
+func prioritizeDirect(parts []part, depth *int) {
+	if depth == nil || *depth > 1 || *depth < 0 {
+		return
+	}
+	for i := range parts {
+		if !parts[i].spot && parts[i].priority == 0 {
+			parts[i].priority = 1
+		}
+	}
+}

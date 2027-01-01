@@ -11,6 +11,7 @@ import (
 	"go/printer"
 	"go/token"
 	"go/types"
+	"maps"
 	"os/exec"
 	"path"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/indexfmt"
 )
 
 // FileChange represents one entry from `git diff -z --name-status --no-renames`.
@@ -72,6 +74,8 @@ func parseNameStatusZ(data []byte) ([]FileChange, error) {
 // GoDiffResult classifies the difference between base and head versions of a Go file.
 type GoDiffResult struct {
 	Isolated     bool
+	AddedDecls   []string
+	Reordered    bool
 	Reason       string
 	ChangedFuncs []string
 	AddedTests   []string
@@ -98,7 +102,8 @@ func classifyGoFileChange(baseSrc, headSrc []byte, relPath string) GoDiffResult 
 // classifyGoFileChangeWith compares baseSrc and headSrc of relPath using Go
 // ASTs. It proves whether the edit is confined to function and method bodies
 // (or, for *_test.go, to Test/Fuzz/Example functions) plus new or deleted
-// functions that no unchanged code can refer to. Any other declaration,
+// functions and standalone declarations that unchanged code cannot refer to.
+// Any other declaration,
 // directive, build-tag, embed, init, method set, or signature change returns
 // Isolated=false. judge decides about import changes; nil rejects them all.
 //
@@ -134,23 +139,39 @@ func classifyGoFileChangeWith(baseSrc, headSrc []byte, relPath string, judge imp
 			return reject(reason)
 		}
 	}
-	if !slices.Equal(canonicalNonFuncDecls(base.file), canonicalNonFuncDecls(head.file)) {
+	added, ok := addedDeclarations(base.file, head.file)
+	if !ok {
 		return reject("type/const/var declaration changed")
 	}
 
-	baseFuncs := extractFuncEntries(base.fset, base.file, relPath)
-	headFuncs := extractFuncEntries(head.fset, head.file, relPath)
-
-	if isTest {
-		return classifyTestFuncs(baseFuncs, headFuncs)
+	baseFuncs, err := extractFuncEntries(base.file, relPath)
+	if err != nil {
+		return reject(err.Error())
 	}
-	return classifyProdFuncs(baseFuncs, headFuncs)
+	headFuncs, err := extractFuncEntries(head.file, relPath)
+	if err != nil {
+		return reject(err.Error())
+	}
+
+	var result GoDiffResult
+	if isTest {
+		result = classifyTestFuncs(baseFuncs, headFuncs)
+		result.Reordered = !slices.EqualFunc(baseFuncs, headFuncs, func(a, b funcEntry) bool { return a.symbolKey == b.symbolKey })
+	} else {
+		result = classifyProdFuncs(baseFuncs, headFuncs)
+	}
+	for _, name := range added {
+		if slices.Contains(result.RemovedFuncs, name) {
+			return reject("declaration replaced: " + name)
+		}
+	}
+	result.AddedDecls = added
+	return result
 }
 
 // goVersion is one parsed version of a file: its syntax without comments, and
 // the comments that carry meaning.
 type goVersion struct {
-	fset     *token.FileSet
 	file     *ast.File
 	comments []string
 }
@@ -166,7 +187,7 @@ func parseGoVersion(relPath string, src []byte, isTest bool) (goVersion, error) 
 		return goVersion{}, err
 	}
 	// Both parses use a fresh FileSet, so positions agree between them.
-	return goVersion{fset: fset, file: file, comments: extractSemanticComments(file, commented, isTest)}, nil
+	return goVersion{file: file, comments: extractSemanticComments(file, commented, isTest)}, nil
 }
 
 // isPredeclared reports whether name is a predeclared identifier, which a
@@ -181,7 +202,6 @@ type funcEntry struct {
 	body           string
 	symbolKey      string
 	isInit         bool
-	isBlank        bool
 	isMethod       bool
 	hasBody        bool
 	standaloneTest bool
@@ -200,9 +220,6 @@ func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 	baseNames := make(map[string]struct{}, len(baseFuncs))
 	var baseInits, headInits []funcEntry
 	for _, bf := range baseFuncs {
-		if bf.isBlank {
-			return GoDiffResult{Isolated: false, Reason: "blank function present"}
-		}
 		if bf.isInit {
 			baseInits = append(baseInits, bf)
 			continue
@@ -234,9 +251,6 @@ func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 	for _, hf := range headFuncs {
 		if hf.isInit {
 			continue
-		}
-		if hf.isBlank {
-			return GoDiffResult{Isolated: false, Reason: "blank function present"}
 		}
 		bf, ok := baseBySig[hf.sig]
 		if !ok {
@@ -285,9 +299,6 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 			baseInits = append(baseInits, bf)
 			continue
 		}
-		if bf.isBlank {
-			return GoDiffResult{Isolated: false, Reason: "blank function in test file", TestOnly: true}
-		}
 		if _, dup := baseBySig[bf.sig]; dup {
 			return GoDiffResult{Isolated: false, Reason: "duplicate function signature in test file", TestOnly: true}
 		}
@@ -320,9 +331,6 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 	for _, hf := range headFuncs {
 		if hf.isInit {
 			continue
-		}
-		if hf.isBlank {
-			return GoDiffResult{Isolated: false, Reason: "blank function in test file", TestOnly: true}
 		}
 		bf, existed := baseBySig[hf.sig]
 		if !existed {
@@ -551,28 +559,61 @@ func fileImports(file *ast.File) []importSpec {
 	return out
 }
 
-// canonicalNonFuncDecls formats non-import declarations intact and in source
-// order so iota progression, omitted const expressions, and var initialization
-// order changes are never hidden.
-func canonicalNonFuncDecls(file *ast.File) []string {
-	var out []string
-	for _, decl := range file.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok || gd.Tok == token.IMPORT {
+// Preserve order and contents of every existing declaration, including
+// grouped constants and variable initializers.
+func addedDeclarations(base, head *ast.File) ([]string, bool) {
+	var old, added []string
+	for _, d := range base.Decls {
+		if g, ok := d.(*ast.GenDecl); ok && g.Tok != token.IMPORT {
+			old = append(old, canonicalNode(g))
+		}
+	}
+	for _, d := range head.Decls {
+		g, ok := d.(*ast.GenDecl)
+		if !ok || g.Tok == token.IMPORT {
 			continue
 		}
-		out = append(out, canonicalNode(gd))
+		if len(old) > 0 && canonicalNode(g) == old[0] {
+			old = old[1:]
+			continue
+		}
+		if g.Lparen.IsValid() || len(g.Specs) != 1 {
+			return nil, false
+		}
+		var name string
+		switch x := g.Specs[0].(type) {
+		case *ast.TypeSpec:
+			if x.Assign.IsValid() {
+				return nil, false
+			}
+			name = x.Name.Name
+		case *ast.ValueSpec:
+			if g.Tok != token.CONST || len(x.Names) != 1 || len(x.Values) != 1 {
+				return nil, false
+			}
+			if _, ok := x.Values[0].(*ast.BasicLit); !ok {
+				return nil, false
+			}
+			name = x.Names[0].Name
+		default:
+			return nil, false
+		}
+		if name == "_" || ast.IsExported(name) || isPredeclared(name) || slices.Contains(added, name) {
+			return nil, false
+		}
+		added = append(added, name)
 	}
-	return out
+	return added, len(old) == 0
 }
 
-func extractFuncEntries(fset *token.FileSet, file *ast.File, relPath string) []funcEntry {
+func extractFuncEntries(file *ast.File, relPath string) ([]funcEntry, error) {
+	entries, err := indexfmt.Functions(relPath, file)
+	if err != nil {
+		return nil, err
+	}
 	var out []funcEntry
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok {
-			continue
-		}
+	for _, entry := range entries {
+		fn := entry.Decl
 		sigDecl := &ast.FuncDecl{
 			Recv: fn.Recv,
 			Name: fn.Name,
@@ -583,20 +624,18 @@ func extractFuncEntries(fset *token.FileSet, file *ast.File, relPath string) []f
 		if fn.Body != nil {
 			body = canonicalNode(fn.Body)
 		}
-		pos := fset.PositionFor(fn.Pos(), false)
 		out = append(out, funcEntry{
 			name:           fn.Name.Name,
 			sig:            sig,
 			body:           body,
-			symbolKey:      funcSymbolKey(relPath, fn, pos),
+			symbolKey:      entry.Key,
 			isInit:         fn.Recv == nil && fn.Name.Name == "init",
-			isBlank:        fn.Recv == nil && fn.Name.Name == "_",
 			isMethod:       fn.Recv != nil,
 			hasBody:        fn.Body != nil,
 			standaloneTest: isStandaloneTestDecl(fn),
 		})
 	}
-	return out
+	return out, nil
 }
 
 // canonicalNode prints a comment-free node without its original positions, so
@@ -858,33 +897,29 @@ func (g *pkgGraph) union(other *pkgGraph) {
 }
 
 func (g *pkgGraph) transitiveReverseClosure(seeds []string) []string {
-	visited := make(map[string]struct{}, len(seeds))
-	queue := make([]string, 0, len(seeds))
-	for _, s := range seeds {
-		if s == "" {
-			continue
-		}
-		if _, ok := visited[s]; !ok {
-			visited[s] = struct{}{}
-			queue = append(queue, s)
+	return slices.Sorted(maps.Keys(g.reverseDistances(seeds)))
+}
+
+func (g *pkgGraph) reverseDistances(seeds []string) map[string]int {
+	distances := map[string]int{}
+	var queue []string
+	for _, pkg := range seeds {
+		if _, ok := distances[pkg]; !ok && pkg != "" {
+			distances[pkg] = 0
+			queue = append(queue, pkg)
 		}
 	}
 	for len(queue) > 0 {
-		cur := queue[0]
+		pkg := queue[0]
 		queue = queue[1:]
-		for importer := range g.revDeps[cur] {
-			if _, ok := visited[importer]; !ok {
-				visited[importer] = struct{}{}
-				queue = append(queue, importer)
+		for imp := range g.revDeps[pkg] {
+			if _, ok := distances[imp]; !ok {
+				distances[imp] = distances[pkg] + 1
+				queue = append(queue, imp)
 			}
 		}
 	}
-	out := make([]string, 0, len(visited))
-	for p := range visited {
-		out = append(out, p)
-	}
-	slices.Sort(out)
-	return out
+	return distances
 }
 
 func (g *pkgGraph) transitiveForwardDeps(rootPkg string) map[string]struct{} {

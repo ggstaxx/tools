@@ -468,6 +468,12 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			}
 		}
 		pkgParts := p.schedule(took[p.key(o)], o.part, keepSingle, subSuffix)
+		if o.failFast && plan != nil {
+			pp := plan.Packages[p.ImportPath]
+			if pp.Mode != "build_only" {
+				prioritizeDirect(pkgParts, pp.Depth)
+			}
+		}
 		if len(pkgParts) > 0 {
 			totalParts.Add(int64(len(pkgParts)))
 			q.Push(pkgParts...)

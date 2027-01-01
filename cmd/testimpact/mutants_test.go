@@ -76,6 +76,38 @@ func TestSoundnessMutantGate(t *testing.T) {
 	files["use/helper_test.go"] = "package use\nfunc expected() string { return \"ok\" }\n"
 	files["use/f_test.go"] = strings.Replace(demoUse, "lib.F() != 1", "lib.F() != len(expected())-1", 1)
 
+	// Each F has a dynamic hit in a separate cohort. Without the lexical
+	// guard, the order assertion would be skipped even though F is covered.
+	files["astra/order.go"] = `package astra
+var n int
+var A = mark(F)
+var B = next()
+func next() int { n++; return n }
+func mark(_ func() int) int { return next() }
+func F() int { return 0 }
+`
+	files["opus/order.go"] = `package opus
+type R interface{ Read() int }
+type r struct{}
+func (r) Read() int { return B }
+func pick(_ func() int, i R) int { return i.Read() }
+var i R = r{}
+var A = pick(F, i)
+var B = f()
+//go:noinline
+func f() int { return 1 }
+func F() int { return 0 }
+`
+	for pkg, want := range map[string]string{"astra": "1", "opus": "0"} {
+		files[pkg+"/order_test.go"] = "package " + pkg + "\nimport \"testing\"\nfunc TestOrder(t *testing.T){if A!=" + want + "{t.Fatal(A)}}"
+		files[pkg+"/hit_test.go"] = "package " + pkg + "\nimport \"testing\"\nfunc TestHit(t *testing.T){if F()!=0{t.Fail()}}"
+	}
+	files["kind/k.go"] = "package kind\nfunc F(x float64) int { return int(x) }"
+	files["kind/k_test.go"] = `package kind
+import ("testing"; "fmt")
+func TestKind(t *testing.T){if fmt.Sprint(F(1.9))!="1"{t.Fail()}}
+`
+
 	change := func(file, from, to string) map[string]string {
 		return map[string]string{file: strings.Replace(files[file], from, to, 1)}
 	}
@@ -94,6 +126,9 @@ func TestSoundnessMutantGate(t *testing.T) {
 		{"testdata", "use", "TestInputs", change("use/testdata/input", "ok", "bad")},
 		{"nested", "usenest", "TestV", change("nested/v/v.go", "return 1", "return 2")},
 		{"helper", "use", "TestInputs", change("use/helper_test.go", "ok", "no")},
+		{"astra", "astra", "TestOrder", change("astra/order.go", "return 0", "return B - B")},
+		{"opus", "opus", "TestOrder", change("opus/order.go", "return 0", "return B - B")},
+		{"kind", "kind", "TestKind", change("kind/k.go", "func F(x float64) int { return int(x) }", "type F float64")},
 		{"init", "use", "TestInputs", change("lib/inputs.go", "initial = 1", "initial = 2")},
 	}
 	if testing.Short() {

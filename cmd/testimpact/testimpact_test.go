@@ -98,9 +98,9 @@ func Uncovered() int { return 0 }
 		t.Fatalf("unexpected uncertain reasons: %v", uncertain)
 	}
 	want := []string{
-		"sample.go::Box.Do@L15:C1",
-		"sample.go::__pkg_init__",
-		"sample.go::init@L5:C1",
+		"sample.go::#pkginit",
+		"sample.go::Box.Do",
+		"sample.go::init#0",
 	}
 	if !slices.Equal(syms, want) {
 		t.Fatalf("symbols = %v, want %v", syms, want)
@@ -149,7 +149,7 @@ func Bar() int {
 		if !res.Isolated {
 			t.Fatalf("expected Isolated=true, got reason %q", res.Reason)
 		}
-		want := []string{"pkg/p/p.go::s.Foo@L9:C1"}
+		want := []string{"pkg/p/p.go::s.Foo"}
 		if !slices.Equal(res.ChangedFuncs, want) {
 			t.Fatalf("ChangedFuncs = %v, want %v", res.ChangedFuncs, want)
 		}
@@ -202,7 +202,7 @@ func TestMergeIndexes(t *testing.T) {
 		Shards:            []string{"core"},
 		Packages:          []string{"mod/core"},
 		Cohorts:           []Cohort{{ID: 0, PkgID: 0, Name: "a_test.go", Tests: []string{"TestCoreA"}}},
-		Symbols:           map[string][]int{"shared/util.go::Fn@L1:C1": {0}},
+		Symbols:           map[string][]int{"shared/util.go::Fn": {0}},
 		PkgAllTests:       map[string][]string{"0": {"TestCoreA"}},
 		UnindexedPackages: []string{"mod/e2e"},
 	}
@@ -218,7 +218,7 @@ func TestMergeIndexes(t *testing.T) {
 		Shards:           []string{"ui"},
 		Packages:         []string{"mod/ui"},
 		Cohorts:          []Cohort{{ID: 0, PkgID: 0, Name: "b_test.go", Tests: []string{"TestUIB"}}},
-		Symbols:          map[string][]int{"shared/util.go::Fn@L1:C1": {0}},
+		Symbols:          map[string][]int{"shared/util.go::Fn": {0}},
 		PkgAllTests:      map[string][]string{"0": {"TestUIB"}},
 	}
 
@@ -234,7 +234,7 @@ func TestMergeIndexes(t *testing.T) {
 	if len(merged.Packages) != 2 || len(merged.Cohorts) != 2 {
 		t.Fatalf("unexpected merged counts: %+v", merged)
 	}
-	if got := merged.Symbols["shared/util.go::Fn@L1:C1"]; !slices.Equal(got, []int{0, 1}) {
+	if got := merged.Symbols["shared/util.go::Fn"]; !slices.Equal(got, []int{0, 1}) {
 		t.Fatalf("cross-shard symbol hits = %v, want [0 1]", got)
 	}
 	if _, err := mergeIndexes([]*Index{s1, s1}); err == nil {

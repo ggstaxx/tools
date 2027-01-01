@@ -2,16 +2,21 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
-	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/ggstaxx/tools/internal/indexfmt"
 )
 
 type funcSpan struct {
@@ -66,15 +71,19 @@ func (idx *astSpanIndex) load(relPath string) (*fileSpans, error) {
 		}
 	}
 
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
+	entries, err := indexfmt.Functions(relPath, file)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		fn := entry.Decl
+		if fn.Body == nil {
 			continue
 		}
 		startPos := fset.PositionFor(fn.Pos(), false)
 		endPos := fset.PositionFor(fn.End(), false)
 		fs.funcs = append(fs.funcs, funcSpan{
-			key:       funcSymbolKey(relPath, fn, startPos),
+			key:       entry.Key,
 			startLine: startPos.Line,
 			startCol:  startPos.Column,
 			endLine:   endPos.Line,
@@ -86,39 +95,6 @@ func (idx *astSpanIndex) load(relPath string) (*fileSpans, error) {
 	idx.files[relPath] = fs
 	idx.mu.Unlock()
 	return fs, nil
-}
-
-// funcSymbolKey creates a canonical symbol key for a top-level FuncDecl.
-// Pointer/value and generic receiver forms normalize to their base type name,
-// and source line/col disambiguate same-line methods and multiple init() decls.
-func funcSymbolKey(relPath string, fn *ast.FuncDecl, pos token.Position) string {
-	var name string
-	if fn.Recv != nil && len(fn.Recv.List) > 0 {
-		recv := receiverBaseName(fn.Recv.List[0].Type)
-		name = recv + "." + fn.Name.Name
-	} else {
-		name = fn.Name.Name
-	}
-	return fmt.Sprintf("%s::%s@L%d:C%d", relPath, name, pos.Line, pos.Column)
-}
-
-func receiverBaseName(expr ast.Expr) string {
-	for {
-		switch e := expr.(type) {
-		case *ast.StarExpr:
-			expr = e.X
-		case *ast.IndexExpr:
-			expr = e.X
-		case *ast.IndexListExpr:
-			expr = e.X
-		case *ast.ParenExpr:
-			expr = e.X
-		case *ast.Ident:
-			return e.Name
-		default:
-			return "_"
-		}
-	}
 }
 
 func posLessOrEqual(l1, c1, l2, c2 int) bool {
@@ -211,7 +187,7 @@ func parseTextfmtProfile(r io.Reader, modPath string, spans *astSpanIndex) ([]st
 			}
 		}
 		if !matched {
-			hitSet[relPath+"::__pkg_init__"] = struct{}{}
+			hitSet[relPath+"::#pkginit"] = struct{}{}
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -254,4 +230,41 @@ func parseLineCol(s string) (int, int, bool) {
 		return 0, 0, false
 	}
 	return l, c, true
+}
+
+// A line directive can move a block outside the module before textfmt
+// filtering. Screen even files for which no coverage record survives.
+func screenLineDirectives(root string) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Contains(src, []byte("line ")) {
+			return nil
+		}
+		var sc scanner.Scanner
+		sc.Init(token.NewFileSet().AddFile(path, -1, len(src)), src, func(token.Position, string) {}, scanner.ScanComments)
+		for {
+			_, tok, lit := sc.Scan()
+			if tok == token.EOF {
+				return nil
+			}
+			if tok == token.COMMENT && (strings.HasPrefix(lit, "//line ") || strings.HasPrefix(lit, "/*line ")) {
+				return fmt.Errorf("line directive in %s prevents reliable coverage mapping", path)
+			}
+		}
+	})
 }

@@ -25,6 +25,7 @@ import (
 )
 
 type indexOptions struct {
+	maxReuseGen    int
 	outPath        string
 	prevPath       string
 	configPath     string
@@ -71,6 +72,7 @@ func runIndexCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("index", flag.ContinueOnError)
 	var o indexOptions
 	fs.StringVar(&o.outPath, "out", "tia-index.json.gz", "output path for gzipped JSON index")
+	fs.IntVar(&o.maxReuseGen, "max-reuse-gen", 20, "maximum consecutive reuses per package (0 disables the cap)")
 	fs.StringVar(&o.prevPath, "prev", "", "optional previous index.json.gz for sound incremental re-indexing")
 	fs.StringVar(&o.configPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
 	fs.BoolVar(&o.noConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
@@ -82,6 +84,9 @@ func runIndexCmd(ctx context.Context, args []string) error {
 	fs.StringVar(&o.coverPkg, "coverpkg", "./...", "packages to instrument with -coverpkg")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if o.maxReuseGen < 0 {
+		return fmt.Errorf("-max-reuse-gen cannot be negative")
 	}
 	patterns := fs.Args()
 	if len(patterns) == 0 {
@@ -145,17 +150,42 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 		if err != nil {
 			return fail(err.Error())
 		}
-		// Symbol keys carry source positions, so any edit of a Go file makes
-		// every package that may have recorded hits in it stale.
-		var dirtySeeds []string
-		for _, w := range slices.Concat(cs.wide, cs.local) {
-			dirtySeeds = append(dirtySeeds, w.pkg)
+		var wide, edited []string
+		for _, w := range cs.wide {
+			wide = append(wide, w.pkg)
+		}
+		for pkg := range c.graph.reverseDistances(wide) {
+			if c.graph.nodes[pkg] == nil {
+				continue
+			}
+			dirtyPkgs[pkg] = struct{}{}
+		}
+		for _, l := range cs.local {
+			dirtyPkgs[l.pkg] = struct{}{}
 		}
 		for _, e := range cs.edits {
-			dirtySeeds = append(dirtySeeds, e.pkg)
+			dirtyPkgs[e.pkg] = struct{}{}
+			if e.result.TestOnly {
+				continue
+			}
+			edited = append(edited, e.pkg)
+			for _, sym := range e.result.ChangedFuncs {
+				for _, cid := range prev.Symbols[sym] {
+					dirtyPkgs[prev.Packages[prev.Cohorts[cid].PkgID]] = struct{}{}
+				}
+			}
 		}
-		for _, dp := range c.graph.transitiveReverseClosure(dirtySeeds) {
-			dirtyPkgs[dp] = struct{}{}
+		possible := c.graph.reverseDistances(edited)
+		for _, cohort := range prev.Cohorts {
+			pkg := prev.Packages[cohort.PkgID]
+			if _, ok := possible[pkg]; ok && cohort.Uncertain {
+				dirtyPkgs[pkg] = struct{}{}
+			}
+		}
+	}
+	for pkg, gen := range prev.ReuseGen {
+		if o.maxReuseGen > 0 && gen >= o.maxReuseGen {
+			dirtyPkgs[pkg] = struct{}{}
 		}
 	}
 
@@ -225,6 +255,9 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	}
 	slices.SortFunc(pkgs, func(a, b listedPkg) int { return strings.Compare(a.ImportPath, b.ImportPath) })
 
+	if err := screenLineDirectives(modRoot); err != nil {
+		return err
+	}
 	reuse := preparePrevReuse(ctx, o, repoRoot, modRoot, modRel, modPath, baseCommit, ident, cfg, cfgDigest)
 
 	workDir, err := os.MkdirTemp("", "testimpact-index-")

@@ -108,7 +108,7 @@ func TestHomunClassifyGoFileChangeSoundness(t *testing.T) {
 			base := fmt.Sprintf("package p\n\nfunc Foo(x int) int {\n\treturn x + %d\n}\n\nfunc Bar() int { return 1 }\n", delta)
 			head := fmt.Sprintf("package p\n%s\nfunc Foo(x int) int {\n\t// comment\n\treturn x + %d\n}\n\nfunc Bar() int { return 1 }\n", extraLines, delta+1)
 			res := classifyGoFileChange([]byte(base), []byte(head), "pkg/p.go")
-			t.Always("prod_body_isolated", res.Isolated && !res.TestOnly && slices.Equal(res.ChangedFuncs, []string{"pkg/p.go::Foo@L3:C1"}),
+			t.Always("prod_body_isolated", res.Isolated && !res.TestOnly && slices.Equal(res.ChangedFuncs, []string{"pkg/p.go::Foo"}),
 				"got %+v", res)
 
 		case "isolated_test_body":
@@ -270,7 +270,7 @@ func TestHomunMergeIndexesInvariants(t *testing.T) {
 		t.CoverBool("multi_shard", 40, 10, numShards > 1)
 
 		ident := BuildIdentity{GoVersion: "go1.27.5", GOOS: "linux", GOARCH: "amd64", CGOEnabled: "0", GoWorkDigest: "off"}
-		sharedSyms := []string{"shared/a.go::FnA@L1:C1", "shared/b.go::FnB@L2:C1", "shared/c.go::FnC@L3:C1"}
+		sharedSyms := []string{"shared/a.go::FnA", "shared/b.go::FnB", "shared/c.go::FnC"}
 
 		shards := make([]*Index, numShards)
 		for si := range numShards {

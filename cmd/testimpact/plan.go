@@ -374,6 +374,7 @@ func newIndexLookup(idx *Index) *indexLookup {
 
 // selection accumulates which tests of which packages must run, and why.
 type selection struct {
+	depth          map[string]int
 	removed, added map[string]map[string]bool
 	uncovered      map[string]bool
 	targets        map[string]listedPkg
@@ -387,6 +388,7 @@ type causeKey struct{ source, reason string }
 
 func newSelection(targets map[string]listedPkg) *selection {
 	return &selection{
+		depth:     map[string]int{},
 		removed:   make(map[string]map[string]bool),
 		added:     make(map[string]map[string]bool),
 		uncovered: make(map[string]bool),
@@ -449,6 +451,7 @@ func selectImpacted(ctx context.Context, c *comparison, lookup *indexLookup, sel
 		return err
 	}
 	for _, l := range cs.local {
+		sel.near(l.pkg, sourceDepth(l.source))
 		sel.addAll(l.pkg, l.source, l.reason)
 	}
 	wide := cs.wide
@@ -456,62 +459,15 @@ func selectImpacted(ctx context.Context, c *comparison, lookup *indexLookup, sel
 		wide = append(wide, cause{e.pkg, e.repoRel, reason})
 	}
 
-	// Names added to or removed from each package, to spot a function that
-	// moved between files: its unchanged callers now run different code.
-	added := make(map[string]map[string]struct{})
-	type removal struct {
-		edit goFileEdit
-		name string
-	}
-	var removals []removal
 	var editedPkgs []string
-
 	for _, e := range cs.edits {
-		isTest := strings.HasSuffix(e.modRelPath, "_test.go")
-		if e.status != "M" {
-			if isTest {
-				sel.addAll(e.pkg, e.repoRel, fmt.Sprintf("test file %s (%s)", e.status, e.repoRel))
-			} else {
-				addWide(e, fmt.Sprintf("go file %s (%s)", e.status, e.repoRel))
-			}
-			continue
-		}
-		baseSrc, err := c.base.show(ctx, e.repoRel)
-		if err != nil {
-			return err
-		}
-		headSrc, err := c.head.show(ctx, e.repoRel)
-		if err != nil {
-			return err
-		}
-		res := classifyGoFileChangeWith(baseSrc, headSrc, e.modRelPath, func(base, head []importSpec) string {
-			return c.importChangeReason(ctx, e.pkg, base, head)
-		})
-		if !res.Isolated {
-			reason := e.repoRel + ": " + res.Reason
-			if isTest {
-				sel.addAll(e.pkg, e.repoRel, reason)
-			} else {
-				addWide(e, reason)
-			}
-			continue
-		}
-		for _, name := range res.AddedFuncs {
-			if added[e.pkg] == nil {
-				added[e.pkg] = make(map[string]struct{})
-			}
-			added[e.pkg][name] = struct{}{}
-		}
-		if isTest {
+		res := e.result
+		if res.TestOnly {
+			sel.near(e.pkg, 0)
 			selectEditedTests(ctx, c, lookup, sel, e, res)
 			continue
 		}
-		for _, name := range res.RemovedFuncs {
-			removals = append(removals, removal{e, name})
-		}
-		if len(res.ChangedFuncs)+len(res.AddedFuncs)+len(res.RemovedFuncs) > 0 {
-			editedPkgs = append(editedPkgs, e.pkg)
-		}
+		editedPkgs = append(editedPkgs, e.pkg)
 		for _, sym := range res.ChangedFuncs {
 			cohorts := lookup.idx.Symbols[sym]
 			if len(cohorts) == 0 {
@@ -520,16 +476,11 @@ func selectImpacted(ctx context.Context, c *comparison, lookup *indexLookup, sel
 			}
 			for _, cid := range cohorts {
 				cohort := lookup.idx.Cohorts[cid]
+				sel.near(lookup.idx.Packages[cohort.PkgID], 1)
 				sel.addTests(lookup.idx.Packages[cohort.PkgID], cohort.Tests, "dynamic hit: "+sym)
 			}
 		}
 	}
-	for _, r := range removals {
-		if _, moved := added[r.edit.pkg][r.name]; moved {
-			addWide(r.edit, fmt.Sprintf("%s: function moved to another file: %s", r.edit.repoRel, r.name))
-		}
-	}
-
 	// Group by cause to compute each reverse closure once and attribute it.
 	seeds := make(map[causeKey][]string)
 	var order []causeKey
@@ -541,14 +492,19 @@ func selectImpacted(ctx context.Context, c *comparison, lookup *indexLookup, sel
 		seeds[key] = append(seeds[key], w.pkg)
 	}
 	for _, key := range order {
-		for _, pkg := range c.graph.transitiveReverseClosure(seeds[key]) {
+		for pkg, hops := range c.graph.reverseDistances(seeds[key]) {
+			sel.near(pkg, hops+1)
+			if hops == 0 {
+				sel.near(pkg, sourceDepth(key.source))
+			}
 			sel.addAll(pkg, key.source, key.reason)
 		}
 	}
 
 	// Coverage of uncertain cohorts (Fuzz, property, skipped) proves nothing,
 	// so they run whenever a package they depend on was edited at all.
-	for _, pkg := range c.graph.transitiveReverseClosure(editedPkgs) {
+	for pkg, hops := range c.graph.reverseDistances(editedPkgs) {
+		sel.near(pkg, hops+1)
 		selectUncertain(sel, lookup, pkg, "uncertain cohort in reverse-dependent package")
 	}
 	for _, pkg := range slices.Collect(maps.Keys(sel.tests)) {
@@ -661,6 +617,9 @@ func fillPlan(plan *planfmt.Plan, sel *selection, lookup *indexLookup, alwaysAll
 			pp = planfmt.PackagePlan{Mode: "select", Tests: slices.Sorted(maps.Keys(sel.tests[pkg])), Reasons: sel.reasons[pkg]}
 		default:
 			pp = planfmt.PackagePlan{Mode: "build_only", Reasons: []string{"no impacted tests (compile/link barrier kept)"}}
+		}
+		if depth, ok := sel.depth[pkg]; ok && indexed && pp.Mode != "build_only" && !alwaysAll(pkg) && !slices.Contains(lookup.idx.UnindexedPackages, pkg) {
+			pp.Depth = &depth
 		}
 		pp.Reason = pp.Reasons[0]
 		plan.Packages[pkg] = pp
@@ -835,4 +794,17 @@ func appendPlanSummary(summaryPath string, p *planfmt.Plan) error {
 	defer f.Close()
 	_, err = f.WriteString(formatPlanSummaryMarkdown(p))
 	return err
+}
+
+func sourceDepth(source string) int {
+	if strings.HasSuffix(source, "_test.go") && !isTestdataPath(source) {
+		return 0
+	}
+	return 1
+}
+
+func (s *selection) near(pkg string, d int) {
+	if old, ok := s.depth[pkg]; !ok || d < old {
+		s.depth[pkg] = d
+	}
 }

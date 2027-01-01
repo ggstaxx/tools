@@ -15,7 +15,7 @@ import (
 
 const (
 	SchemaVersion                 = 4
-	CurrentSymbolKeyVersion       = 1 // positional @L:C
+	CurrentSymbolKeyVersion       = 2
 	CurrentAnalysisVersion        = 0
 	CurrentCapabilityRulesVersion = 0
 )

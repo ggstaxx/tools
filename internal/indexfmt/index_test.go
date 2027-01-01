@@ -29,6 +29,7 @@ func validIndex() *Index {
 func TestValidateIndex(t *testing.T) {
 	for name, mutate := range map[string]func(*Index){
 		"schema":       func(i *Index) { i.SchemaVersion-- },
+		"positional":   func(i *Index) { i.SymbolKeyVersion = 1 },
 		"key":          func(i *Index) { i.SymbolKeyVersion++ },
 		"analysis":     func(i *Index) { i.AnalysisVersion++ },
 		"rules":        func(i *Index) { i.CapabilityRulesVersion++ },

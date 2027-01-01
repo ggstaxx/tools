@@ -4,6 +4,7 @@
 // Subcommands:
 //
 //	testimpact index        [flags] [packages...]  collect cohort coverage into a gzipped JSON index
+//	testimpact affected     [flags] query...       query historical dynamic coverage
 //	testimpact merge        [flags] shard1 ...     merge disjoint shard indexes
 //	testimpact plan         [flags] [packages...]  generate a testfast plan.json from base..head
 //	testimpact explain      [flags]                explain a plan.json (savings, widening causes, per-pkg reasons)
@@ -32,6 +33,8 @@ func main() {
 
 	var err error
 	switch os.Args[1] {
+	case "affected":
+		err = runAffectedCmd(ctx, os.Args[2:])
 	case "index":
 		err = runIndexCmd(ctx, os.Args[2:])
 	case "merge":
@@ -62,5 +65,5 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: testimpact <index|merge|plan|explain|shadow|check-config|version> [flags] [args...]")
+	fmt.Fprintln(os.Stderr, "usage: testimpact <index|affected|merge|plan|explain|shadow|check-config|version> [flags] [args...]")
 }

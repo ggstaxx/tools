@@ -459,3 +459,106 @@ func TestSnapshotAndIdentityGuards(t *testing.T) {
 		t.Fatalf("unsafe GOFLAGS %+v", p)
 	}
 }
+
+func TestPrevSemanticParity(t *testing.T) {
+	const lib = `package lib
+func F() int { return 1 }
+func G() int { return 1 }
+func H() int { return 1 }
+`
+	files := map[string]string{
+		"go.mod":     "module ex.test/m\n\ngo 1.27\n",
+		"lib/lib.go": lib,
+		"caller/c_test.go": `package caller
+import ("testing"; "ex.test/m/lib")
+func helper() int { return lib.F() }
+func TestF(t *testing.T){ if helper()!=1{t.Fail()} }
+`,
+		"other/o_test.go": `package other
+import ("testing"; "ex.test/m/lib")
+func TestH(t *testing.T){ if lib.H()!=1{t.Fail()} }
+`,
+	}
+	r := newDemoRepo(t, files)
+	read := func(file string) *Index {
+		idx, err := indexfmt.ReadIndex(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idx
+	}
+	// The covered binary instruments production code, never test helpers.
+	initial := read(r.index)
+	if len(initial.Symbols["lib/lib.go::F"]) != 1 || len(initial.Symbols["caller/c_test.go::helper"]) != 0 || initial.Cohorts[initial.Symbols["lib/lib.go::F"][0]].Uncertain {
+		t.Fatalf("unexpected coverage: %+v", initial)
+	}
+	build := func(prev string, limit int) (string, *Index) {
+		out := filepath.Join(t.TempDir(), "index.gz")
+		if err := buildIndex(t.Context(), indexOptions{outPath: out, prevPath: prev, maxReuseGen: limit, shard: "all", jobs: 2, maxCohortTests: 10, timeout: time.Minute, coverPkg: "./..."}, []string{"./..."}); err != nil {
+			t.Fatal(err)
+		}
+		return out, read(out)
+	}
+	r.write(map[string]string{"lib/lib.go": "// doc\n" + lib})
+	r.commit()
+	doc, reused := build(r.index, 1)
+	if len(reused.ReuseGen) != 2 {
+		t.Fatalf("doc edit forced rebuild: %v", reused.ReuseGen)
+	}
+	_, capped := build(doc, 1)
+	if len(capped.ReuseGen) != 0 {
+		t.Fatalf("cap failed: %v", capped.ReuseGen)
+	}
+	modified := strings.Replace(lib, "return 1", "return G()", 1)
+	r.write(map[string]string{"lib/lib.go": modified})
+	r.commit()
+	next, incremental := build(doc, 0)
+	_, fresh := build("", 0)
+	hits := func(idx *Index) map[[3]string]bool {
+		result := map[[3]string]bool{}
+		for sym, ids := range idx.Symbols {
+			for _, id := range ids {
+				c := idx.Cohorts[id]
+				if !c.Uncertain {
+					result[[3]string{sym, idx.Packages[c.PkgID], c.Name}] = true
+				}
+			}
+		}
+		return result
+	}
+	if incremental.ReuseGen["ex.test/m/other"] != 2 || incremental.ReuseGen["ex.test/m/caller"] != 0 || !maps.Equal(hits(incremental), hits(fresh)) || len(incremental.Symbols["lib/lib.go::G"]) != 1 {
+		t.Fatalf("reuse %v hits %v fresh %v", incremental.ReuseGen, hits(incremental), hits(fresh))
+	}
+	r.index, r.base = next, incremental.BaseCommit
+	r.write(map[string]string{"lib/lib.go": strings.Replace(modified, "return 1", "return 2", 1)})
+	r.commit()
+	p := r.plan(nil)
+	pp := p.Packages["ex.test/m/caller"]
+	if modes(p) != "caller=select:TestF other=build_only" || pp.Depth == nil || *pp.Depth != 1 {
+		t.Fatalf("follow-up: %+v", p)
+	}
+}
+
+func TestExternalReentry(t *testing.T) {
+	files := map[string]string{
+		"go.mod":       "module ex.test/m\n\ngo 1.27\nrequire ex.test/ext v1.0.0\nreplace ex.test/ext => ./third\n",
+		"third/go.mod": "module ex.test/ext\n\ngo 1.27\n",
+		"third/b.go": `package b
+import "ex.test/m/c"
+func B() int{return c.X}
+`,
+		"c/c.go": "package c\nconst X = 1",
+		"a/a_test.go": `package a
+import ("testing"; "ex.test/ext")
+func TestA(t *testing.T){if b.B()!=1{t.Fail()}}
+`,
+	}
+	r := newDemoRepo(t, files)
+	r.write(map[string]string{"c/c.go": "package c\nconst X = 2"})
+	r.commit()
+	p := r.plan(nil)
+	pp := p.Packages["ex.test/m/a"]
+	if modes(p) != "a=all" || pp.Depth == nil || *pp.Depth != 3 {
+		t.Fatalf("reentry: %+v", p)
+	}
+}
