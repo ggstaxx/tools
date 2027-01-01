@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -211,13 +213,9 @@ func TestBeta(t *testing.T) {
 
 	// 2. -plan select + -run must intersect without falsely widening to TestBeta.
 	planPath := filepath.Join(t.TempDir(), "plan.json")
-	if err := planfmt.WritePlan(planPath, &planfmt.Plan{
-		SchemaVersion: planfmt.SchemaVersion,
-		Mode:          "impact",
-		Packages: map[string]planfmt.PackagePlan{
-			"example.com/subfilter/pkg": {Mode: "select", Tests: []string{"TestAlpha", "TestBeta"}},
-		},
-	}); err != nil {
+	plan := committedPlan(t, dir)
+	plan.Packages["example.com/subfilter/pkg"] = planfmt.PackagePlan{Mode: "select", Tests: []string{"TestAlpha", "TestBeta"}}
+	if err := planfmt.WritePlan(planPath, &plan); err != nil {
 		t.Fatal(err)
 	}
 	ev2 := filepath.Join(t.TempDir(), "events2.jsonl")
@@ -433,5 +431,114 @@ func TestAlwaysFail(t *testing.T) { t.Fatal("boom") }
 	}, []string{"./..."})
 	if err != nil || ok {
 		t.Fatalf("run(-failfast): expected ok=false err=nil, got ok=%v err=%v", ok, err)
+	}
+}
+
+func committedPlan(t *testing.T, dir string) planfmt.Plan {
+	t.Helper()
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", ".")
+	gitIn(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "baseline")
+	mod := modulePath(t.Context())
+	cfg, err := config.Load("", dir, false, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return planfmt.Plan{
+		SchemaVersion: planfmt.SchemaVersion, Mode: "impact",
+		HeadCommit: gitIn(t, dir, "rev-parse", "HEAD"),
+		ModulePath: mod, ConfigDigest: cfg.PlanDigest(mod), BuildIdentityDigest: id.Digest(),
+		Packages: make(map[string]planfmt.PackagePlan),
+	}
+}
+
+func TestVerifyBeforeBuildOnly(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"go.mod":    "module example.com/check\n\ngo 1.25\n",
+		"x_test.go": "package check\nimport \"testing\"\nfunc TestMustRun(t *testing.T) { t.Fail() }\n",
+		"tracked":   "baseline",
+	})
+	base := committedPlan(t, dir)
+	base.Packages[base.ModulePath] = planfmt.PackagePlan{Mode: "build_only"}
+	for _, name := range []string{"valid", "spot", "missing head", "wrong head", "tracked", "untracked", "module", "tags", "identity", "config", "digest", "race", "short", "count"} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			o := options{
+				count: 1, timeout: time.Minute,
+				planPath:   filepath.Join(tmp, "plan.json"),
+				eventsPath: filepath.Join(tmp, "events.jsonl"),
+				cachePath:  filepath.Join(tmp, "cache.json"),
+			}
+			p := base
+			switch name {
+			case "spot":
+				p.Mode = "spot"
+			case "missing head":
+				p.HeadCommit = ""
+			case "wrong head":
+				p.HeadCommit = "other"
+			case "tracked", "untracked":
+				writeFiles(t, dir, map[string]string{name: "dirty"})
+				t.Cleanup(func() {
+					if name == "tracked" {
+						gitIn(t, dir, "restore", "tracked")
+					} else if err := os.Remove("untracked"); err != nil {
+						t.Fatal(err)
+					}
+				})
+			case "module":
+				p.ModulePath = ""
+			case "tags":
+				o.tags = "extra"
+			case "identity":
+				p.BuildIdentityDigest = "other"
+			case "config":
+				writeFiles(t, tmp, map[string]string{"other.yaml": "version: 1\ntests:\n  always_all: [./...]\n"})
+				o.configPath = filepath.Join(tmp, "other.yaml")
+			case "race":
+				id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if id.CGOEnabled != "1" {
+					t.Skip("race builds require cgo")
+				}
+				o.race = true
+			case "short":
+				o.short = true
+			case "count":
+				o.count = 2
+			}
+			p.PlanDigest = planfmt.ComputePlanDigest(&p)
+			if name == "digest" {
+				p.PlanDigest = "other"
+			}
+			if err := planfmt.WritePlan(o.planPath, &p); err != nil {
+				t.Fatal(err)
+			}
+			ok, err := run(t.Context(), o, []string{"."})
+			if err != nil || ok != (name == "valid") {
+				t.Fatalf("ok=%v err=%v", ok, err)
+			}
+			if ok {
+				return
+			}
+			events, err := planfmt.ReadEventsJSONL(o.eventsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(events, func(e planfmt.TestEvent) bool { return e.Test == "TestMustRun" && e.Status == "fail" }) {
+				t.Fatalf("expected TestMustRun failure, got %+v", events)
+			}
+			if _, err := os.Stat(o.cachePath); !os.IsNotExist(err) {
+				t.Fatalf("unexpected cache status: %v", err)
+			}
+		})
 	}
 }

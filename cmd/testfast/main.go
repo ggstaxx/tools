@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
@@ -175,7 +176,6 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			o.retry = r
 		}
 	}
-	o.normalize()
 	var noSplitRe *regexp.Regexp
 	if o.noSplit != "" {
 		re, err := regexp.Compile(o.noSplit)
@@ -217,13 +217,18 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			plan = loaded
 		}
 	}
-	if plan != nil && plan.Mode == "impact" {
-		if reason := planCheckoutMismatch(ctx, repoRoot, plan); reason != "" {
-			fmt.Fprintf(os.Stderr, "testfast: plan %s does not describe this checkout (%s); failing open to full run\n", o.planPath, reason)
+	if plan.Selective() {
+		if reason := o.planMismatch(ctx, repoRoot, modRoot, modPrefix, cfg, plan); reason != "" {
+			fmt.Fprintf(os.Stderr, "testfast: cannot use plan %s (%s); failing open to full run\n", o.planPath, reason)
 			plan = nil
 		}
 	}
-	hasImpactPlan := plan != nil && plan.Mode == "impact"
+	if o.planPath != "" && plan == nil {
+		o.noCache = true
+	}
+	// Verify the requested count before normalization clamps it to one.
+	o.normalize()
+	hasImpactPlan := plan.Selective()
 	topRunExpr, subSuffix := splitRunFilter(o.run)
 
 	var took map[string]map[string]time.Duration
@@ -450,12 +455,45 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	return ok, nil
 }
 
-// planCheckoutMismatch explains why an impact plan does not apply to the
-// current checkout, or returns "" when it does. Plans without a head commit
-// (hand-written ones) cannot be checked and are taken as they are.
+// planMismatch runs before any package can skip discovery or execution.
+func (o options) planMismatch(ctx context.Context, repoRoot, modRoot, modPath string, cfg *config.Config, plan *planfmt.Plan) string {
+	if plan.Mode == "spot" {
+		return "spot execution is not supported yet"
+	}
+	if o.race || o.short || o.count != 1 {
+		return "selective execution requires -count=1 without -race or -short"
+	}
+	if reason := planCheckoutMismatch(ctx, repoRoot, plan); reason != "" {
+		return reason
+	}
+	if modPath == "" || plan.ModulePath != modPath {
+		return "missing or mismatched module path"
+	}
+	if plan.ConfigDigest != cfg.PlanDigest(modPath) {
+		return "planning configuration changed"
+	}
+	id, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags)
+	if err != nil {
+		return "cannot determine build identity"
+	}
+	if id.HasUnsafeGoFlags() {
+		return "unsafe GOFLAGS"
+	}
+	if plan.BuildIdentityDigest != id.Digest() {
+		return "build identity mismatch"
+	}
+	if plan.PlanDigest != "" && plan.PlanDigest != planfmt.ComputePlanDigest(plan) {
+		return "plan digest mismatch"
+	}
+	return ""
+}
+
 func planCheckoutMismatch(ctx context.Context, repoRoot string, plan *planfmt.Plan) string {
-	if plan.HeadCommit == "" {
+	if !plan.Selective() {
 		return ""
+	}
+	if plan.HeadCommit == "" {
+		return "missing head commit"
 	}
 	git := func(args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, "git", args...)
@@ -481,8 +519,12 @@ func planCheckoutMismatch(ctx context.Context, repoRoot string, plan *planfmt.Pl
 		}
 		return ""
 	}
-	if dirty, err := git("status", "--porcelain", "--untracked-files=no"); err == nil && dirty != "" {
-		fmt.Fprintln(os.Stderr, "testfast: warning: uncommitted changes are not covered by this plan; use testimpact plan -worktree to include them")
+	dirty, err := git("status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		return fmt.Sprintf("cannot check working tree: %v", err)
+	}
+	if dirty != "" {
+		return "dirty working tree, use testimpact plan -worktree to include changes"
 	}
 	return ""
 }

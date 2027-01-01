@@ -122,9 +122,11 @@ func TestPlanCheckoutMismatch(t *testing.T) {
 			t.Errorf("%s: got %q, want %q", name, got, want)
 		}
 	}
-	check("same commit", planfmt.Plan{HeadCommit: head}, "")
-	check("unknown commit", planfmt.Plan{}, "")
-	check("other commit", planfmt.Plan{HeadCommit: strings.Repeat("a", 40)}, "planned for commit")
+	check("same commit", planfmt.Plan{Mode: "impact", HeadCommit: head}, "")
+	check("unknown commit", planfmt.Plan{Mode: "impact"}, "missing head commit")
+	check("spot", planfmt.Plan{Mode: "spot"}, "missing head commit")
+	check("full", planfmt.Plan{Mode: "full"}, "")
+	check("other commit", planfmt.Plan{Mode: "impact", HeadCommit: strings.Repeat("a", 40)}, "planned for commit")
 
 	writeFiles(t, dir, map[string]string{"a.txt": "2\n", "new.txt": "n\n"})
 	snap, err := worktree.Take(ctx, dir, []string{"plan.json"})
@@ -132,7 +134,7 @@ func TestPlanCheckoutMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap.Close()
-	plan := planfmt.Plan{HeadCommit: head, WorktreeTree: snap.Tree, WorktreeExclude: []string{"plan.json"}}
+	plan := planfmt.Plan{Mode: "impact", HeadCommit: head, WorktreeTree: snap.Tree, WorktreeExclude: []string{"plan.json"}}
 	writeFiles(t, dir, map[string]string{"plan.json": "{}", "ignored": "x"})
 	check("same worktree", plan, "")
 	writeFiles(t, dir, map[string]string{"new.txt": "m\n"})
