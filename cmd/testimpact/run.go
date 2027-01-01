@@ -61,7 +61,14 @@ func runCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	began := time.Now()
 	s := runSummary{RequestedMode: "impact", IndexAction: "skipped", OmittedPackages: []omission{}, Failures: []planfmt.TestEvent{}}
 	// Recognize JSON even when flag parsing stops before reaching -json.
-	jsonMode := slices.ContainsFunc(args, func(a string) bool { return a == "-json" || a == "--json" || a == "-json=true" || a == "--json=true" })
+	jsonMode := slices.ContainsFunc(args, func(a string) bool {
+		name, value, set := strings.Cut(a, "=")
+		if name != "-json" && name != "--json" {
+			return false
+		}
+		enabled, _ := strconv.ParseBool(value)
+		return !set || enabled
+	})
 	err := s.execute(ctx, args, stdout, stderr, &jsonMode)
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -89,7 +96,7 @@ func runCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 func (s *runSummary) execute(ctx context.Context, args []string, stdout, stderr io.Writer, jsonMode *bool) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var p planOptions
+	p := planOptions{diagnostics: stderr}
 	o := runner.Options{Stdout: stdout, Stderr: stderr}
 	fs.StringVar(&p.indexPath, "index", "", "read-only index override unless -refresh")
 	refresh := fs.Bool("refresh", false, "authorize refreshing a missing or stale index override")
@@ -325,10 +332,14 @@ func (r runCheckout) index(ctx context.Context, p planOptions, o runner.Options,
 		if !r.matches(idx) {
 			return nil, errors.New("index identity mismatch")
 		}
+		if err := checkRunInventory(idx); err != nil {
+			return nil, err
+		}
 		_, err = indexStaleness(ctx, r.root, idx.BaseCommit, p.baseRef, p.maxStaleCommits)
 		return idx, err
 	}
-	if err := r.checkAssets(ctx); err != nil {
+	names := repoRelFiles(r.root, path)
+	if err := worktree.CheckPlanInputs(ctx, r.root, r.cfg, r.path, names); err != nil {
 		return nil, "fallback", err
 	}
 	idx, err := read()
@@ -341,15 +352,14 @@ func (r runCheckout) index(ctx context.Context, p planOptions, o runner.Options,
 	// In-repository overrides must not overwrite source files. Keep their
 	// coordination file outside the checkout so it cannot become a plan input.
 	lockTarget := path
-	if names := repoRelFiles(r.root, path); len(names) > 0 {
+	if len(names) > 0 {
 		if err := worktree.CheckArtifact(ctx, r.root, names[0]); err != nil {
 			return nil, "fallback", err
 		}
-		private, err := os.UserCacheDir()
+		lockTarget, err = refreshLockTarget(ctx, r.root, names[0])
 		if err != nil {
 			return nil, "fallback", err
 		}
-		lockTarget = filepath.Join(private, "ggstaxx-testimpact", fmt.Sprintf("override-%x", sha256.Sum256([]byte(filepath.Join(r.root, names[0])))))
 	}
 	action := "reused"
 	err = cachelock.WithLockTimeout(ctx, lockTarget, 10*time.Minute, func() error {
@@ -363,7 +373,7 @@ func (r runCheckout) index(ctx context.Context, p planOptions, o runner.Options,
 		}
 		// Resolve embeds and other package inputs in the live tree before
 		// collecting coverage in the isolated checkout.
-		if _, _, err := captureGraph(ctx, r.root, r.mod, r.path, r.rel, p.headRef, p.tags, r.cfg, repoRelFiles(r.root, path)); err != nil {
+		if _, _, err := captureGraph(ctx, o.Stderr, r.root, r.mod, r.path, r.rel, p.headRef, p.tags, r.cfg, names); err != nil {
 			return err
 		}
 		if head, err := resolveRunRef(ctx, "HEAD"); err != nil || head != p.headRef {
@@ -390,10 +400,8 @@ func (r runCheckout) index(ctx context.Context, p planOptions, o runner.Options,
 		if err := buildIndexAt(ctx, opts, []string{"./..."}, dir, mod, r.rel, mod, r.cfg, idx); err != nil {
 			return err
 		}
-		for pkg, tests := range idx.PkgAllTests {
-			if len(tests) == 0 {
-				return fmt.Errorf("index package %s reported no tests, verifying with full execution", pkg)
-			}
+		if err := checkRunInventory(idx); err != nil {
+			return err
 		}
 		if !r.matches(idx) || idx.BaseCommit != p.headRef {
 			return errors.New("isolated checkout identity mismatch")
@@ -413,20 +421,21 @@ func (r runCheckout) index(ctx context.Context, p planOptions, o runner.Options,
 	return idx, action, nil
 }
 
-// An ignored configured asset is invisible both to git status and to a
-// worktree snapshot, even when it is not a Go build input.
-func (r runCheckout) checkAssets(ctx context.Context) error {
-	if len(r.cfg.Deps.Assets) == 0 {
-		return nil
-	}
-	files, err := gitOutput(ctx, r.root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
-	if err != nil {
-		return err
-	}
-	for file := range strings.SplitSeq(files, "\x00") {
-		if _, matched := r.cfg.MatchAssetConsumers(file, r.path, nil); matched {
-			return fmt.Errorf("ignored asset %q", file)
+func checkRunInventory(idx *Index) error {
+	for i, pkg := range idx.Packages {
+		if len(idx.PkgAllTests[strconv.Itoa(i)]) == 0 {
+			return fmt.Errorf("index package %s reported no tests, verifying with full execution", pkg)
 		}
 	}
 	return nil
+}
+
+// cachelock appends .lock. All users of this checkout must agree on its path.
+func refreshLockTarget(ctx context.Context, root, name string) (string, error) {
+	dir, err := gitOutput(ctx, root, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(root, filepath.FromSlash(name))
+	return filepath.Join(dir, "ggstaxx-locks", fmt.Sprintf("%x", sha256.Sum256([]byte(target)))), nil
 }

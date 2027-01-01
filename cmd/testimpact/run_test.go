@@ -243,3 +243,164 @@ func TestRunFailedRefreshPreservesIndex(t *testing.T) {
 		t.Fatalf("%+v %s %v", s, d, err)
 	}
 }
+
+func TestRunTestMainOnly(t *testing.T) {
+	r := runRepo(t, map[string]string{"p_test.go": `package p
+import("os";"slices";"testing")
+func TestMain(m *testing.M){
+ if slices.Contains(os.Args,"-test.list"){os.Exit(0)}
+ m.Run()
+ os.Exit(1)
+}
+`})
+	if err := runIndexCmd(t.Context(), []string{"-out", r.index}); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{nil, {"-index", r.index}} {
+		s, d := runJSON(t, false, args...)
+		if s.EffectiveMode != "full" || s.IndexAction != "fallback" || !strings.Contains(s.FallbackReason, "reported no tests") || len(s.Failures) == 0 {
+			t.Fatalf("%+v %s", s, d)
+		}
+	}
+}
+
+func wrapGoList(t *testing.T, script string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell wrapper")
+	}
+	goPath, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte("#!/bin/sh\nset -eu\n"+script+"\nexec \"$REAL_GO\" \"$@\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_GO", goPath)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestRunDriftAfterDiscovery(t *testing.T) {
+	runRepo(t, nil)
+	// The runner checks linked inputs after its first snapshot and before the second.
+	wrapGoList(t, `if [ "$1 $2 ${3:-}" = "list -test -deps" ]; then
+ mkdir -p late
+ printf 'package late\nimport "testing"\nfunc TestLate(t *testing.T){t.Fail()}\n' > late/late_test.go
+fi`)
+	s, d := runJSON(t, false, "-depth=0", "-verdict-cache")
+	if s.EffectiveMode != "full" || !strings.Contains(s.FallbackReason, "working tree changed") || s.Preflight || s.Passed != 1 || s.Failed != 1 || s.Cached != 0 {
+		t.Fatalf("%+v %s", s, d)
+	}
+}
+
+func TestRunIndexMatchesInput(t *testing.T) {
+	for _, rule := range []string{"files: {global: [state.gz]}", "deps: {assets: [{match: [state.gz], packages: [ex.test/m]}]}"} {
+		t.Run(rule, func(t *testing.T) {
+			runRepo(t, map[string]string{".github/testtools.yaml": "version: 1\n" + rule + "\n"})
+			s, d := runJSON(t, true, "-index", "state.gz", "-refresh")
+			if _, err := os.Stat("state.gz"); !os.IsNotExist(err) || s.EffectiveMode != "full" || s.Passed != 1 || !strings.Contains(s.FallbackReason, "configured input") {
+				t.Fatalf("%+v %v %s", s, err, d)
+			}
+		})
+	}
+}
+
+func TestRunIgnoredDuringCollection(t *testing.T) {
+	for _, rule := range []string{"files: {global: [seed.dat]}", "deps: {assets: [{match: [seed.dat], packages: [ex.test/m]}]}"} {
+		t.Run(rule, func(t *testing.T) {
+			r := runRepo(t, map[string]string{".github/testtools.yaml": "version: 1\n" + rule + "\n", ".gitignore": "seed.dat\n", "p_test.go": `package p
+import("testing";"os")
+func TestSeed(t *testing.T){
+ if testing.CoverMode()!=""{if err:=os.WriteFile(os.Getenv("LIVE_SEED"),nil,0600);err!=nil{t.Fatal(err)};return}
+ if _,err:=os.Stat("seed.dat");err==nil{t.Fail()}
+}
+`})
+			t.Setenv("LIVE_SEED", filepath.Join(r.dir, "seed.dat"))
+			s, d := runJSON(t, false)
+			if s.IndexAction != "refreshed" || s.EffectiveMode != "full" || s.Failed != 1 || !strings.Contains(s.FallbackReason, "seed.dat") {
+				t.Fatalf("%+v %s", s, d)
+			}
+		})
+	}
+}
+
+func TestRunIgnoredGlobal(t *testing.T) {
+	r := runRepo(t, map[string]string{".github/testtools.yaml": "version: 1\nfiles: {global: ['*seed.dat']}\n", ".gitignore": "*seed.dat\n"})
+	for _, name := range []string{"seed.dat", " seed.dat"} {
+		r.write(map[string]string{name: "input"})
+		s, d := runJSON(t, true)
+		if s.IndexAction != "fallback" || s.Passed != 1 || !strings.Contains(s.FallbackReason, `"`+name+`"`) {
+			t.Fatalf("%+v %s", s, d)
+		}
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRunRefreshLock(t *testing.T) {
+	r := runRepo(t, nil)
+	target := func(home string) string {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_CACHE_HOME", home)
+		lock, err := refreshLockTarget(t.Context(), r.git("rev-parse", "--show-toplevel"), "state.gz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lock
+	}
+	a, b := target(t.TempDir()), target(filepath.Join(r.dir, "cache"))
+	if a != b || filepath.Dir(a) != filepath.Join(r.git("rev-parse", "--absolute-git-dir"), "ggstaxx-locks") {
+		t.Fatal(a, b)
+	}
+	s, d := runJSON(t, true, "-index", "state.gz", "-refresh")
+	if _, err := os.Stat(a + ".lock"); err != nil || s.IndexAction != "refreshed" || r.git("status", "--porcelain") != "?? state.gz" {
+		t.Fatalf("%+v %s %v", s, d, err)
+	}
+}
+
+func TestRunFailureNameRedaction(t *testing.T) {
+	runRepo(t, map[string]string{"p_test.go": `package p
+import("os";"testing")
+func TestP(t *testing.T){t.Run(os.Getenv("GOFLAGS"),func(t *testing.T){t.Fail()})}
+`})
+	t.Setenv("GOFLAGS", "-tags=privateTag")
+	s, _ := runJSON(t, false, "-short")
+	data, err := json.Marshal(s)
+	if err != nil || bytes.Contains(data, []byte("privateTag")) || !bytes.Contains(data, []byte("TestP/[REDACTED_GOFLAGS]")) {
+		t.Fatalf("%s %v", data, err)
+	}
+}
+
+func TestRunGoDiagnostics(t *testing.T) {
+	runRepo(t, nil)
+	wrapGoList(t, `if [ "$1" = list ]; then echo "marker $*" >&2; fi`)
+	process, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer process.Close()
+	saved := os.Stderr
+	os.Stderr = process
+	defer func() { os.Stderr = saved }()
+	s, d := runJSON(t, true)
+	if data, err := os.ReadFile(process.Name()); err != nil || len(data) > 0 {
+		t.Fatalf("unexpected process stderr %q: %v", data, err)
+	}
+	for _, marker := range []string{"list -json=ImportPath,Dir", "list -test -json=", "list -deps -test", "list -test -deps"} {
+		if s.EffectiveMode != "impact" || !strings.Contains(d, "marker "+marker) {
+			t.Fatalf("missing %q: %+v %s", marker, s, d)
+		}
+	}
+}
+
+func TestRunJSONParseError(t *testing.T) {
+	for _, flag := range []string{"-json=1", "--json=T", "-json=True", "--json"} {
+		var out, diag bytes.Buffer
+		var s runSummary
+		if err := runCmd(t.Context(), []string{flag, "-unknown"}, &out, &diag); err == nil || json.Unmarshal(out.Bytes(), &s) != nil || s.Error == "" || s.OK {
+			t.Fatalf("%s: %s %s", flag, out.String(), diag.String())
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"os/exec"
 	"path"
@@ -85,11 +86,11 @@ func (m *listedModule) identity() string {
 
 // loadDepGraph lists the dependency closure of ./... (plus extraPkgs) in
 // modDir. root is the checkout root that relDir values are relative to.
-func loadDepGraph(ctx context.Context, root, modDir, tags string, extraPkgs []string) (*depGraph, error) {
-	return listDepGraph(ctx, root, modDir, tags, append([]string{"./..."}, extraPkgs...))
+func loadDepGraph(ctx context.Context, diagnostics io.Writer, root, modDir, tags string, extraPkgs []string) (*depGraph, error) {
+	return listDepGraph(ctx, diagnostics, root, modDir, tags, append([]string{"./..."}, extraPkgs...))
 }
 
-func listDepGraph(ctx context.Context, root, modDir, tags string, packages []string) (*depGraph, error) {
+func listDepGraph(ctx context.Context, diagnostics io.Writer, root, modDir, tags string, packages []string) (*depGraph, error) {
 	args := []string{"list", "-deps", "-test", "-json=ImportPath,Name,Dir,Standard,ForTest,Module,Imports," + worktree.InputFields}
 	if tags != "" {
 		args = append(args, "-tags", tags)
@@ -103,7 +104,7 @@ func listDepGraph(ctx context.Context, root, modDir, tags string, packages []str
 		countList(ctx)
 		cmd := exec.CommandContext(ctx, "go", append(args, batch...)...)
 		cmd.Dir = modDir
-		out, err := indexfmt.GoOutput(cmd)
+		out, err := indexfmt.GoOutputTo(cmd, diagnostics)
 		if err != nil {
 			return nil, fmt.Errorf("go list -deps: %w", err)
 		}

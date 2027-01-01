@@ -688,7 +688,7 @@ func TestSettledSummary(t *testing.T) {
 		{Package: "b", Status: "panic"},
 		{Package: "a", Status: "build_fail"},
 	}}
-	r.summarizeEvents()
+	r.summarizeEvents("")
 	if r.Passed != 1 || r.Skipped != 1 || r.Flaky != 1 || r.Failed != 2 || len(r.Failures) != 7 || r.Failures[0].Package != "a" || strings.Contains(fmt.Sprint(r.Failures), "secret") {
 		t.Fatalf("%+v", r)
 	}

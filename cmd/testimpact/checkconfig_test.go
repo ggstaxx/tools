@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -105,7 +106,7 @@ import("testing";"ex.test/m/p";"ex.test/m/dep")
 func TestHit(t *testing.T){if p.Hit(){_=dep.F()}}`,
 	})
 	const pkg = "ex.test/m/p"
-	g, err := loadDepGraph(t.Context(), r.dir, r.dir, "", nil)
+	g, err := loadDepGraph(t.Context(), io.Discard, r.dir, r.dir, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

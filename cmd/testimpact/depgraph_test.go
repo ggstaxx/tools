@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,7 +25,7 @@ func TestDepGraphBatches(t *testing.T) {
 		}
 	}
 	root := t.TempDir()
-	g, err := listDepGraph(t.Context(), root, root, "", nil)
+	g, err := listDepGraph(t.Context(), io.Discard, root, root, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +53,7 @@ func TestVariantSnapshotAndPartialCoverage(t *testing.T) {
 		"q/q.go":           "package q\nimport \"ex.test/m\"\nfunc Q()int{return p.F()}\n",
 		"p_test.go":        "package p_test\nimport (\"testing\"; \"ex.test/m/q\")\nfunc TestQ(t *testing.T){if q.Q()!=1{t.Fail()}}\n",
 	}, ".")
-	g, err := listDepGraph(t.Context(), r.dir, r.dir, "", []string{pkg})
+	g, err := listDepGraph(t.Context(), io.Discard, r.dir, r.dir, "", []string{pkg})
 	if err != nil {
 		t.Fatal(err)
 	}

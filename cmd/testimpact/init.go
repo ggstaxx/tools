@@ -64,7 +64,7 @@ func initConfig(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		return err
 	}
 	cfg := config.Default()
-	graph, err := loadPkgGraph(ctx, dir, mod, rel, *tags, cfg)
+	graph, err := loadPkgGraph(ctx, diagnostics, dir, mod, rel, *tags, cfg)
 	if err != nil {
 		return err
 	}

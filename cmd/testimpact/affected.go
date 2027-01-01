@@ -62,7 +62,7 @@ func localAffected(ctx context.Context, idx *Index, file string, queries []strin
 	} else if ident != idx.BuildIdentity {
 		warning = "reverse dependency graph omitted: build identity mismatch between local checkout and index"
 	} else {
-		graph, err = loadDepGraph(ctx, root, mod, idx.BuildIdentity.BuildTags, nil)
+		graph, err = loadDepGraph(ctx, os.Stderr, root, mod, idx.BuildIdentity.BuildTags, nil)
 		if err != nil {
 			warning = "reverse dependency graph unavailable"
 		}

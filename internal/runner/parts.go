@@ -311,8 +311,8 @@ func (p *pkg) spotOnly(names []string) bool {
 }
 
 func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single bool) []part {
-	// A build failure or deleted last test can leave just TestMain to recheck.
-	if len(p.tests) == 0 && !p.filtered && len(p.previous) > 0 {
+	// Even a package with no listed tests can fail in TestMain.
+	if len(p.tests) == 0 && !p.filtered {
 		return []part{{pkg: p, allTests: true, priority: 2}}
 	}
 	_, all := p.previous["*"]

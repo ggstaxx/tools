@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
@@ -52,6 +53,33 @@ func buildInput(name string) bool {
 // CheckIgnored rejects build inputs git add and ordinary status omit.
 // Scan individual files, including those below ignored directories.
 func CheckIgnored(ctx context.Context, root string, inputs ...string) error {
+	return checkIgnored(ctx, root, nil, inputs)
+}
+
+// CheckOutputs rejects tool artifacts that would hide configured dependencies.
+func CheckOutputs(cfg *config.Config, modPath string, outputs []string) error {
+	for _, name := range outputs {
+		if configuredInput(cfg, modPath, name) {
+			return fmt.Errorf("tool output %q matches a configured input", name)
+		}
+	}
+	return nil
+}
+
+func configuredInput(cfg *config.Config, modPath, name string) bool {
+	_, matched := cfg.MatchAssetConsumers(name, modPath, nil)
+	return matched || cfg.IsGlobalInvalidationFile(name)
+}
+
+// CheckPlanInputs includes dependencies invisible to both git and go list.
+func CheckPlanInputs(ctx context.Context, root string, cfg *config.Config, modPath string, outputs []string, inputs ...string) error {
+	if err := CheckOutputs(cfg, modPath, outputs); err != nil {
+		return err
+	}
+	return checkIgnored(ctx, root, func(name string) bool { return configuredInput(cfg, modPath, name) }, inputs)
+}
+
+func checkIgnored(ctx context.Context, root string, configured func(string) bool, inputs []string) error {
 	resolved := make(map[string]bool, len(inputs))
 	for _, file := range inputs {
 		resolved[file] = true
@@ -65,6 +93,12 @@ func CheckIgnored(ctx context.Context, root string, inputs ...string) error {
 	var cache string
 	cacheChecked := false
 	for name := range strings.SplitSeq(string(data), "\x00") {
+		if name == "" {
+			continue
+		}
+		if configured != nil && configured(name) {
+			return fmt.Errorf("ignored configured input %q", name)
+		}
 		if !resolved[name] {
 			if !buildInput(name) {
 				continue

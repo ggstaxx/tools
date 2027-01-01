@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -38,6 +39,8 @@ func countList(ctx context.Context) {
 
 // treeView is a revision backed by either a checkout or prefetched blobs.
 type treeView struct {
+	diagnostics io.Writer
+
 	typed    varInitCache
 	native   map[string]bool // repository-relative directories with native files
 	counts   *comparisonCounts
@@ -274,7 +277,7 @@ func (v *treeView) show(ctx context.Context, repoRel string) ([]byte, error) {
 // depGraph loads the full dependency graph on first use.
 func (v *treeView) depGraph(ctx context.Context) (*depGraph, error) {
 	if v.deps == nil && v.depsErr == nil {
-		v.deps, v.depsErr = loadDepGraph(ctx, v.root, v.modDir, v.tags, v.binaries)
+		v.deps, v.depsErr = loadDepGraph(ctx, v.diagnostics, v.root, v.modDir, v.tags, v.binaries)
 	}
 	return v.deps, v.depsErr
 }
@@ -292,6 +295,7 @@ type comparison struct {
 }
 
 type comparisonOptions struct {
+	diagnostics     io.Writer
 	outputs         []string
 	counts          *comparisonCounts
 	baseGraph       *indexfmt.GraphSnapshot
@@ -324,7 +328,8 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 	}()
 	view := func(rev, dir string) *treeView {
 		return &treeView{
-			modRel: o.modRel, rev: rev, root: dir, repoRoot: o.repoRoot, gitEnv: o.gitEnv,
+			diagnostics: o.diagnostics,
+			modRel:      o.modRel, rev: rev, root: dir, repoRoot: o.repoRoot, gitEnv: o.gitEnv,
 			modDir: joinModDir(dir, o.modRel), tags: o.tags,
 		}
 	}
@@ -355,7 +360,7 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 		return nil, err
 	}
 	live := func(ctx context.Context, v *treeView) (*pkgGraph, error) {
-		pg, err := listPkgGraph(ctx, v.root, v.modDir, o.modPath, o.modRel, o.tags, v.binaries)
+		pg, err := listPkgGraph(ctx, v.diagnostics, v.root, v.modDir, o.modPath, o.modRel, o.tags, v.binaries)
 		if err != nil {
 			return nil, err
 		}

@@ -202,6 +202,7 @@ func (o *Options) writers() {
 
 // Run executes the requested packages. Report renders the final summary separately.
 func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
+	original := o
 	o.writers()
 	o.HasPlan = o.HasPlan || o.Plan != nil || o.PlanLoadErr != nil
 
@@ -335,6 +336,17 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	manifest.Incompatible = o.Short || o.Race || o.identity.HasUnsafeGoFlags() || manifest.BuildIdentityDigest == ""
 	if plan != nil && (plan.Mode == "shadow" || plan.Selective()) {
 		digest, reason := o.checkoutIdentity(ctx, repoRoot, plan)
+		if reason != "" && plan.Selective() {
+			// Discovery predates the second snapshot. Start over so newly added
+			// packages and changed configuration participate in the full run.
+			fmt.Fprintf(o.Stderr, "testfast: cannot use plan %s (%s); failing open to full run\n", o.PlanPath, reason)
+			original.Plan, original.HasPlan, original.PlanPath = nil, false, ""
+			original.NoCache = true
+			original.Verdicts = VerdictOptions{Explicit: true}
+			result, err := Run(ctx, original, patterns)
+			result.FallbackReason = reason
+			return result, err
+		}
 		manifest.CheckoutDigest = digest
 		manifest.Incompatible = manifest.Incompatible || reason != "" || manifest.BuildIdentityDigest != plan.BuildIdentityDigest
 	} else if head, err := o.command(ctx, "git", "rev-parse", "HEAD").Output(); err == nil {
@@ -732,7 +744,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 		stats.Selected += len(p.tests) - len(p.spotSet)
 		stats.Spot += len(p.spotSet)
 	}
-	stats.summarizeEvents()
+	stats.summarizeEvents(o.goFlags())
 	return stats, runErr
 }
 
@@ -824,7 +836,7 @@ func (o Options) checkPlanInputs(ctx context.Context, root, modRoot, modPath str
 	for _, batch := range indexfmt.GoListBatches(packages) {
 		cmd := o.command(ctx, "go", append(args, batch...)...)
 		cmd.Dir = modRoot
-		out, err := indexfmt.GoOutput(cmd)
+		out, err := indexfmt.GoOutputTo(cmd, o.Stderr)
 		if err != nil {
 			return err
 		}
@@ -849,7 +861,7 @@ func (o Options) checkPlanInputs(ctx context.Context, root, modRoot, modPath str
 			}
 		}
 	}
-	return worktree.CheckIgnored(ctx, root, files...)
+	return worktree.CheckPlanInputs(ctx, root, cfg, modPath, outputs, files...)
 }
 
 func (o Options) checkoutIdentity(ctx context.Context, repoRoot string, plan *planfmt.Plan) (digest, reason string) {
@@ -1069,7 +1081,8 @@ func appendSummary(path string, o Options, s RunResult) error {
 
 // summarizeEvents counts each settled parent once, even under -count or retry.
 // Package diagnostics belong in failures but do not represent additional tests.
-func (r *RunResult) summarizeEvents() {
+func (r *RunResult) summarizeEvents(flags string) {
+	redact := func(s string) string { return indexfmt.RedactGoFlagsWithValue(s, flags) }
 	type key struct{ pkg, test string }
 	const (
 		cached = iota
@@ -1098,7 +1111,7 @@ func (r *RunResult) summarizeEvents() {
 		}
 		if result == failed {
 			// Do not expose subprocess output, environment or command line arguments.
-			r.Failures = append(r.Failures, planfmt.TestEvent{Package: e.Package, Test: e.Test, Status: e.Status, Contradiction: e.Contradiction, VerdictContradiction: e.VerdictContradiction})
+			r.Failures = append(r.Failures, planfmt.TestEvent{Package: redact(e.Package), Test: redact(e.Test), Status: redact(e.Status), Contradiction: e.Contradiction, VerdictContradiction: e.VerdictContradiction})
 		}
 		if e.Test != "" && e.Test == e.Parent {
 			settled[k] = max(settled[k], result)

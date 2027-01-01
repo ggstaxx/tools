@@ -154,7 +154,8 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 	dirtyPkgs := make(map[string]struct{})
 	if prev.BaseCommit != headCommit {
 		c, err := openComparison(ctx, comparisonOptions{
-			cfg: cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
+			diagnostics: o.diagnostics,
+			cfg:         cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
 			counts: o.counts, noBaseGraph: o.noBaseGraph, baseGraph: prev.BaseGraph, baseRev: prev.BaseCommit, headRev: headCommit, headInPlace: true,
 		})
 		if err != nil {
@@ -278,7 +279,7 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 	}
 	cfgDigest := cfg.IndexDigest(modPath)
 
-	pkgs, err := listPackagesWithTests(ctx, listDir, o.tags, patterns)
+	pkgs, err := listPackagesWithTests(ctx, o.diagnostics, listDir, o.tags, patterns)
 	if err != nil {
 		return err
 	}
@@ -287,7 +288,7 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 	if err := screenLineDirectives(modRoot); err != nil {
 		return err
 	}
-	snapshot, mutable, err := captureGraph(ctx, repoRoot, modRoot, modPath, modRel, baseCommit, o.tags, cfg, repoRelFiles(repoRoot, o.outPath, o.prevPath))
+	snapshot, mutable, err := captureGraph(ctx, o.diagnostics, repoRoot, modRoot, modPath, modRel, baseCommit, o.tags, cfg, repoRelFiles(repoRoot, o.outPath, o.prevPath))
 	if err != nil {
 		return err
 	}
@@ -378,7 +379,7 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 		for _, bp := range toBuild {
 			names = append(names, bp.info.ImportPath)
 		}
-		graph, err := listDepGraph(ctx, repoRoot, modRoot, o.tags, names)
+		graph, err := listDepGraph(ctx, o.diagnostics, repoRoot, modRoot, o.tags, names)
 		if err != nil {
 			return err
 		}
@@ -393,7 +394,9 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 		if store != nil {
 			snap, err := verdict.SnapshotModuleFiles(ctx, modRoot, bp.linkedMain, o.tags)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "testimpact index: cannot snapshot %s: %v\n", bp.info.ImportPath, err)
+				buildMu.Lock()
+				fmt.Fprintf(o.diagnostics, "testimpact index: cannot snapshot %s: %v\n", bp.info.ImportPath, err)
+				buildMu.Unlock()
 			}
 			bp.preSnap = snap
 		}
@@ -506,7 +509,7 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 		return fmt.Errorf("HEAD changed while indexing")
 	}
 	if store != nil {
-		if err := recordFreshTraces(ctx, store, modRoot, cfg, idx, jobs, o.tags); err != nil {
+		if err := recordFreshTraces(ctx, o.diagnostics, store, modRoot, cfg, idx, jobs, o.tags); err != nil {
 			return err
 		}
 	}
@@ -806,7 +809,7 @@ func coverDirContents(dir string) (hasMeta, hasCounters bool, err error) {
 	return hasMeta, hasCounters, nil
 }
 
-func listPackagesWithTests(ctx context.Context, dir, tags string, patterns []string) ([]listedPkg, error) {
+func listPackagesWithTests(ctx context.Context, diagnostics io.Writer, dir, tags string, patterns []string) ([]listedPkg, error) {
 	args := []string{"list", "-json=ImportPath,Dir,TestGoFiles,XTestGoFiles"}
 	if tags != "" {
 		args = append(args, "-tags", tags)
@@ -816,7 +819,7 @@ func listPackagesWithTests(ctx context.Context, dir, tags string, patterns []str
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	out, err := indexfmt.GoOutput(cmd)
+	out, err := indexfmt.GoOutputTo(cmd, diagnostics)
 	if err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
 	}
@@ -958,7 +961,7 @@ func analyzeIndexTo(ctx context.Context, idx *Index, cfg *config.Config, root, m
 		return nil
 	}
 	pkgs := slices.Sorted(maps.Keys(groups))
-	graph, err := listDepGraph(ctx, root, modDir, tags, pkgs)
+	graph, err := listDepGraph(ctx, diagnostics, root, modDir, tags, pkgs)
 	if err != nil {
 		return err
 	}
@@ -994,7 +997,7 @@ func tierSummary(cohorts []Cohort) string {
 
 // Only jobs that actually ran under coverage have a pre-build snapshot.
 // Reused cohorts in idx are deliberately unreachable from this loop.
-func recordFreshTraces(ctx context.Context, store *verdict.Store, root string, cfg *config.Config, idx *Index, jobs []cohortJob, tags string) error {
+func recordFreshTraces(ctx context.Context, diagnostics io.Writer, store *verdict.Store, root string, cfg *config.Config, idx *Index, jobs []cohortJob, tags string) error {
 	hits := make([][]string, len(idx.Cohorts))
 	for sym, ids := range idx.Symbols {
 		for _, id := range ids {
@@ -1014,7 +1017,7 @@ func recordFreshTraces(ctx context.Context, store *verdict.Store, root string, c
 			post, err := verdict.SnapshotModuleFiles(ctx, root, bp.linkedMain, tags)
 			stable[bp] = err == nil && post == bp.preSnap
 			if !stable[bp] {
-				fmt.Fprintf(os.Stderr, "testimpact index: skipping traces for %s (unstable or unreadable inputs)\n", pkg)
+				fmt.Fprintf(diagnostics, "testimpact index: skipping traces for %s (unstable or unreadable inputs)\n", pkg)
 			}
 		}
 		if !stable[bp] {
@@ -1032,7 +1035,7 @@ func recordFreshTraces(ctx context.Context, store *verdict.Store, root string, c
 			CapabilityRulesVersion: idx.CapabilityRulesVersion,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "testimpact index: skipping trace for %s: %v\n", pkg, err)
+			fmt.Fprintf(diagnostics, "testimpact index: skipping trace for %s: %v\n", pkg, err)
 			continue
 		}
 		trace := verdict.Trace{
@@ -1056,7 +1059,7 @@ func recordFreshTraces(ctx context.Context, store *verdict.Store, root string, c
 
 // captureGraph is independent of the shard's target patterns and any reuse.
 // Run it inside the clean-checkout window, before trusting previous hits.
-func captureGraph(ctx context.Context, root, modDir, modPath, modRel, rev, tags string, cfg *config.Config, outputs []string) (*indexfmt.GraphSnapshot, bool, error) {
+func captureGraph(ctx context.Context, diagnostics io.Writer, root, modDir, modPath, modRel, rev, tags string, cfg *config.Config, outputs []string) (*indexfmt.GraphSnapshot, bool, error) {
 	v := &treeView{repoRoot: root, rev: rev, modRel: modRel}
 	if err := v.inspectTree(ctx, modPath, cfg, nil); err != nil {
 		if errors.Is(err, errAmbiguousBinary) {
@@ -1064,11 +1067,11 @@ func captureGraph(ctx context.Context, root, modDir, modPath, modRel, rev, tags 
 		}
 		return nil, false, err
 	}
-	pg, err := listPkgGraph(ctx, root, modDir, modPath, modRel, tags, v.binaries)
+	pg, err := listPkgGraph(ctx, diagnostics, root, modDir, modPath, modRel, tags, v.binaries)
 	if err != nil {
 		return nil, false, err
 	}
-	dg, err := loadDepGraph(ctx, root, modDir, tags, v.binaries)
+	dg, err := loadDepGraph(ctx, diagnostics, root, modDir, tags, v.binaries)
 	if err != nil {
 		return nil, false, err
 	}

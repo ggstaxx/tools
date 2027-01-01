@@ -88,6 +88,8 @@ func validateShadowRun(plan *planfmt.Plan, events []planfmt.TestEvent, m *planfm
 		return fmt.Errorf("build identity mismatch")
 	case m.PlanMode != plan.Mode:
 		return fmt.Errorf("plan mode mismatch")
+	case m.Preflight || len(m.OmittedPackages) > 0:
+		return fmt.Errorf("preflight or omitted packages")
 	case !m.Completed:
 		return fmt.Errorf("run did not complete")
 	case m.Filtered:

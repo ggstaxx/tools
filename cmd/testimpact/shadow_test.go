@@ -16,7 +16,7 @@ func TestShadowIncomplete(t *testing.T) {
 	if err := planfmt.WritePlan(path, p); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"wrong mode", "zero count", "checkout", "identity", "incompatible", "empty inventory", "empty", "truncated", "malformed", "zero events", "wrong plan", "filtered", "canceled", "cached", "missing package", "missing test", "subtest only", "repeat", "valid", "build_fail", "panic", "timeout", "no_event"} {
+	for _, name := range []string{"preflight", "omitted", "wrong mode", "zero count", "checkout", "identity", "incompatible", "empty inventory", "empty", "truncated", "malformed", "zero events", "wrong plan", "filtered", "canceled", "cached", "missing package", "missing test", "subtest only", "repeat", "valid", "build_fail", "panic", "timeout", "no_event"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			log, summary := filepath.Join(dir, "events"), filepath.Join(dir, "summary")
@@ -30,6 +30,10 @@ func TestShadowIncomplete(t *testing.T) {
 				err = os.WriteFile(log, []byte(data[name]), 0600)
 			default:
 				switch name {
+				case "preflight":
+					m.Preflight = true
+				case "omitted":
+					m.OmittedPackages = []string{"q"}
 				case "wrong mode":
 					m.PlanMode = ""
 				case "zero count":

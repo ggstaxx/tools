@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -26,6 +27,7 @@ import (
 const defaultMaxStaleCommits = 20
 
 type planOptions struct {
+	diagnostics             io.Writer
 	pinned                  *Index
 	result                  *planfmt.Plan
 	counts                  *comparisonCounts
@@ -93,6 +95,9 @@ func runPlanCmd(ctx context.Context, args []string) error {
 }
 
 func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
+	if o.diagnostics == nil {
+		o.diagnostics = os.Stderr
+	}
 	// Reject invalid flags before any operational fallback can mask them.
 	if _, _, err := o.resolveMode(0, false); err != nil {
 		return err
@@ -167,7 +172,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	}
 	plan.Mode = mode
 	plan.ConfigDigest = cfg.PlanDigest(modPath)
-	targets, err = listTargets(ctx, listDir, o.tags, patterns)
+	targets, err = listTargets(ctx, o.diagnostics, listDir, o.tags, patterns)
 	if err != nil {
 		return fallback(err.Error())
 	}
@@ -237,10 +242,14 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	}
 	// Changes are judged from the commit the index describes.
 	copts := comparisonOptions{
-		outputs: repoRelFiles(repoRoot, o.outPath, o.indexPath, o.summaryPath),
-		cfg:     cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
+		diagnostics: o.diagnostics,
+		outputs:     repoRelFiles(repoRoot, o.outPath, o.indexPath, o.summaryPath),
+		cfg:         cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
 		counts: o.counts, noBaseGraph: o.noBaseGraph, baseGraph: idx.BaseGraph, baseRev: idx.BaseCommit, headRev: headSHA,
 		headInPlace: headSHA == currentSHA && (o.worktree || requireCleanCheckout(ctx, repoRoot) == nil),
+	}
+	if err := worktree.CheckOutputs(cfg, modPath, copts.outputs); err != nil {
+		return fallback(err.Error())
 	}
 	if staleCommits == 0 {
 		copts.baseDir = o.baseDir
@@ -270,7 +279,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 				headListDir = filepath.Join(c.head.modDir, rel)
 			}
 		}
-		if targets, err = listTargets(ctx, headListDir, o.tags, patterns); err != nil {
+		if targets, err = listTargets(ctx, o.diagnostics, headListDir, o.tags, patterns); err != nil {
 			return fallback(fmt.Sprintf("list packages at head: %v", err))
 		}
 	}
@@ -305,8 +314,8 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	return nil
 }
 
-func listTargets(ctx context.Context, dir, tags string, patterns []string) (map[string]listedPkg, error) {
-	pkgs, err := listPackagesWithTests(ctx, dir, tags, patterns)
+func listTargets(ctx context.Context, diagnostics io.Writer, dir, tags string, patterns []string) (map[string]listedPkg, error) {
+	pkgs, err := listPackagesWithTests(ctx, diagnostics, dir, tags, patterns)
 	if err != nil {
 		return nil, err
 	}

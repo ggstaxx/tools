@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"reflect"
@@ -151,11 +152,16 @@ func RedactGoFlagsWithValue(s, flags string) string {
 // GoOutput keeps stdout machine-readable and sanitizes stderr before
 // forwarding it. Buffer diagnostics so flags split across writes stay hidden.
 func GoOutput(cmd *exec.Cmd) ([]byte, error) {
+	return GoOutputTo(cmd, os.Stderr)
+}
+
+// GoOutputTo sends sanitized diagnostics to stderr.
+func GoOutputTo(cmd *exec.Cmd, stderr io.Writer) ([]byte, error) {
 	var diagnostics bytes.Buffer
 	cmd.Stderr = &diagnostics
 	out, err := cmd.Output()
 	if diagnostics.Len() > 0 {
-		fmt.Fprint(os.Stderr, RedactGoFlags(diagnostics.String()))
+		fmt.Fprint(stderr, RedactGoFlags(diagnostics.String()))
 	}
 	return out, err
 }

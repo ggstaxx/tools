@@ -11,6 +11,7 @@ import (
 	"go/printer"
 	"go/token"
 	"go/types"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -776,7 +777,7 @@ type pkgGraph struct {
 	embedOwner map[string]map[string]struct{}
 }
 
-func loadPkgGraph(ctx context.Context, modDir, modPath, modRel, tags string, cfg *config.Config) (*pkgGraph, error) {
+func loadPkgGraph(ctx context.Context, diagnostics io.Writer, modDir, modPath, modRel, tags string, cfg *config.Config) (*pkgGraph, error) {
 	root := modDir
 	for _, part := range strings.Split(modRel, "/") {
 		if part != "" && part != "." {
@@ -795,10 +796,10 @@ func loadPkgGraph(ctx context.Context, modDir, modPath, modRel, tags string, cfg
 			bins = append(bins, bin)
 		}
 	}
-	return listPkgGraph(ctx, root, modDir, modPath, modRel, tags, bins)
+	return listPkgGraph(ctx, diagnostics, root, modDir, modPath, modRel, tags, bins)
 }
 
-func listPkgGraph(ctx context.Context, root, modDir, modPath, modRel, tags string, bins []string) (*pkgGraph, error) {
+func listPkgGraph(ctx context.Context, diagnostics io.Writer, root, modDir, modPath, modRel, tags string, bins []string) (*pkgGraph, error) {
 	root, err := worktree.CheckoutRoot(root)
 	if err != nil {
 		return nil, err
@@ -812,7 +813,7 @@ func listPkgGraph(ctx context.Context, root, modDir, modPath, modRel, tags strin
 		countList(ctx)
 		cmd := exec.CommandContext(ctx, "go", append(args, batch...)...)
 		cmd.Dir = modDir
-		out, err := indexfmt.GoOutput(cmd)
+		out, err := indexfmt.GoOutputTo(cmd, diagnostics)
 		if err != nil {
 			return nil, fmt.Errorf("go list -test package graph: %w", err)
 		}

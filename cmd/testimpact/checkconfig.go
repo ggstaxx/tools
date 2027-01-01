@@ -50,7 +50,7 @@ func checkConfigWithWriters(ctx context.Context, args []string, out, diagnostics
 	if err != nil {
 		return err
 	}
-	graph, err := loadPkgGraph(ctx, modRoot, modPath, modRel, *tags, cfg)
+	graph, err := loadPkgGraph(ctx, diagnostics, modRoot, modPath, modRel, *tags, cfg)
 	if err != nil {
 		return err
 	}
