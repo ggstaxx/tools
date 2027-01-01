@@ -33,6 +33,9 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 	}
 	began := time.Now()
 	times, events, out, err := p.exec(ctx, o)
+	if errors.Is(err, context.Canceled) {
+		return observations{}, nil, "", nil, err
+	}
 	if p.match != nil {
 		if verdictErr := p.match.finish(ctx, events, time.Since(began), err); verdictErr != nil {
 			err = errors.Join(err, verdictErr)
@@ -271,6 +274,17 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 		args = append(args, "-test.short")
 	}
 	cmd := exec.CommandContext(ctx, p.bin, args...)
+	// Only discard a process actually stopped by the supervisor. The context
+	// can also be canceled after a genuine failure has already exited.
+	killed := false
+	if p.match != nil && cmd.Cancel != nil {
+		kill := cmd.Cancel
+		cmd.Cancel = func() error {
+			err := kill()
+			killed = err == nil
+			return err
+		}
+	}
 	cmd.Dir = p.Dir
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -292,7 +306,15 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 		}
 	}
 	times, events := planfmt.ParseTestOutput(p.ImportPath, outStr, wall, err)
-	events, err = p.checkAttempt(events, o.count, err)
+	if killed {
+		// Keep explicit failures reported before the kill, never inferred ones.
+		events = slices.DeleteFunc(events, func(e planfmt.TestEvent) bool { return e.Unfinished || e.Status == "no_event" })
+		if !slices.ContainsFunc(events, failedEvent) {
+			return nil, nil, "", context.Canceled
+		}
+	} else {
+		events, err = p.checkAttempt(events, o.count, err)
+	}
 	for i := range events {
 		events[i].Detail = indexfmt.RedactGoFlags(events[i].Detail)
 		events[i].Output = indexfmt.RedactGoFlags(events[i].Output)

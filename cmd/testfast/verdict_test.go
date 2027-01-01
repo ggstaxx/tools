@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
@@ -112,6 +115,13 @@ func TestVerdictCLI(t *testing.T) {
 		}
 		check(runCLI(true, false, append(trust, lane)...), "0 recorded passes")
 	}
+	// A real invocation may pass or time out depending on scheduling.
+	shortRun := exec.CommandContext(t.Context(), fast, "-cache", cache, "-verdict-cache", "-verdict-check=trust", "-timeout=1ms")
+	shortOut, shortErr := shortRun.CombinedOutput()
+	if shortErr != nil && !strings.Contains(string(shortOut), "test timed out") {
+		t.Fatalf("short timeout: %v %s", shortErr, shortOut)
+	}
+	check(string(shortOut), "0 cohort hits, 0 cached tests, 0 recorded passes")
 	runCLI(true, true, "-verdict-cache", "-verdict-check=spot", "-verdict-spot-percent=0")
 	runCLI(true, false, "-verdict-cache", "-verdict-check=spot", "-verdict-spot-percent=100")
 	writeFiles(t, tmp, map[string]string{"cfg": "tests: {verdict_cache: true}\ndeps: {assets: [{match: [file], packages: ['.']}]}\n"})
@@ -157,13 +167,26 @@ func TestVerdictCLI(t *testing.T) {
 	if err := verdict.SavePortable(path("bad"), "", []verdict.PassRow{broken}); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"shadow", "disabled", "env"} {
+	for _, mode := range []string{"shadow", "disabled", "env", "corrupt", "corruptTrust"} {
 		root := path(mode)
 		args := []string{"-verdicts-in", path("bad"), "-verdict-dir", root, "-retry=1", "-gha-annotations", "-junit", path("xml"), "-summary", path("summary")}
 		if mode != "shadow" {
 			args = append(args, "-verdict-cache", "-verdict-check=trust")
 		}
-		if mode == "disabled" {
+		if strings.HasPrefix(mode, "corrupt") {
+			local := verdict.Store{Root: root, Mode: verdict.ModeReadWrite}
+			if err := local.RecordTrace(t.Context(), broken.Trace()); err != nil {
+				t.Fatal(err)
+			}
+			paths, err := filepath.Glob(filepath.Join(root, "traces", "*", "*.json"))
+			if err != nil || len(paths) != 1 {
+				t.Fatalf("catalog: %v %v", paths, err)
+			}
+			if err := os.WriteFile(paths[0], []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if mode == "disabled" || mode == "corrupt" {
 			args = append(args, "-no-verdict-cache")
 		}
 		if mode == "env" {
@@ -226,5 +249,87 @@ func TestVerdictPartition(t *testing.T) {
 	rest := p.scheduleNames(remaining, nil, newTest, true, "")
 	if len(rest) != 1 || rest[0].allTests || !slices.Equal(rest[0].tests, remaining) {
 		t.Fatalf("incorrect residual selection: %+v", rest)
+	}
+}
+
+func TestVerdictCoverageFlags(t *testing.T) {
+	for _, flags := range []string{"-coverpkg=fmt", "-cover", "-covermode=count", "-coverprofile=out", "--cover=true"} {
+		t.Setenv("GOFLAGS", flags)
+		if uninstrumentedBuild(t.Context(), ".") {
+			t.Errorf("allowed %s", flags)
+		}
+	}
+	t.Setenv("GOFLAGS", "-trimpath")
+	if !uninstrumentedBuild(t.Context(), ".") {
+		t.Fatal("rejected ordinary build")
+	}
+}
+
+func TestVerdictFailFastCancellation(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module ex.test/cancel\n\ngo 1.25\n",
+		"cancel_test.go": `package cancel
+import ("os";"testing";"time")
+func TestA(t *testing.T){if os.Getenv("FAIL_A")=="1"{t.Fail()}}
+func TestB(t *testing.T){
+ if err:=os.WriteFile("ready",nil,0600);err!=nil{t.Fatal(err)}
+ time.Sleep(time.Minute)
+}`,
+	})
+	bin := filepath.Join(dir, "cancel.exe")
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-c", "-o", bin, ".")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, out)
+	}
+	digest, err := verdict.HashBinary(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fail := range []string{"0", "1"} {
+		t.Run("failA="+fail, func(t *testing.T) {
+			t.Setenv("FAIL_A", fail)
+			run := &verdictRun{store: verdict.Store{Root: t.TempDir(), Mode: verdict.ModeReadWrite}}
+			row := verdict.PassRow{
+				Package: "ex.test/cancel", Tests: []string{"TestA", "TestB"},
+				CoveredSymbols: []string{"cancel_test.go::TestA"},
+				BinaryDigest:   digest, ConeDigest: digest, ConfigDigest: digest, BuildIdentityDigest: digest,
+				ExecFlags: verdict.ExecFlags{Count: 1, TimeoutMs: verdict.DefaultTestTimeout.Milliseconds()},
+				Origin:    "executed", RecordedAt: time.Now().Format(time.RFC3339Nano),
+			}
+			row.Key = verdict.ComputeVerdictKey(row.Trace(), digest)
+			if err := run.store.WritePass(t.Context(), row); err != nil {
+				t.Fatal(err)
+			}
+			m := &verdictMatch{run: run, trace: row.Trace(), binary: digest}
+			p := part{pkg: &pkg{Dir: dir, bin: bin, ImportPath: row.Package}, tests: row.Tests, match: m}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			go func() {
+				for ctx.Err() == nil {
+					if os.Remove(filepath.Join(dir, "ready")) == nil {
+						cancel()
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}()
+			_, events, _, _, err := executePartWithRetry(ctx, p, options{count: 1, jobs: 1, timeout: verdict.DefaultTestTimeout, failFast: true})
+			if ctx.Err() != context.Canceled || !m.probe.Hit || !m.probe.Verify || m.pass != nil {
+				t.Fatalf("expected interrupted verification: %v %+v", err, m.probe)
+			}
+			_, revoked, lookupErr := run.store.Lookup(t.Context(), row.Key, digest)
+			if lookupErr != nil || revoked != (fail == "1") {
+				t.Fatalf("revoked=%v err=%v", revoked, lookupErr)
+			}
+			if fail == "0" {
+				if len(events) != 0 || !errors.Is(err, context.Canceled) {
+					t.Fatalf("reported cancellation: %v %+v", err, events)
+				}
+			} else if len(events) != 1 || events[0].Test != "TestA" || !events[0].VerdictContradiction {
+				t.Fatalf("lost genuine failure: %+v", events)
+			}
+		})
 	}
 }

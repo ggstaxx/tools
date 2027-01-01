@@ -60,7 +60,13 @@ deps:
 	if got := audit(false, "-strict"); !strings.Contains(got, "advisory exec") || strings.Contains(got, "high-confidence") {
 		t.Fatal(got)
 	}
-	for _, rules := range []string{partial + "  binaries: {cmd/helper: [pkg/p]}\n", "tests: {always_all: [pkg/p], no_split: [pkg/p]}\n"} {
+	r.write(map[string]string{"pkg/p/extra_test.go": `package p_test
+import ("testing"; "os")
+func TestOther(t *testing.T){ _,_=os.ReadFile("../../fixtures/input") }`})
+	if got := audit(true, "-strict"); !strings.Contains(got, "os.ReadFile fixtures/input") || strings.Contains(got, "os.ReadFile docs/file") {
+		t.Fatal(got)
+	}
+	for _, rules := range []string{strings.Replace(partial, "docs/**", "docs/**\", \"fixtures/**", 1) + "  binaries: {cmd/helper: [pkg/p]}\n", "tests: {always_all: [pkg/p], no_split: [pkg/p]}\n"} {
 		r.write(map[string]string{cfg: rules})
 		if got := audit(false, "-strict"); strings.Contains(got, "advisory") || strings.Contains(got, "high-confidence") {
 			t.Fatal(got)

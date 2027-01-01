@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/ggstaxx/tools/internal/capability"
@@ -86,7 +87,8 @@ func auditConfig(ctx context.Context, out io.Writer, graph *pkgGraph, cfg *confi
 		fmt.Fprintln(out, tierSummary(idx.Cohorts))
 	}
 	high := 0
-	for _, pkg := range graph.knownPackages() {
+	known := graph.knownPackages()
+	for _, pkg := range known {
 		node := graph.nodes[pkg]
 		if len(node.TestGoFiles)+len(node.XTestGoFiles) == 0 {
 			continue
@@ -107,7 +109,8 @@ func auditConfig(ctx context.Context, out io.Writer, graph *pkgGraph, cfg *confi
 				}
 				rule = "deps.binaries or tests.always_all"
 			case "file_read":
-				if assets || always {
+				consumers, _ := cfg.MatchAssetConsumers(f.Path, graph.modPath, known)
+				if always || slices.Contains(consumers, pkg) {
 					continue
 				}
 				rule = "deps.assets or tests.always_all"

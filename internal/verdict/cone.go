@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/doc"
 	"go/parser"
 	"go/printer"
 	"go/token"
@@ -20,26 +21,32 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ggstaxx/tools/internal/indexfmt"
 )
 
 const (
+	DefaultTestTimeout = 10 * time.Minute
 	SchemaVersion      = 1
 	FormatVersion      = 1
 	ConeDomain         = "ggstaxx.tools.verdict.cone.v1"
-	KeyDomain          = "ggstaxx.tools.verdict.key.v1"
+	// Separate catalogs and portable bundles from traces without a timeout.
+	KeyDomain          = "ggstaxx.tools.verdict.key.v2"
 	VerdictSpotDomain  = "ggstaxx.tools.verdict.spot.v1"
 	MaxTracesPerCohort = 8
 )
 
 type ExecFlags struct {
-	Count int  `json:"count"`
-	Short bool `json:"short"`
-	Race  bool `json:"race"`
+	TimeoutMs int64 `json:"timeout_ms"`
+	Count     int   `json:"count"`
+	Short     bool  `json:"short"`
+	Race      bool  `json:"race"`
 }
 
-func (f ExecFlags) eligible() bool { return f == (ExecFlags{Count: 1}) }
+func (f ExecFlags) eligible() bool {
+	return f == (ExecFlags{Count: 1, TimeoutMs: DefaultTestTimeout.Milliseconds()})
+}
 
 type Trace struct {
 	Package                string    `json:"package"`
@@ -109,7 +116,7 @@ func ComputeVerdictKey(t Trace, binaryDigest string) string {
 	h.list(t.CoveredSymbols)
 	h.add(t.ConeDigest, binaryDigest, t.BuildIdentityDigest, t.ConfigDigest)
 	h.add(strconv.Itoa(t.AnalysisVersion), strconv.Itoa(t.CapabilityRulesVersion))
-	h.add(strconv.Itoa(t.ExecFlags.Count), strconv.FormatBool(t.ExecFlags.Short), strconv.FormatBool(t.ExecFlags.Race))
+	h.add(strconv.Itoa(t.ExecFlags.Count), strconv.FormatBool(t.ExecFlags.Short), strconv.FormatBool(t.ExecFlags.Race), strconv.FormatInt(t.ExecFlags.TimeoutMs, 10))
 	return h.hex()
 }
 
@@ -255,10 +262,15 @@ func SnapshotModuleFiles(ctx context.Context, modRoot string, linkedMainPkgs []s
 	if len(linkedMainPkgs) == 0 {
 		return "", fmt.Errorf("no linked packages")
 	}
-	pkgs, err := list(ctx, modRoot, strings.Join(tags, ","), linkedMainPkgs, false)
-	if err != nil {
-		return "", err
+	var pkgs []listed
+	for _, batch := range indexfmt.GoListBatches(linkedMainPkgs) {
+		part, err := list(ctx, modRoot, strings.Join(tags, ","), batch, false)
+		if err != nil {
+			return "", err
+		}
+		pkgs = append(pkgs, part...)
 	}
+	slices.SortFunc(pkgs, func(a, b listed) int { return strings.Compare(a.ImportPath, b.ImportPath) })
 	h := start("ggstaxx.tools.verdict.snapshot.v1")
 	if len(pkgs) != len(linkedMainPkgs) {
 		return "", fmt.Errorf("incomplete snapshot")
@@ -272,7 +284,7 @@ func SnapshotModuleFiles(ctx context.Context, modRoot string, linkedMainPkgs []s
 		if err != nil {
 			return "", err
 		}
-		if err = h.files(ctx, p.Dir, files); err != nil {
+		if err := h.files(ctx, p.Dir, files); err != nil {
 			return "", err
 		}
 	}
@@ -395,6 +407,12 @@ func (h digest) source(root string, p listed, own bool, pending map[string]bool)
 					i, _ := slices.BinarySearch(boundaries, c.Pos())
 					h.add("directive", strconv.Itoa(i), c.Text)
 				}
+			}
+		}
+		if strings.HasSuffix(name, "_test.go") {
+			// Expected output is executable test data, even when explicitly empty.
+			for _, ex := range doc.Examples(f) {
+				h.add("example", ex.Name, strconv.Itoa(ex.Order), strconv.FormatBool(ex.EmptyOutput), strconv.FormatBool(ex.Unordered), ex.Output)
 			}
 		}
 		// Parse without comments so nested fields and specs have no attached docs.

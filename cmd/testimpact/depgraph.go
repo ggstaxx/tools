@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os/exec"
 	"path"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 // slower to load than pkgGraph and answers questions pkgGraph cannot: which
 // module version provides a package, and what a package already links.
 type depGraph struct {
+	modules map[string]string   // module identities by exact go list ID
 	forward map[string][]string // exact go list IDs, including test variants
 	pkgs    map[string]*depNode
 	rev     map[string]map[string]struct{} // package -> packages whose build or tests import it
@@ -76,17 +78,25 @@ func listDepGraph(ctx context.Context, root, modDir, tags string, packages []str
 	if tags != "" {
 		args = append(args, "-tags", tags)
 	}
-	args = append(args, packages...)
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = modDir
-	out, err := indexfmt.GoOutput(cmd)
-	if err != nil {
-		return nil, fmt.Errorf("go list -deps: %w", err)
-	}
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved
 	}
-	g := &depGraph{forward: map[string][]string{}, pkgs: make(map[string]*depNode), rev: make(map[string]map[string]struct{})}
+	g := &depGraph{modules: map[string]string{}, forward: map[string][]string{}, pkgs: make(map[string]*depNode), rev: make(map[string]map[string]struct{})}
+	for _, batch := range indexfmt.GoListBatches(packages) {
+		cmd := exec.CommandContext(ctx, "go", append(args, batch...)...)
+		cmd.Dir = modDir
+		out, err := indexfmt.GoOutput(cmd)
+		if err != nil {
+			return nil, fmt.Errorf("go list -deps: %w", err)
+		}
+		if err := g.mergeList(root, out); err != nil {
+			return nil, err
+		}
+	}
+	return g, nil
+}
+
+func (g *depGraph) mergeList(root string, out []byte) error {
 	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
 		var p struct {
 			ImportPath, Name, Dir, ForTest string
@@ -95,8 +105,9 @@ func listDepGraph(ctx context.Context, root, modDir, tags string, packages []str
 			Imports                        []string
 		}
 		if err := dec.Decode(&p); err != nil {
-			return nil, err
+			return err
 		}
+		g.modules[p.ImportPath] = p.Module.identity()
 		g.forward[p.ImportPath] = slices.Clone(p.Imports)
 		for i, imp := range p.Imports {
 			p.Imports[i] = stripTestVariant(imp)
@@ -127,7 +138,24 @@ func listDepGraph(ctx context.Context, root, modDir, tags string, packages []str
 			m[importer] = struct{}{}
 		}
 	}
-	return g, nil
+	return nil
+}
+
+// Variants of dependencies may have no ordinary node in this listing.
+// The target's own test sources are already included by SnapshotModuleFiles.
+func (g *depGraph) linkedMainPackages(pkg string) []string {
+	main := map[string]bool{pkg: true}
+	for _, id := range g.linkedPackages(pkg) {
+		name := stripTestVariant(id)
+		if id == pkg+".test" || id != name && (name == pkg || name == pkg+"_test") {
+			continue
+		}
+		if g.modules[id] == mainModule {
+			main[name] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(main))
+
 }
 
 // linkedPackages follows the synthetic binary's imports before the reverse

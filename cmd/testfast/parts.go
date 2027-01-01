@@ -55,6 +55,15 @@ type part struct {
 	subSuffix string
 }
 
+// Read the effective GOFLAGS, including settings persisted by go env -w.
+// All coverage flags share the -cover prefix. Fail closed on lookup errors.
+func uninstrumentedBuild(ctx context.Context, root string) bool {
+	cmd := exec.CommandContext(ctx, "go", "env", "GOFLAGS")
+	cmd.Dir = root
+	flags, err := cmd.Output()
+	return err == nil && !bytes.Contains(flags, []byte("-cover"))
+}
+
 func list(ctx context.Context, o options, patterns []string) ([]*pkg, error) {
 	args := append([]string{"list", "-json=ImportPath,Dir,TestGoFiles,XTestGoFiles"}, o.build()...)
 	cmd := exec.CommandContext(ctx, "go", append(args, patterns...)...)

@@ -28,9 +28,18 @@ func must(t testing.TB, err error) {
 }
 func sum(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 func example(binary string) PassRow {
-	r := PassRow{Package: "example.org/m", Tests: []string{"TestT"}, CoveredSymbols: []string{"f.go::F"}, ConeDigest: sum("cone"), BinaryDigest: sum(binary), BuildIdentityDigest: sum("id"), ConfigDigest: sum("cfg"), AnalysisVersion: 1, CapabilityRulesVersion: 1, ExecFlags: ExecFlags{Count: 1}, Origin: "index", RecordedAt: "2026-01-01T00:00:00Z"}
+	r := PassRow{Package: "example.org/m", Tests: []string{"TestT"}, CoveredSymbols: []string{"f.go::F"}, ConeDigest: sum("cone"), BinaryDigest: sum(binary), BuildIdentityDigest: sum("id"), ConfigDigest: sum("cfg"), AnalysisVersion: 1, CapabilityRulesVersion: 1, ExecFlags: ExecFlags{Count: 1, TimeoutMs: DefaultTestTimeout.Milliseconds()}, Origin: "index", RecordedAt: "2026-01-01T00:00:00Z"}
 	r.Key = ComputeVerdictKey(r.Trace(), r.BinaryDigest)
 	return r
+}
+
+func TestVerdictKeyTimeout(t *testing.T) {
+	row := example("timeout")
+	trace := row.Trace()
+	trace.ExecFlags.TimeoutMs = 1
+	if row.Key == ComputeVerdictKey(trace, row.BinaryDigest) {
+		t.Fatal("timeout missing from key")
+	}
 }
 
 func TestCone(t *testing.T) {
@@ -64,7 +73,7 @@ func helper()int{return 2}
 func TestT(t *testing.T){if F()!=helper(){t.Fatal("wrong result")}}
 `,
 		"testdata/input": "abc",
-		"ex_test.go":     "package m_test\nfunc external()int{return 3}\n",
+		"ex_test.go":     "package m_test\nfunc external()int{return 3}\nfunc Example(){\n// Output: yes\n}\nfunc Example_empty(){\n// Output:\n}\n",
 	}
 	write := func(name, body string) {
 		path := filepath.Join(dir, name)
@@ -117,6 +126,9 @@ func TestT(t *testing.T){if F()!=helper(){t.Fatal("wrong result")}}
 	check(true, r.BinaryDigest)
 	check(false, sum("binary B"))
 	for _, edit := range []struct{ path, from, to string }{
+		{"ex_test.go", "Output: yes", "Output: no"},
+		{"ex_test.go", "Output: yes", "Unordered output: yes"},
+		{"ex_test.go", "// Output:\n", "\n"},
 		{"dep/c.go", "X=1", "X=2"}, {"ext/e.go", "Y=1", "Y=2"}, {"f_test.go", "return 2", "return 1"}, {"ex_test.go", "return 3", "return 0"}, {"f.go", "return 1", "return 0"}, {"f.go", "V++", "V--"}, {"go.mod", "1.24", "1.25"}, {"payload", "a", "b"}, {"native.h", "#define ONE 1", "#define ONE 2"}, {"testdata/input", "abc", "xyz"},
 	} {
 		t.Run(edit.path+edit.from, func(t *testing.T) {
@@ -220,7 +232,7 @@ func TestCatalogAndEligibility(t *testing.T) {
 	}
 	c := indexfmt.Cohort{CacheEligible: true, Tier: capability.TierPure, Tests: tr.Tests}
 	cfg := config.Default()
-	for _, f := range []ExecFlags{{Count: 1}, {Count: 2}, {Count: 1, Race: true}, {Count: 1, Short: true}} {
+	for _, f := range []ExecFlags{tr.ExecFlags, {Count: 1}, {Count: 1, TimeoutMs: 1}, {Count: 2, TimeoutMs: tr.ExecFlags.TimeoutMs}, {Count: 1, Race: true, TimeoutMs: tr.ExecFlags.TimeoutMs}, {Count: 1, Short: true, TimeoutMs: tr.ExecFlags.TimeoutMs}} {
 		if ok, _ := CheckEligibility(cfg, tr.Package, tr.Package, c, f); ok != (f == tr.ExecFlags) {
 			t.Fatal(f)
 		}

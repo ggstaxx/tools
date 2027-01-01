@@ -87,7 +87,7 @@ func main() {
 	flag.IntVar(&o.count, "count", 1, "run each test this many times")
 	flag.StringVar(&o.tags, "tags", "", "build tags")
 	flag.StringVar(&o.run, "run", "", "run only tests matching this regular expression")
-	flag.DurationVar(&o.timeout, "timeout", 10*time.Minute, "limit of each process")
+	flag.DurationVar(&o.timeout, "timeout", verdict.DefaultTestTimeout, "limit of each process")
 	flag.IntVar(&o.slowest, "slowest", 10, "how many of the slowest tests to list")
 	flag.StringVar(&o.summary, "summary", "", "append a Markdown summary (e.g. $GITHUB_STEP_SUMMARY) to this file")
 	flag.StringVar(&o.title, "title", "", "heading label used in the Markdown summary")
@@ -273,7 +273,9 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	}
 	if vr != nil {
 		vr.identity, vr.module = o.identity, modPrefix
-		o.useVerdicts = !o.short && !o.race && o.count == 1 && !o.failed && slash < 0 && (o.planPath == "" || plan != nil && plan.Mode == "impact") && o.identity.GOOS != "" && !o.identity.HasUnsafeGoFlags()
+		o.useVerdicts = o.timeout == verdict.DefaultTestTimeout && !o.short && !o.race && o.count == 1 && !o.failed && slash < 0 &&
+			(o.planPath == "" || plan != nil && plan.Mode == "impact") &&
+			o.identity.GOOS != "" && !o.identity.HasUnsafeGoFlags() && uninstrumentedBuild(ctx, modRoot)
 	}
 	// Verify the requested count before normalization clamps it to one.
 	o.normalize()
@@ -364,7 +366,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 				if ctx.Err() != nil {
 					return
 				}
-				if p.match == nil && runCtx.Err() != nil && o.failFast && execErr != nil && errors.Is(runCtx.Err(), context.Canceled) {
+				if runCtx.Err() != nil && o.failFast && execErr != nil && (p.match == nil || errors.Is(execErr, context.Canceled)) {
 					return
 				}
 				mu.Lock()

@@ -89,7 +89,7 @@ func runIndexCmd(ctx context.Context, args []string) error {
 	fs.IntVar(&o.jobs, "j", max(runtime.NumCPU()/2, 2), "concurrent cohort processes")
 	fs.IntVar(&o.maxCohortTests, "max-cohort-tests", defaultMaxCohortTests, "maximum tests per deterministic cohort")
 	fs.StringVar(&o.tags, "tags", "", "build tags")
-	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "per-cohort test timeout")
+	fs.DurationVar(&o.timeout, "timeout", verdict.DefaultTestTimeout, "per-cohort test timeout")
 	fs.StringVar(&o.coverPkg, "coverpkg", "./...", "packages to instrument with -coverpkg")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -346,7 +346,8 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	}
 
 	var store *verdict.Store
-	if (o.recordTraces || o.verdictDir != "") && len(toBuild) > 0 {
+	// Partial instrumentation cannot establish a complete verifying trace.
+	if o.coverPkg == "./..." && o.timeout == verdict.DefaultTestTimeout && (o.recordTraces || o.verdictDir != "") && len(toBuild) > 0 {
 		dir, err := verdict.StoreDir(o.verdictDir)
 		if err != nil {
 			return err
@@ -361,15 +362,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 			return err
 		}
 		for _, bp := range toBuild {
-			pkg := bp.info.ImportPath
-			main := map[string]bool{pkg: true}
-			for _, id := range graph.linkedPackages(pkg) {
-				name := stripTestVariant(id)
-				if node := graph.pkgs[name]; name != pkg+".test" && node != nil && node.module == mainModule {
-					main[name] = true
-				}
-			}
-			bp.linkedMain = slices.Sorted(maps.Keys(main))
+			bp.linkedMain = graph.linkedMainPackages(bp.info.ImportPath)
 		}
 	}
 	buildBegan := time.Now()
@@ -896,8 +889,8 @@ func requireCleanCheckout(ctx context.Context, root string, outputs ...string) e
 	return nil
 }
 
-// coveredSymbols converts module-relative coverage keys to the checkout paths
-// used by the analyzer. Package initializers are already unconditional roots.
+// coveredSymbols keeps the module-relative paths used by the analyzer.
+// Package initializers are already unconditional roots.
 func coveredSymbols(idx *Index) [][]string {
 	out := make([][]string, len(idx.Cohorts))
 	for sym, ids := range idx.Symbols {
@@ -905,7 +898,7 @@ func coveredSymbols(idx *Index) [][]string {
 			continue
 		}
 		for _, id := range ids {
-			out[id] = append(out[id], repoRelFromMod(idx.ModuleRel, sym))
+			out[id] = append(out[id], sym)
 		}
 	}
 	return out
@@ -971,7 +964,7 @@ func recordFreshTraces(ctx context.Context, store *verdict.Store, root string, c
 			hits[id] = append(hits[id], sym)
 		}
 	}
-	flags := verdict.ExecFlags{Count: 1}
+	flags := verdict.ExecFlags{Count: 1, TimeoutMs: verdict.DefaultTestTimeout.Milliseconds()}
 	stable := map[*builtPkg]bool{}
 	for _, job := range jobs {
 		bp := job.pkg

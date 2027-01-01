@@ -155,3 +155,22 @@ func GoOutput(cmd *exec.Cmd) ([]byte, error) {
 	}
 	return out, err
 }
+
+// GoListBatches leaves room for the executable and flags within Windows'
+// command line limit. Import paths need one separating space each.
+func GoListBatches(paths []string) [][]string {
+	const budget = 16 << 10
+	var batches [][]string
+	start, size := 0, 0
+	for i, path := range paths {
+		if i > start && size+len(path)+1 > budget {
+			batches = append(batches, paths[start:i])
+			start, size = i, 0
+		}
+		size += len(path) + 1
+	}
+	if start < len(paths) {
+		batches = append(batches, paths[start:])
+	}
+	return batches
+}

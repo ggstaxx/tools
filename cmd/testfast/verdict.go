@@ -96,7 +96,13 @@ func (r *verdictRun) beforeBuild(ctx context.Context, pkg string) []*verdictMatc
 	traces, err := r.store.PackageTraces(ctx, pkg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "testfast: verdict catalog %s: %v\n", pkg, err)
-		return nil
+		// Keep independent imports for revocation, without changing the
+		// shared run used by other package workers.
+		fallback := *r
+		fallback.disable = true
+		fallback.store.Mode = verdict.ModeRevokeOnly
+		r = &fallback
+		traces = nil
 	}
 	traces = append(traces, r.imported[pkg]...)
 	if len(traces) == 0 {

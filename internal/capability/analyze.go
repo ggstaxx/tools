@@ -467,6 +467,7 @@ func (s *scan) audit(c *ast.CallExpr, fn *types.Func) {
 			return
 		}
 		f.Kind = "file_read"
+		f.Path = rel
 		f.Detail += " " + rel
 	default:
 		return

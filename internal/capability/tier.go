@@ -75,6 +75,7 @@ type AuditFinding struct {
 	Kind          string // exec, file_read or process_global
 	Confidence    string // high or advisory
 	Package, File string
+	Path          string // repository-relative target of a literal file_read
 	Line          int
 	Detail        string
 }
