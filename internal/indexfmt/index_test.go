@@ -195,3 +195,37 @@ func TestExactBuildTags(t *testing.T) {
 		t.Fatal("lost trailing build tag space")
 	}
 }
+
+func FuzzDecodeIndex(f *testing.F) {
+	body, err := json.Marshal(validIndex())
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(body)
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(body); err != nil {
+		f.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		f.Fatal(err)
+	}
+	f.Add(buf.Bytes())
+	f.Add([]byte("{}"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64<<10 {
+			return
+		}
+		// Mutate JSON directly as well as exercising gzip framing and checksums.
+		if bytes.HasPrefix(data, []byte{0x1f, 0x8b}) {
+			r, err := gzip.NewReader(bytes.NewReader(data))
+			if err != nil {
+				return
+			}
+			defer r.Close()
+			_, _ = decodeIndex(r, 1<<20)
+			return
+		}
+		_, _ = decodeIndex(bytes.NewReader(data), 1<<20)
+	})
+}

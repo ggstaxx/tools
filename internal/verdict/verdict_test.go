@@ -348,3 +348,34 @@ func TestConcurrentRevocation(t *testing.T) {
 		t.Fatal("lost revocation")
 	}
 }
+
+func FuzzDecodePortableVerdicts(f *testing.F) {
+	rows := []PassRow{example("a")}
+	sum, err := envelope(rows)
+	must(f, err)
+	body, err := json.Marshal(PortableBundle{SchemaVersion, FormatVersion, KeyDomain, rows, sum})
+	must(f, err)
+	f.Add(body)
+	f.Add(gzipBytes(f, body))
+	f.Add([]byte("{}"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64<<10 {
+			return
+		}
+		// Preserve valid gzip checksums for mutations of the JSON seed.
+		if !bytes.HasPrefix(data, []byte{0x1f, 0x8b}) {
+			data = gzipBytes(t, data)
+		}
+		path := filepath.Join(t.TempDir(), "bundle")
+		must(t, os.WriteFile(path, data, 0600))
+		b, err := LoadPortable(path)
+		if err != nil {
+			return
+		}
+		sum, err := envelope(b.Rows)
+		must(t, err)
+		if sum != b.EnvelopeSHA256 {
+			t.Fatal("accepted invalid envelope")
+		}
+	})
+}

@@ -261,3 +261,32 @@ func TestJUnitContradictionOverridesStatus(t *testing.T) {
 		t.Fatalf("%s %v", data, err)
 	}
 }
+
+func FuzzReadPlan(f *testing.F) {
+	f.Add([]byte(`{"schema_version":4,"mode":"full"}`))
+	f.Add([]byte(`{"schema_version":4,"mode":"spot","packages":{"p":{"mode":"select","tests":["TestA"],"spot_tests":["TestB"]}}}`))
+	f.Add([]byte(`{"schema_version":4,"mode":"impact","packages":{}}`))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64<<10 {
+			return
+		}
+		path := filepath.Join(t.TempDir(), "plan")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := ReadPlan(path)
+		if err != nil {
+			return
+		}
+		if err := WritePlan(path, p); err != nil {
+			t.Fatal(err)
+		}
+		q, err := ReadPlan(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ComputePlanDigest(p) != ComputePlanDigest(q) || p.PlanDigest != q.PlanDigest {
+			t.Fatal("plan changed on round trip")
+		}
+	})
+}

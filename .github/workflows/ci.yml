@@ -30,11 +30,16 @@ jobs:
         run: go test -race -count=1 ./...
       - name: Fuzz smoke
         run: |
-          go test -fuzz=FuzzParseTestOutput -fuzztime=5s ./internal/planfmt
-          go test -fuzz=FuzzDecodeConfig -fuzztime=5s ./internal/config
-          go test -fuzz=FuzzCompileGlob -fuzztime=5s ./internal/config
-          go test -fuzz=FuzzParseNameStatusZ -fuzztime=5s ./cmd/testimpact
-          go test -fuzz=FuzzParseTextfmtProfile -fuzztime=5s ./cmd/testimpact
+          go test -run '^$' -fuzz '^FuzzFailureStoreDecode$' -fuzztime=5s ./cmd/testfast
+          go test -run '^$' -fuzz '^FuzzSpecDiffSoundness$' -fuzztime=5s ./cmd/testimpact
+          go test -run '^$' -fuzz '^FuzzParseNameStatusZ$' -fuzztime=5s ./cmd/testimpact
+          go test -run '^$' -fuzz '^FuzzParseTextfmtProfile$' -fuzztime=5s ./cmd/testimpact
+          go test -run '^$' -fuzz '^FuzzDecodeConfig$' -fuzztime=5s ./internal/config
+          go test -run '^$' -fuzz '^FuzzCompileGlob$' -fuzztime=5s ./internal/config
+          go test -run '^$' -fuzz '^FuzzDecodeIndex$' -fuzztime=5s ./internal/indexfmt
+          go test -run '^$' -fuzz '^FuzzParseTestOutput$' -fuzztime=5s ./internal/planfmt
+          go test -run '^$' -fuzz '^FuzzReadPlan$' -fuzztime=5s ./internal/planfmt
+          go test -run '^$' -fuzz '^FuzzDecodePortableVerdicts$' -fuzztime=5s ./internal/verdict
 
   test-windows:
     runs-on: windows-latest
@@ -69,10 +74,21 @@ jobs:
       - name: Plan
         run: testimpact plan -mode shadow -index "$RUNNER_TEMP/index.json.gz" -base HEAD^1 -out "$RUNNER_TEMP/plan.json" -summary "$GITHUB_STEP_SUMMARY"
       - name: Test
-        run: testfast -plan "$RUNNER_TEMP/plan.json" -events "$RUNNER_TEMP/events.jsonl" -gha-annotations -summary "$GITHUB_STEP_SUMMARY"
+        run: testfast -plan "$RUNNER_TEMP/plan.json" -retry 0 -no-cache -events "$RUNNER_TEMP/events.jsonl" -gha-annotations -summary "$GITHUB_STEP_SUMMARY"
       - name: Compare plan with results
         if: ${{ !cancelled() }}
         run: testimpact shadow -plan "$RUNNER_TEMP/plan.json" -events "$RUNNER_TEMP/events.jsonl" -summary "$GITHUB_STEP_SUMMARY" -fail-on-miss
+      - name: Audit repository config
+        run: testimpact check-config -audit
+      - name: Exercise incremental indexing and query HEAD
+        run: |
+          test -z "$(git status --porcelain)"
+          testimpact index -prev "$RUNNER_TEMP/index.json.gz" -out "$RUNNER_TEMP/head-prev.json.gz"
+          testimpact affected -index "$RUNNER_TEMP/head-prev.json.gz" internal/planfmt/planfmt.go
+          testimpact plan -index "$RUNNER_TEMP/head-prev.json.gz" -base HEAD -mode spot -out "$RUNNER_TEMP/head-spot.json"
+          jq -e '.mode == "spot"' "$RUNNER_TEMP/head-spot.json"
+      - name: Check spot sampling and portable verdicts
+        run: bash .github/scripts/dogfood.sh
 
   action-smoke:
     runs-on: ubuntu-24.04

@@ -300,3 +300,28 @@ func TestFailureEffectiveVariant(t *testing.T) {
 		seen[key] = true
 	}
 }
+
+func FuzzFailureStoreDecode(f *testing.F) {
+	f.Add([]byte(`{"schema_version":1,"next_gen":2,"packages":{"p":{"TestA":{"gen":1},"*":{"gen":2}}}}`))
+	f.Add([]byte(`{"schema_version":1,"packages":{"p":null}}`))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64<<10 {
+			return
+		}
+		path := filepath.Join(t.TempDir(), "failures")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := loadFailures(path, true)
+		if err != nil {
+			return
+		}
+		for _, entries := range s.Packages {
+			for _, entry := range entries {
+				if entry.Gen == 0 || entry.Gen > s.NextGen {
+					t.Fatal("accepted invalid generation")
+				}
+			}
+		}
+	})
+}

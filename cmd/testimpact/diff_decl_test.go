@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -43,4 +44,27 @@ func TestPackageGuard(t *testing.T) {
 	if packageGuard(base, head, goFileEdit{modRelPath: "p_test.go"}) == "" {
 		t.Fatal("missed shared method reached by test initializer")
 	}
+}
+
+func FuzzSpecDiffSoundness(f *testing.F) {
+	kinds := []string{"func %s() {}", "const %s = 1", "type %s int", "var %s = 1"}
+	for i := range kinds {
+		for j := range kinds {
+			if i != j {
+				f.Add(uint8(i), uint8(j), "local")
+			}
+		}
+	}
+	f.Fuzz(func(t *testing.T, from, to uint8, suffix string) {
+		i, j := int(from)%len(kinds), int(to)%len(kinds)
+		if i == j || len(suffix) > 64 {
+			return
+		}
+		// Keep the name local and syntactically valid for every byte sequence.
+		name := fmt.Sprintf("local%x", suffix)
+		src := func(k int) []byte { return []byte(fmt.Sprintf("package p\n"+kinds[k]+"\n", name)) }
+		if r := classifyGoFileChange(src(i), src(j), "p.go"); r.Isolated {
+			t.Fatalf("isolated cross-kind collision: %s -> %s", src(i), src(j))
+		}
+	})
 }
