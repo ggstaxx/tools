@@ -11,8 +11,8 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -36,6 +36,24 @@ func initConfig(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	}
 	if *force && !*write {
 		return fmt.Errorf("-force requires -write")
+	}
+	// Reject module edits before discovery, including flags saved by go env -w.
+	flags := os.Getenv("GOFLAGS")
+	if flags == "" {
+		cmd := exec.CommandContext(ctx, "go", "env", "GOFLAGS")
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+		value, err := cmd.Output()
+		if err != nil {
+			return fmt.Errorf("go env GOFLAGS: %w", err)
+		}
+		flags = string(value)
+	}
+	for _, flag := range strings.FieldsFunc(flags, func(r rune) bool {
+		return strings.ContainsRune(" \t\r\n'\"", r)
+	}) {
+		if flag == "-mod=mod" || flag == "--mod=mod" {
+			return errors.New("init refuses GOFLAGS=-mod=mod because it can modify go.mod")
+		}
 	}
 	root, dir, rel, err := resolveModuleLayout(ctx)
 	if err != nil {
@@ -107,7 +125,16 @@ func literalGlob(path string) (string, bool) {
 // JSON string arrays are also quoted YAML flow sequences.
 func yamlList(items []string) string {
 	data, _ := json.Marshal(items)
-	return string(data)
+	// JSON permits raw DEL and C1 controls in strings. YAML does not.
+	var b strings.Builder
+	for _, r := range string(data) {
+		if r >= 0x7f && r <= 0x9f || r == 0xfffe || r == 0xffff {
+			fmt.Fprintf(&b, `\u%04x`, r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func suggestions(graph *pkgGraph, findings []capability.AuditFinding, globals []string, starter bool) ([]byte, error) {
@@ -169,7 +196,11 @@ func suggestions(graph *pkgGraph, findings []capability.AuditFinding, globals []
 		fmt.Fprintln(&b, "tests:")
 	}
 	if e2e {
-		fmt.Fprintln(&b, `  always_all: ["e2e/..."]`)
+		pattern := "e2e/..."
+		if graph.modPath == "e2e" {
+			pattern = "e2e/e2e/..."
+		}
+		fmt.Fprintf(&b, "  always_all: %s\n", yamlList([]string{pattern}))
 	}
 	if len(noSplit) > 0 {
 		fmt.Fprintf(&b, "  no_split: %s\n", yamlList(slices.Sorted(maps.Keys(noSplit))))
@@ -187,8 +218,9 @@ func suggestions(graph *pkgGraph, findings []capability.AuditFinding, globals []
 	return b.Bytes(), nil
 }
 
-func writeStarter(repo, name string, data []byte, force bool) error {
-	if slices.Contains(strings.Split(filepath.ToSlash(name), "/"), "..") {
+func writeStarter(repo, name string, data []byte, force bool) (err error) {
+	_, base := filepath.Split(name)
+	if base == "" || base == "." || slices.Contains(strings.Split(filepath.ToSlash(name), "/"), "..") {
 		return fmt.Errorf("unsafe output path %q", name)
 	}
 	if filepath.IsAbs(name) {
@@ -206,34 +238,61 @@ func writeStarter(repo, name string, data []byte, force bool) error {
 		return err
 	}
 	defer root.Close()
-	dir := "."
-	for _, part := range strings.Split(filepath.ToSlash(filepath.Dir(name)), "/") {
-		dir = filepath.Join(dir, part)
-		info, err := root.Lstat(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			if err := root.Mkdir(dir, 0755); err != nil {
-				return err
-			}
-			defer root.Remove(dir) // Roll back empty directories on failure.
+	for part := range strings.SplitSeq(filepath.ToSlash(filepath.Dir(name)), "/") {
+		if part == "." {
 			continue
 		}
+		parent := root
+		info, statErr := parent.Lstat(part)
+		if errors.Is(statErr, os.ErrNotExist) {
+			if err := parent.Mkdir(part, 0755); err != nil {
+				return err
+			}
+			info, statErr = parent.Lstat(part)
+			defer func() {
+				if err != nil && info != nil && info.IsDir() {
+					// Only roll back an empty directory that is still in place.
+					if current, e := parent.Lstat(part); e == nil && os.SameFile(info, current) {
+						parent.Remove(part)
+					}
+				}
+			}()
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unsafe output directory %q", part)
+		}
+		root, err = parent.OpenRoot(part)
 		if err != nil {
 			return err
 		}
-		if !info.IsDir() {
-			return fmt.Errorf("unsafe output directory %q", dir)
+		defer root.Close()
+		// OpenRoot follows relative links. Check that we pinned the directory
+		// we inspected even if the entry changed between Lstat and OpenRoot.
+		opened, err := root.Stat(".")
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, opened) {
+			return fmt.Errorf("output directory %q changed", part)
 		}
 	}
+	return publishStarter(root, base, data, force)
+}
+
+func publishStarter(root *os.Root, name string, data []byte, force bool) error {
 	if info, err := root.Lstat(name); err == nil {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("unsafe output %q", name)
 		}
-		// Unix exposes the link count via a platform-specific Stat_t.
-		// On systems without it, Rename still never writes through an alias.
-		if stat := reflect.Indirect(reflect.ValueOf(info.Sys())); stat.Kind() == reflect.Struct {
-			if links := stat.FieldByName("Nlink"); links.CanUint() && links.Uint() > 1 {
-				return fmt.Errorf("refusing hard-linked output %q", name)
-			}
+		linked, err := starterHardLinked(root, name, info)
+		if err != nil {
+			return err
+		}
+		if linked {
+			return fmt.Errorf("refusing hard-linked output %q", name)
 		}
 		if !force {
 			return fmt.Errorf("%s already exists (use -force to replace)", name)
@@ -244,7 +303,7 @@ func writeStarter(repo, name string, data []byte, force bool) error {
 	// Publish a complete file in one operation. Link cannot replace a
 	// concurrent creator. Rename replaces the directory entry, never writing
 	// through an existing link.
-	temp := filepath.Join(dir, ".testtools-"+rand.Text())
+	temp := ".testtools-" + rand.Text()
 	f, err := root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return err
