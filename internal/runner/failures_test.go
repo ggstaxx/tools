@@ -1,11 +1,13 @@
 package runner
 
 import (
+	"encoding/json"
 	"io"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -326,9 +328,12 @@ func TestFailureEffectiveVariant(t *testing.T) {
 }
 
 func FuzzFailureStoreDecode(f *testing.F) {
-	f.Add([]byte(`{"schema_version":1,"next_gen":2,"packages":{"p":{"TestA":{"gen":1},"*":{"gen":2}}}}`))
+	const legacy = `{"schema_version":1,"next_gen":2,"packages":{"p":{"TestA":{"gen":1},"*":{"gen":2}}}}`
+	const withPaths = `{"schema_version":1,"next_gen":2,"packages":{"p":{"TestA":{"gen":1,"subtests":["a/c","b/d"]},"*":{"gen":2}}}}`
+	f.Add([]byte(legacy))
+	f.Add([]byte(withPaths))
 	f.Add([]byte(`{"schema_version":1,"packages":{"p":null}}`))
-	for _, paths := range []string{`["a/c","b/d"]`, `[""]`, `["a","a"]`, `["b","a"]`, `[null]`} {
+	for _, paths := range []string{`[""]`, `["a","a"]`, `["b","a"]`, `[null]`} {
 		f.Add([]byte(`{"schema_version":1,"next_gen":2,"packages":{"p":{"TestA":{"gen":1,"subtests":` + paths + `},"*":{"gen":2}}}}`))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -340,8 +345,36 @@ func FuzzFailureStoreDecode(f *testing.F) {
 			t.Fatal(err)
 		}
 		s, err := loadFailures(path, true)
+		if string(data) == legacy || string(data) == withPaths {
+			var paths []string
+			if string(data) == withPaths {
+				paths = []string{"a/c", "b/d"}
+			}
+			want := FailureStore{SchemaVersion: 1, NextGen: 2, Packages: map[string]map[string]FailureEntry{
+				"p": {"TestA": {Gen: 1, Subtests: paths}, "*": {Gen: 2}},
+			}}
+			if err != nil || !reflect.DeepEqual(s, want) {
+				t.Fatalf("valid v1 store %s decoded as %+v, err %v", data, s, err)
+			}
+		}
 		if err != nil {
 			return
+		}
+		encoded, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, encoded, 0600); err != nil {
+			t.Fatal(err)
+		}
+		round, err := loadFailures(path, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Empty subtest slices normalize to nil via omitempty.
+		again, err := json.Marshal(round)
+		if err != nil || string(again) != string(encoded) {
+			t.Fatal("unstable v1 encoding", err, string(encoded), string(again))
 		}
 		if s.SchemaVersion != 1 || s.Packages == nil {
 			t.Fatal("accepted invalid failure store")
@@ -487,5 +520,107 @@ func TestIndependentSlowest(t *testing.T) {
 	}, 3)
 	if len(rows) != 2 || rows[0].Test != "T/b" || rows[1].Test != "T/a" {
 		t.Fatal(rows)
+	}
+}
+
+func TestProbeRemovedParent(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		seed := "package p\nimport \"testing\"\nfunc TestOld(t *testing.T){t.Run(\"x\", func(t *testing.T){t.Fail()})}\n"
+		fixed := "package p\nimport \"testing\"\nfunc TestNew(t *testing.T){}\n"
+		if mixed {
+			for _, name := range []string{"TestB", "TestC"} {
+				seed += "func " + name + "(t *testing.T){t.Fail()}\n"
+				fixed += "func " + name + "(t *testing.T){}\n"
+			}
+		}
+		writeFiles(t, dir, map[string]string{"go.mod": "module example.org/p\n\ngo 1.25\n", "p_test.go": seed})
+		o := Options{CachePath: filepath.Join(dir, "times"), Timeout: time.Minute}
+		if r, err := Run(t.Context(), o, nil); err != nil || r.OK {
+			t.Fatal(err, r)
+		}
+		writeFiles(t, dir, map[string]string{"p_test.go": fixed})
+		o.Failed, o.Subtests = true, true
+		r, err := Run(t.Context(), o, nil)
+		if err != nil || r.OK || !slices.Equal(r.FailedPkgs, []string{"example.org/p"}) {
+			t.Fatal(err, r)
+		}
+		var missing, passes int
+		for _, ev := range r.Events {
+			if ev.Status == "pass" {
+				passes++
+			}
+			if ev.Status == "no_event" {
+				missing++
+				if !ev.Partial || !strings.Contains(ev.Detail, "TestOld/x") {
+					t.Fatal(ev)
+				}
+			}
+		}
+		if missing != 1 || passes == 0 {
+			t.Fatal(r.Events)
+		}
+		o.Subtests = false
+		if r, err := Run(t.Context(), o, nil); err != nil || !r.OK {
+			t.Fatal(err, r)
+		}
+		if r, err := Run(t.Context(), o, nil); err != nil || !r.OK || r.Packages != 0 {
+			t.Fatal(err, r)
+		}
+	}
+}
+
+func TestInterruptedFailurePreservesSiblings(t *testing.T) {
+	o := Options{Failed: true, Count: 1}
+	for _, event := range []planfmt.TestEvent{{Status: "panic"}, {Test: "TestA", Status: "fail", Unfinished: true}} {
+		p := &pkg{ImportPath: "p", tests: []string{"TestA"}, previous: map[string]FailureEntry{"TestA": {Gen: 1, Subtests: []string{"a", "b"}}}}
+		key := p.variantKey(o)
+		s := FailureStore{NextGen: 1, Packages: map[string]map[string]FailureEntry{key: maps.Clone(p.previous)}}
+		p.observe(nil, []planfmt.TestEvent{{Test: "TestA/a", Status: "fail"}, {Test: "TestA/a/deep", Status: "fail"}, event})
+		if err := s.apply(p, o); err != nil {
+			t.Fatal(err)
+		}
+		entries := s.Packages[key]
+		if !slices.Equal(entries["TestA"].Subtests, []string{"a/deep", "b"}) || event.Status == "panic" && entries["*"].Gen == 0 {
+			t.Fatal(event, entries)
+		}
+		p.previous, p.probe = entries, true
+		if got := (part{pkg: p, tests: p.tests}).runRegexp(); got != "^TestA$/^a$/^deep$|^TestA$/^b$" {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestProbeLeavesPortableVerdictsUntouched(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.org/p\n\ngo 1.25\n",
+		"p_test.go": `package p
+ import "testing"
+ func TestA(t *testing.T){t.Run("x",func(t *testing.T){t.Fail()})}`,
+	})
+	o := Options{CachePath: filepath.Join(dir, "times"), Timeout: time.Minute}
+	if r, err := Run(t.Context(), o, nil); err != nil || r.OK {
+		t.Fatal(err, r)
+	}
+	writeFiles(t, dir, map[string]string{"p_test.go": `package p
+ import "testing"
+ func TestA(t *testing.T){t.Run("x",func(t *testing.T){})}`})
+	o.Failed, o.Subtests = true, true
+	o.Verdicts.Out = filepath.Join(dir, "existing.gz")
+	const original = "preserve existing bundle"
+	if err := os.WriteFile(o.Verdicts.Out, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []string{"", filepath.Join(dir, "missing.gz")} {
+		o.Verdicts.In = in
+		if r, err := Run(t.Context(), o, nil); err != nil || !r.OK || r.Parts == 0 || r.verdictSummary != "" {
+			t.Fatal(err, r)
+		}
+		if got, err := os.ReadFile(o.Verdicts.Out); err != nil || string(got) != original {
+			t.Fatal(err, string(got))
+		}
 	}
 }

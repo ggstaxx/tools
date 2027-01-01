@@ -151,6 +151,22 @@ func (p *pkg) selectFailed(stderr io.Writer) ([]string, bool) {
 	return selected, true
 }
 
+// Removed parents never reach a scheduled part. Report their targets once
+// per package, even when discovery falls back to running unrelated tests.
+func (p *pkg) removedProbeTargets() []string {
+	var missing []string
+	for _, name := range p.removed {
+		paths := p.previous[name].Subtests
+		if len(paths) == 0 {
+			missing = append(missing, name)
+		}
+		for _, path := range paths {
+			missing = append(missing, name+"/"+path)
+		}
+	}
+	return missing
+}
+
 // A failed child makes every ancestor fail too. Search for the slash
 // prefix explicitly because names like "a+" may sort between "a" and "a/b".
 func failingLeaves(paths []string) []string {
@@ -182,10 +198,11 @@ func (s *FailureStore) apply(p *pkg, o Options) error {
 			entries = map[string]FailureEntry{}
 			s.Packages[key] = entries
 		}
-		paths := p.outcomes[name].subtests
-		// Merge against the generation read under the write lock. A probe
-		// or stale writer cannot establish that other siblings were fixed.
-		if old := entries[name]; partial || old.Gen > p.previous[name].Gen {
+		v := p.outcomes[name]
+		paths := v.subtests
+		// Merge against the generation read under the write lock. An incomplete
+		// run or stale writer cannot establish that other siblings were fixed.
+		if old := entries[name]; partial || p.wildcard || v.unclean || old.Gen > p.previous[name].Gen {
 			paths = slices.Concat(paths, old.Subtests)
 		}
 		entries[name] = FailureEntry{Gen: s.NextGen, Subtests: failingLeaves(paths)}

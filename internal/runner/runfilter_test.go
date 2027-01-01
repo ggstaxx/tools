@@ -289,6 +289,31 @@ func FuzzSplitRunFilter(f *testing.F) {
 		if len(expr) > 4096 {
 			return
 		}
+		// Build the expected boundaries before parsing. Keep the literal
+		// printable so testing's name rewrite cannot introduce new escapes.
+		raw := strings.Map(func(r rune) rune {
+			if r < '!' || r > '~' {
+				return 'x'
+			}
+			return r
+		}, expr)
+		literal := strings.ReplaceAll(regexp.QuoteMeta(raw), "/", `\/`)
+		want := [][]string{{"^TestA$", literal, `a\/b\|c`}, {"^TestB$", `[/|]`, `(x/y|z)`, ""}}
+		generated := strings.Join(want[0], "/") + "|" + strings.Join(want[1], "/")
+		got := splitRegexp(generated)
+		if !slices.EqualFunc(got, want, slices.Equal[[]string]) {
+			t.Fatalf("split %q into %q, want %q", generated, got, want)
+		}
+		parsed, err := ParseRunFilter(generated)
+		if err != nil || len(parsed.branches) != len(want) || !parsed.hasTail {
+			t.Fatal(generated, parsed, err)
+		}
+		p := &pkg{}
+		names := parsed.selectNames(p, []string{"TestA", "TestB"})
+		if rendered := (part{pkg: p, tests: names}).runRegexp(); rendered != generated {
+			t.Fatalf("rendered %q, want %q", rendered, generated)
+		}
+
 		seqs := splitRegexp(expr)
 		var rebuilt []string
 		valid, tail := true, false

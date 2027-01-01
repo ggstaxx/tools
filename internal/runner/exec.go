@@ -476,6 +476,7 @@ func (r *observations) observe(times map[string]time.Duration, events []planfmt.
 	for _, e := range events {
 		name := planfmt.TopLevelParent(e.Test)
 		v := r.outcomes[name]
+		v.unclean = v.unclean || e.Unfinished
 		if e.Status == "fail" && !e.Unfinished {
 			if path, ok := strings.CutPrefix(e.Test, name+"/"); ok && path != "" {
 				v.subtests = append(v.subtests, path)

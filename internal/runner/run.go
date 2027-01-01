@@ -215,13 +215,17 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
-	o.Verdicts.Disable = o.Verdicts.Disable || o.verdictCacheDisabled()
-	if o.Verdicts.Check == "" {
-		o.Verdicts.Check = "shadow"
-	}
-	vr, err := o.Verdicts.start(cfg, modRoot)
-	if err != nil {
-		return RunResult{}, err
+	// Probes must neither import nor publish portable verdicts.
+	var vr *verdictRun
+	if !o.Subtests {
+		o.Verdicts.Disable = o.Verdicts.Disable || o.verdictCacheDisabled()
+		if o.Verdicts.Check == "" {
+			o.Verdicts.Check = "shadow"
+		}
+		vr, err = o.Verdicts.start(cfg, modRoot)
+		if err != nil {
+			return RunResult{}, err
+		}
 	}
 	if !o.PartSet {
 		if d, ok := cfg.PartDuration(); ok {
@@ -512,7 +516,17 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 			mu.Unlock()
 		}
 		if o.Failed {
+			mu.Lock()
 			selection.Impacted, selection.Filtered = p.selectFailed(o.Stderr)
+			if p.probe && len(p.removed) > 0 {
+				detail := "unverified: removed test targets: " + strings.Join(p.removedProbeTargets(), ", ")
+				ok = false
+				failedSet[p.ImportPath] = struct{}{}
+				allEvents = append(allEvents, planfmt.TestEvent{Package: p.ImportPath, Status: "no_event", Partial: true, Detail: detail})
+				fmt.Fprintf(o.Stdout, "FAIL\t%s: %s\n", p.ImportPath, detail)
+				triggerFailFast()
+			}
+			mu.Unlock()
 		}
 		p.restricted = selection.Filtered || o.Failed
 		selection.Impacted = filter.selectNames(p, selection.Impacted)
