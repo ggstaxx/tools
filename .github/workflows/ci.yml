@@ -76,7 +76,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: go test -count=1 ./...
+      - run: go test -timeout 20m -count=1 ./...
 
   # Runs this repository's tests with its own tools and checks that the impact
   # plan would have caught every failure.

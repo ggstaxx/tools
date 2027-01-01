@@ -177,7 +177,11 @@ func TestGraphCacheInCheckout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(strings.TrimSpace(string(original)), "cache", "download"))}
+	downloadDir := filepath.ToSlash(filepath.Join(strings.TrimSpace(string(original)), "cache", "download"))
+	if !strings.HasPrefix(downloadDir, "/") {
+		downloadDir = "/" + downloadDir
+	}
+	proxy := url.URL{Scheme: "file", Path: downloadDir}
 	t.Setenv("GOPROXY", proxy.String())
 	t.Setenv("GOSUMDB", "off")
 	cache := filepath.Join(r.dir, ".cache", "mod")

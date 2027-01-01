@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -278,9 +279,32 @@ func FuzzDecodeIndex(f *testing.F) {
 
 func TestConcurrentWriteIndex(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "index.gz")
 	idx := validIndex()
 	errs := make(chan error, 8)
+	for i := range cap(errs) {
+		target := filepath.Join(dir, "index-"+strconv.Itoa(i)+".gz")
+		go func() { errs <- WriteIndex(target, idx) }()
+	}
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range cap(errs) {
+		if _, err := ReadIndex(filepath.Join(dir, "index-"+strconv.Itoa(i)+".gz")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != cap(errs) {
+		t.Fatal(entries, err)
+	}
+	// Windows MoveFileEx rejects lockless concurrent renames onto the exact same target;
+	// callers hold an OS sibling lock around same-target publication.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	sameDir := t.TempDir()
+	path := filepath.Join(sameDir, "index.gz")
 	for range cap(errs) {
 		go func() { errs <- WriteIndex(path, idx) }()
 	}
@@ -292,7 +316,7 @@ func TestConcurrentWriteIndex(t *testing.T) {
 	if _, err := ReadIndex(path); err != nil {
 		t.Fatal(err)
 	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+	if entries, err := os.ReadDir(sameDir); err != nil || len(entries) != 1 {
 		t.Fatal(entries, err)
 	}
 }

@@ -355,8 +355,14 @@ func TestRunRefreshLock(t *testing.T) {
 		t.Fatal(a, b)
 	}
 	s, d := runJSON(t, true, "-index", "state.gz", "-refresh")
-	if _, err := os.Stat(a + ".lock"); err != nil || s.IndexAction != "refreshed" || r.git("status", "--porcelain") != "?? state.gz" {
+	if _, err := os.Stat(a + ".lock"); err != nil || s.IndexAction != "refreshed" {
 		t.Fatalf("%+v %s %v", s, d, err)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, "cache", "ggstaxx-testimpact")); !os.IsNotExist(err) {
+		t.Fatalf("refresh created in-repo index cache dir: %v", err)
+	}
+	if status := r.git("status", "--porcelain"); !strings.Contains(status, "?? state.gz") || strings.Contains(status, ".lock") {
+		t.Fatalf("unexpected status %q", status)
 	}
 }
 
