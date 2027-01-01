@@ -59,6 +59,7 @@ type options struct {
 	junitPath      string
 	cachePath      string
 	noCache        bool
+	failed         bool
 	configPath     string
 	noConfig       bool
 	noSplit        string
@@ -89,7 +90,8 @@ func main() {
 	flag.StringVar(&o.eventsPath, "events", "", "write structured per-test execution events as JSONL")
 	flag.StringVar(&o.junitPath, "junit", "", "write JUnit XML test report to this path")
 	flag.StringVar(&o.cachePath, "cache", "", "custom path for the timing cache JSON file")
-	flag.BoolVar(&o.noCache, "no-cache", false, "disable reading and writing the timing cache")
+	flag.BoolVar(&o.failed, "failed", false, "rerun recorded failures for this checkout and build variant")
+	flag.BoolVar(&o.noCache, "no-cache", false, "disable timing and failure caches")
 	flag.StringVar(&o.configPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
 	flag.BoolVar(&o.noConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
 	flag.StringVar(&o.noSplit, "no-split", "", "regexp matching package import paths that should stay in a single process")
@@ -156,6 +158,14 @@ func (o *options) normalize() {
 }
 
 func run(ctx context.Context, o options, patterns []string) (bool, error) {
+	if o.failed && (o.noCache || o.planPath != "") {
+		return false, errors.New("-failed cannot be combined with -no-cache or -plan")
+	}
+	slash, alternative := runSeparators(o.run)
+	mixed := slash >= 0 && alternative
+	if mixed && o.failed {
+		return false, errors.New("-failed does not support -run with both top-level | and /")
+	}
 	repoRoot, modRoot := discoverRoots(ctx)
 	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig, modRoot)
 	if err != nil {
@@ -218,6 +228,9 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 		}
 	}
 	if plan.Selective() {
+		if mixed {
+			return false, errors.New("selective plans do not support -run with both top-level | and /")
+		}
 		if reason := o.planMismatch(ctx, repoRoot, modRoot, modPrefix, cfg, plan); reason != "" {
 			fmt.Fprintf(os.Stderr, "testfast: cannot use plan %s (%s); failing open to full run\n", o.planPath, reason)
 			plan = nil
@@ -230,7 +243,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	o.normalize()
 	var manifest planfmt.RunManifest
 	if o.eventsPath != "" {
-		manifest = planfmt.RunManifest{PlanMode: "full", Count: o.count, Filtered: o.run != "", DiscoveredInventory: make(map[string][]string)}
+		manifest = planfmt.RunManifest{PlanMode: "full", Count: o.count, Filtered: o.run != "" || o.failed, DiscoveredInventory: make(map[string][]string)}
 		if plan != nil {
 			manifest.PlanMode, manifest.PlanDigest = plan.Mode, plan.PlanDigest
 		}
@@ -249,19 +262,37 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	hasImpactPlan := plan.Selective()
 	topRunExpr, subSuffix := splitRunFilter(o.run)
 
-	var took map[string]map[string]time.Duration
+	var took timingCache
+	var timingPath, failurePath string
 	if !o.noCache {
-		took = readTimes(o.cachePath, modPrefix)
-	} else {
-		took = map[string]map[string]time.Duration{}
+		failurePath, err = failuresPath(o.cachePath, modPrefix, repoRoot)
+		var store FailureStore
+		if err == nil {
+			store, err = readFailures(ctx, failurePath, o.failed)
+		}
+		if err != nil {
+			if o.failed {
+				return false, fmt.Errorf("-failed: reading failure store: %w", err)
+			}
+			fmt.Fprintln(os.Stderr, "testfast: failure store disabled:", err)
+			failurePath = ""
+		} else {
+			pkgs = store.selectPackages(pkgs, o)
+			if o.failed && len(pkgs) == 0 {
+				return true, nil
+			}
+		}
+		timingPath, err = resolveTimesPath(o.cachePath, modPrefix)
+		if err == nil {
+			took, err = readTimes(ctx, timingPath)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "testfast: timing cache disabled:", err)
+			timingPath = ""
+		}
 	}
 
-	// Build packages with historically heavier packages first so the runner pool
-	// receives long-running parts as early as possible.
-	orderedPkgs := slices.Clone(pkgs)
-	slices.SortFunc(orderedPkgs, func(a, b *pkg) int {
-		return cmp.Compare(pkgEstimatedCost(took[b.key(o)]), pkgEstimatedCost(took[a.key(o)]))
-	})
+	orderedPkgs := orderedPackages(pkgs, took, o)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -293,7 +324,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 				if !popped {
 					return
 				}
-				times, events, out, flakies, execErr := executePartWithRetry(runCtx, p, o)
+				obs, events, out, flakies, execErr := executePartWithRetry(runCtx, p, o)
 				if ctx.Err() != nil {
 					return
 				}
@@ -317,11 +348,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 					}
 				}
 				allEvents = append(allEvents, events...)
-				k := p.key(o)
-				if results[k] == nil {
-					results[k] = map[string]time.Duration{}
-				}
-				maps.Copy(results[k], times)
+				p.pkg.collect(obs)
 				mu.Unlock()
 			}
 		})
@@ -340,6 +367,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			mu.Lock()
 			ok = false
 			failedSet[p.ImportPath] = struct{}{}
+			p.wildcard = true
 			allEvents = append(allEvents, planfmt.TestEvent{
 				Package: p.ImportPath,
 				Status:  "build_fail",
@@ -360,7 +388,10 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			fmt.Fprintf(os.Stderr, "testfast: %s\n", warn)
 			mu.Unlock()
 		}
-		if (hasImpactPlan || o.eventsPath != "") && o.run != "" && mode != "build_only" && len(selected) > 0 {
+		if o.failed {
+			selected, filtered = p.selectFailed()
+		}
+		if (o.failed || hasImpactPlan || o.eventsPath != "") && o.run != "" && mode != "build_only" && len(selected) > 0 {
 			matched, err := p.listTests(runCtx, cmp.Or(topRunExpr, "."))
 			if err != nil {
 				if ctx.Err() != nil || (o.failFast && runCtx.Err() != nil) {
@@ -369,6 +400,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 				mu.Lock()
 				ok = false
 				failedSet[p.ImportPath] = struct{}{}
+				p.wildcard = true
 				allEvents = append(allEvents, planfmt.TestEvent{
 					Package: p.ImportPath,
 					Status:  "build_fail",
@@ -384,19 +416,13 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 		}
 		p.planMode = mode
 		p.tests = selected
-		p.filtered = filtered
+		p.filtered = filtered || o.run != ""
 
 		if p.planMode == "build_only" {
 			return
 		}
-		partFiltered := o.run != "" || p.filtered
-		var pkgParts []part
 		keepSingle := (noSplitRe != nil && noSplitRe.MatchString(p.ImportPath)) || cfg.IsNoSplitPackage(p.ImportPath, modPrefix)
-		if keepSingle {
-			pkgParts = p.singlePart(took[p.key(o)], partFiltered, subSuffix)
-		} else {
-			pkgParts = p.split(took[p.key(o)], o.part, partFiltered, subSuffix)
-		}
+		pkgParts := p.schedule(took[p.key(o)], o.part, keepSingle, subSuffix)
 		if len(pkgParts) > 0 {
 			totalParts.Add(int64(len(pkgParts)))
 			q.Push(pkgParts...)
@@ -423,19 +449,28 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			fmt.Fprintln(os.Stderr, "testfast: writing junit xml:", err)
 		}
 	}
-	if !o.noCache {
-		pkgByKey := make(map[string]*pkg, len(pkgs))
-		for _, p := range pkgs {
-			pkgByKey[p.key(o)] = p
+	for _, p := range pkgs {
+		if len(p.setups) > 0 {
+			p.samples[planfmt.SetupTimingKey] = timingSample{Duration: medianSetup(p.setups)}
 		}
-		for k, times := range results {
-			var pruneKeep []string
-			if p := pkgByKey[k]; p != nil && o.run == "" && !p.filtered && p.planMode == "all" && len(p.discovered) > 0 {
-				pruneKeep = p.discovered
+		if len(p.samples) > 0 {
+			times := map[string]time.Duration{}
+			for name, s := range p.samples {
+				times[name] = s.Duration
 			}
-			took[k] = mergeTimingCache(took[k], times, pruneKeep)
+			results[p.key(o)] = times
 		}
-		if err := writeTimes(o.cachePath, modPrefix, took); err != nil {
+	}
+	if failurePath != "" {
+		if err := writeFailures(ctx, failurePath, pkgs, o); err != nil {
+			if o.failed {
+				return false, fmt.Errorf("-failed: saving failure store: %w", err)
+			}
+			fmt.Fprintln(os.Stderr, "testfast: failure store not saved:", err)
+		}
+	}
+	if timingPath != "" {
+		if err := writeTimes(ctx, timingPath, took, pkgs, o); err != nil {
 			fmt.Fprintln(os.Stderr, "testfast: timing cache not saved:", err)
 		}
 	}

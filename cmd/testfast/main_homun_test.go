@@ -200,22 +200,28 @@ func TestHomunMergeTimingCacheEMAInvariants(t *testing.T) {
 			"TestShared":           oldDur,
 			"TestDeleted":          500 * time.Millisecond,
 		}
-		cur := map[string]time.Duration{
-			planfmt.SetupTimingKey: 200 * time.Millisecond,
-			"TestShared":           newDur,
-			"TestBrandNew":         300 * time.Millisecond,
+		cur := map[string]timingSample{
+			planfmt.SetupTimingKey: {Duration: 200 * time.Millisecond},
+			"TestShared":           {Duration: newDur},
+			"TestBrandNew":         {Duration: 300 * time.Millisecond},
 		}
 		var keep []string
 		if prune {
 			keep = []string{"TestShared", "TestBrandNew"}
 		}
 
-		merged := mergeTimingCache(prev, cur, keep)
+		merged := mergeTimingCache(prev, prev, cur, keep)
+		next := merged["TestShared"]
+		t.Always("immediate_rise", newDur <= oldDur || next == newDur, "got %v", next)
+		t.Always("smooth_decay", newDur >= oldDur || (newDur <= next && next < oldDur), "got %v", next)
+		cur["TestShared"] = timingSample{Duration: newDur, OnlyIfSlower: true}
+		protected := mergeTimingCache(prev, prev, cur, keep)["TestShared"]
+		t.Always("crash_immunity", newDur >= oldDur || protected == oldDur, "got %v", protected)
 		lo, hi := min(oldDur, newDur), max(oldDur, newDur)
 		t.Always("ema_within_bounds", merged["TestShared"] >= lo && merged["TestShared"] <= hi,
 			"EMA %v outside [%v, %v]", merged["TestShared"], lo, hi)
 		t.Always("new_test_stored", merged["TestBrandNew"] == 300*time.Millisecond, "missing TestBrandNew")
-		t.Always("setup_preserved", merged[planfmt.SetupTimingKey] > 0, "setup lost")
+		t.Always("setup_preserved", merged[planfmt.SetupTimingKey] == 130*time.Millisecond, "setup lost")
 		_, hasDeleted := merged["TestDeleted"]
 		t.Always("prune_behavior_exact", hasDeleted != prune, "prune=%v hasDeleted=%v", prune, hasDeleted)
 	}, homun.WithChecks(150), homun.WithStrictCoverage())

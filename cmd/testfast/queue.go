@@ -56,10 +56,28 @@ func (q *partQueue) Pop(ctx context.Context) (part, bool) {
 
 type partHeap []part
 
-func (h partHeap) Len() int           { return len(h) }
-func (h partHeap) Less(i, j int) bool { return h[i].cost > h[j].cost }
-func (h partHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *partHeap) Push(x any)        { *h = append(*h, x.(part)) }
+func (h partHeap) Len() int { return len(h) }
+func (h partHeap) Less(i, j int) bool {
+	a, b := h[i], h[j]
+	if a.priority != b.priority {
+		return a.priority > b.priority
+	}
+	if a.cost != b.cost {
+		return a.cost > b.cost
+	}
+	if a.pkg == nil || b.pkg == nil {
+		return a.pkg != nil
+	}
+	if a.ImportPath != b.ImportPath {
+		return a.ImportPath < b.ImportPath
+	}
+	if len(a.tests) == 0 || len(b.tests) == 0 {
+		return len(a.tests) > len(b.tests)
+	}
+	return a.tests[0] < b.tests[0]
+}
+func (h partHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *partHeap) Push(x any)   { *h = append(*h, x.(part)) }
 func (h *partHeap) Pop() any {
 	old := *h
 	n := len(old)

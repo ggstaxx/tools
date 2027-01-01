@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -27,11 +28,16 @@ type pkg struct {
 	discovered      []string
 	planMode        string
 	filtered        bool
+	previous        map[string]FailureEntry
+	removed         []string
+	observations
+	setups []time.Duration
 }
 
 type part struct {
 	*pkg
 	tests     []string
+	priority  int
 	cost      time.Duration
 	allTests  bool // true when this single part runs the entire package unfiltered
 	subSuffix string
@@ -69,7 +75,7 @@ func (p *pkg) build(ctx context.Context, o options, buildOnly, hasImpactPlan boo
 		return nil
 	}
 	listExpr := "."
-	if !hasImpactPlan && o.eventsPath == "" && topRunExpr != "" {
+	if !o.failed && !hasImpactPlan && o.eventsPath == "" && topRunExpr != "" {
 		listExpr = topRunExpr
 	}
 	tests, err := p.listTests(ctx, listExpr)
@@ -109,44 +115,43 @@ func intersectTests(selected, allowed []string) []string {
 // pattern and the subtest suffix (including its leading '/'), matching
 // Go's testing.splitRegexp rules.
 func splitRunFilter(expr string) (topExpr, subSuffix string) {
-	if expr == "" {
-		return "", ""
+	slash, _ := runSeparators(expr)
+	if slash < 0 {
+		return expr, ""
 	}
-	paren := 0
-	inBracket := false
-	escaped := false
+	return expr[:slash], expr[slash:]
+}
+
+func runSeparators(expr string) (slash int, alternative bool) {
+	slash = -1
+	paren, bracket := 0, 0
 	for i := 0; i < len(expr); i++ {
-		c := expr[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if c == '\\' {
-			escaped = true
-			continue
-		}
-		if inBracket {
-			if c == ']' {
-				inBracket = false
-			}
-			continue
-		}
-		switch c {
+		switch expr[i] {
+		case '\\':
+			i++
 		case '[':
-			inBracket = true
+			bracket++
+		case ']':
+			bracket = max(0, bracket-1)
 		case '(':
-			paren++
+			if bracket == 0 {
+				paren++
+			}
 		case ')':
-			if paren > 0 {
+			if bracket == 0 {
 				paren--
 			}
 		case '/':
-			if paren == 0 {
-				return expr[:i], expr[i:]
+			if paren == 0 && bracket == 0 && slash < 0 {
+				slash = i
+			}
+		case '|':
+			if paren == 0 && bracket == 0 {
+				alternative = true
 			}
 		}
 	}
-	return expr, ""
+	return slash, alternative
 }
 
 func (p *pkg) key(o options) string {
@@ -172,9 +177,9 @@ func (p *pkg) singlePart(took map[string]time.Duration, filtered bool, subSuffix
 		var total time.Duration
 		for _, test := range p.tests {
 			if d, ok := took[test]; ok {
-				total += d
+				total = addCost(total, d)
 			} else {
-				total += newTest
+				total = addCost(total, newTest)
 			}
 		}
 		return []part{{
@@ -186,16 +191,20 @@ func (p *pkg) singlePart(took map[string]time.Duration, filtered bool, subSuffix
 		}}
 	}
 	// Filtered single-part still enforces MaxRunArgBytes.
-	return p.split(took, 24*time.Hour, true, subSuffix)
+	return p.split(took, math.MaxInt64, true, subSuffix)
 }
 
 func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered bool, subSuffix string) []part {
-	if len(p.tests) == 0 {
+	return p.splitNames(p.tests, took, want, filtered, subSuffix)
+}
+
+func (p *pkg) splitNames(names []string, took map[string]time.Duration, want time.Duration, filtered bool, subSuffix string) []part {
+	if len(names) == 0 {
 		return nil
 	}
 	cost := func(test string) time.Duration {
 		if d, ok := took[test]; ok {
-			return d
+			return clamp(d)
 		}
 		return newTest
 	}
@@ -203,12 +212,12 @@ func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered 
 	maxPayload := max(planfmt.MaxRunArgBytes-overhead, 1)
 	var total time.Duration
 	var totalBytes int
-	for _, test := range p.tests {
-		total += cost(test)
+	for _, test := range names {
+		total = addCost(total, cost(test))
 		totalBytes += len(regexp.QuoteMeta(test)) + 1
 	}
-	want = max(want, time.Millisecond, 2*took[planfmt.SetupTimingKey])
-	n := int((total + want - 1) / want)
+	want = max(want, time.Millisecond, 2*clamp(took[planfmt.SetupTimingKey]))
+	n := int(min(1+(total-1)/want, time.Duration(len(names))))
 	if n < 1 {
 		n = 1
 	}
@@ -216,12 +225,12 @@ func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered 
 		minByBytes := (totalBytes + maxPayload - 1) / maxPayload
 		n = max(n, minByBytes)
 	}
-	n = min(n, len(p.tests))
+	n = min(n, len(names))
 	parts := make([]part, n)
 	if n == 1 && !filtered {
 		parts[0] = part{
 			pkg:       p,
-			tests:     slices.Clone(p.tests),
+			tests:     slices.Clone(names),
 			cost:      total,
 			allTests:  true,
 			subSuffix: subSuffix,
@@ -229,7 +238,7 @@ func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered 
 		return parts
 	}
 	partBytes := make([]int, n)
-	for _, test := range slices.SortedStableFunc(slices.Values(p.tests), func(a, b string) int { return cmp.Compare(cost(b), cost(a)) }) {
+	for _, test := range slices.SortedStableFunc(slices.Values(names), func(a, b string) int { return cmp.Compare(cost(b), cost(a)) }) {
 		qLen := len(regexp.QuoteMeta(test))
 		least := -1
 		for i := range parts {
@@ -254,16 +263,67 @@ func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered 
 			addLen++
 		}
 		parts[least].tests = append(parts[least].tests, test)
-		parts[least].cost += cost(test)
+		parts[least].cost = addCost(parts[least].cost, cost(test))
 		partBytes[least] += addLen
 	}
 	for i := range parts {
 		parts[i].pkg = p
 		parts[i].subSuffix = subSuffix
 	}
-	return parts
+	return slices.DeleteFunc(parts, func(p part) bool { return len(p.tests) == 0 })
 }
 
 func (p part) runRegexp() string {
 	return planfmt.AnchoredRunRegexp(p.tests) + p.subSuffix
+}
+
+func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single bool, suffix string) []part {
+	// A build failure or deleted last test can leave just TestMain to recheck.
+	if len(p.tests) == 0 && !p.filtered && len(p.previous) > 0 {
+		return []part{{pkg: p, allTests: true, priority: 2}}
+	}
+	var first, rest []string
+	_, all := p.previous["*"]
+	for _, name := range p.tests {
+		if _, ok := p.previous[name]; ok {
+			first = append(first, name)
+		} else {
+			rest = append(rest, name)
+		}
+	}
+	var parts []part
+	switch {
+	case single:
+		parts = p.singlePart(took, p.filtered, suffix)
+	case len(first) > 0 && !all:
+		// Both groups must use explicit regexps, even when each fits in one part.
+		parts = p.splitNames(first, took, math.MaxInt64, true, suffix)
+		for i := range parts {
+			parts[i].priority = 2
+		}
+		parts = append(parts, p.splitNames(rest, took, want, true, suffix)...)
+		return parts
+	default:
+		parts = p.split(took, want, p.filtered, suffix)
+	}
+	if all || len(first) > 0 {
+		for i := range parts {
+			parts[i].priority = 2
+		}
+	}
+	return parts
+}
+
+func orderedPackages(pkgs []*pkg, took timingCache, o options) []*pkg {
+	ordered := slices.Clone(pkgs)
+	slices.SortFunc(ordered, func(a, b *pkg) int {
+		if (len(a.previous) > 0) != (len(b.previous) > 0) {
+			if len(a.previous) > 0 {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(pkgEstimatedCost(took[b.key(o)]), pkgEstimatedCost(took[a.key(o)])), strings.Compare(a.ImportPath, b.ImportPath))
+	})
+	return ordered
 }

@@ -23,10 +23,12 @@ import (
 // executePartWithRetry runs p and, when it fails, reruns what is not settled:
 // tests that failed plus tests a crash, timeout, or early exit kept from
 // reporting a result. A part only passes once every one of its tests has.
-func executePartWithRetry(ctx context.Context, p part, o options) (map[string]time.Duration, []planfmt.TestEvent, string, []flakyRecord, error) {
+func executePartWithRetry(ctx context.Context, p part, o options) (observations, []planfmt.TestEvent, string, []flakyRecord, error) {
 	times, events, out, err := p.exec(ctx, o)
+	var obs observations
+	obs.observe(times, events)
 	if err == nil || o.retry <= 0 || ctx.Err() != nil {
-		return times, events, out, nil, err
+		return obs, events, out, nil, err
 	}
 
 	var settled []planfmt.TestEvent
@@ -85,11 +87,11 @@ func executePartWithRetry(ctx context.Context, p part, o options) (map[string]ti
 		cur = next
 		var rTimes map[string]time.Duration
 		rTimes, events, out, err = cur.exec(ctx, o)
-		maps.Copy(times, rTimes)
+		obs.observe(rTimes, events)
 	}
 
 	if err != nil {
-		return times, append(settled, events...), out, flakies, err
+		return obs, append(settled, events...), out, flakies, err
 	}
 	settle(events)
 	if pkgFailure || len(flakies) == 0 {
@@ -100,7 +102,7 @@ func executePartWithRetry(ctx context.Context, p part, o options) (map[string]ti
 			Detail:  fmt.Sprintf("passed on retry %d/%d", attempt, o.retry),
 		})
 	}
-	return times, settled, out, flakies, nil
+	return obs, settled, out, flakies, nil
 }
 
 // unsettledTests returns the tests of planned that failed or reported fewer
@@ -219,7 +221,11 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 		"-test.parallel", strconv.Itoa(max(2*runtime.NumCPU()/o.jobs, 2)),
 	}
 	if !p.allTests {
-		args = append(args, "-test.run", p.runRegexp())
+		expr := p.runRegexp()
+		if len(expr) > planfmt.MaxRunArgBytes {
+			return nil, nil, "", fmt.Errorf("-run argument exceeds %d bytes", planfmt.MaxRunArgBytes)
+		}
+		args = append(args, "-test.run", expr)
 	}
 	if o.short {
 		args = append(args, "-test.short")
@@ -242,4 +248,80 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 		events[i].Output = indexfmt.RedactGoFlags(events[i].Output)
 	}
 	return times, events, indexfmt.RedactGoFlags(planfmt.DisplayTestOutput(outStr)), err
+}
+
+// observations includes every attempt, even when the public event stream
+// reports only a settled retry. Each parent belongs to exactly one part.
+type observations struct {
+	samples  map[string]timingSample
+	outcomes map[string]outcome
+	wildcard bool
+}
+
+type outcome struct {
+	passes          int
+	unclean, failed bool
+}
+
+func (r *observations) observe(times map[string]time.Duration, events []planfmt.TestEvent) {
+	if r.samples == nil {
+		r.samples = map[string]timingSample{}
+		r.outcomes = map[string]outcome{}
+	}
+	if setup, ok := times[planfmt.SetupTimingKey]; ok {
+		r.samples[planfmt.SetupTimingKey] = timingSample{Duration: clamp(setup)}
+	}
+	for _, e := range events {
+		name := planfmt.TopLevelParent(e.Test)
+		v := r.outcomes[name]
+		_, measured := times[name]
+		switch {
+		case e.Cached || e.Status == "cached":
+			v.unclean = true
+			measured = false
+		case e.Status == "panic" || e.Status == "timeout" || e.Status == "no_event" || e.Status == "build_fail":
+			r.wildcard = true
+			v.failed = true
+			measured = e.DurationMs > 0
+		case e.Status == "fail" || e.Status == "flaky" || e.FirstAttemptFailed:
+			v.failed = true
+		case e.Status == "pass":
+			if name == e.Test {
+				v.passes++
+			}
+		default:
+			v.unclean = true
+			measured = false
+		}
+		if name == "" {
+			continue
+		}
+		r.outcomes[name] = v
+		// Only actual top-level results appear in times. Use event durations
+		// because the parser's map holds just the last result for -count.
+		s, seen := r.samples[name]
+		if name == e.Test && measured {
+			ms := min(max(e.DurationMs, 0), float64(maxTimingDuration/time.Millisecond))
+			s.Duration = max(s.Duration, time.Duration(ms*float64(time.Millisecond)))
+			seen = true
+		}
+		if seen {
+			s.OnlyIfSlower = v.failed
+			r.samples[name] = s
+		}
+	}
+}
+
+func (p *pkg) collect(obs observations) {
+	if p.samples == nil {
+		p.samples = map[string]timingSample{}
+		p.outcomes = map[string]outcome{}
+	}
+	if setup, ok := obs.samples[planfmt.SetupTimingKey]; ok {
+		p.setups = append(p.setups, setup.Duration)
+		delete(obs.samples, planfmt.SetupTimingKey)
+	}
+	maps.Copy(p.samples, obs.samples)
+	maps.Copy(p.outcomes, obs.outcomes)
+	p.wildcard = p.wildcard || obs.wildcard
 }

@@ -1,38 +1,58 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"maps"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/cachelock"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
-// mergeTimingCache blends newly observed timings into the previous cache using
-// an exponential moving average (0.7*old + 0.3*new) and prunes obsolete test
-// keys when pruneKeep lists the full current inventory of the package.
-func mergeTimingCache(prev, current map[string]time.Duration, pruneKeep []string) map[string]time.Duration {
-	out := make(map[string]time.Duration, len(prev)+len(current))
-	maps.Copy(out, prev)
-	for name, d := range current {
-		if old, ok := out[name]; ok && old > 0 {
-			out[name] = (7*old + 3*d) / 10
-		} else {
-			out[name] = d
+const maxTimingDuration = 24 * time.Hour
+
+type timingSample struct {
+	Duration     time.Duration
+	OnlyIfSlower bool
+}
+type timingCache map[string]map[string]time.Duration
+
+func clamp(d time.Duration) time.Duration          { return min(max(d, 0), maxTimingDuration) }
+func addCost(total, d time.Duration) time.Duration { return total + min(clamp(d), math.MaxInt64-total) }
+
+// Replay against the latest values. Only the original reader's keys are
+// eligible for pruning, even when a sibling checkout added more meanwhile.
+func mergeTimingCache(latest, snapshot map[string]time.Duration, current map[string]timingSample, pruneKeep []string) map[string]time.Duration {
+	out := make(map[string]time.Duration, len(latest))
+	for k, v := range latest {
+		out[k] = clamp(v)
+	}
+	for k, s := range current {
+		old, d := out[k], clamp(s.Duration)
+		switch {
+		case s.OnlyIfSlower && d <= old:
+			continue
+		case old == 0:
+			out[k] = d
+		case k == planfmt.SetupTimingKey:
+			out[k] = (7*old + 3*d) / 10
+		default:
+			out[k] = max(d, (3*old+d)/4)
 		}
 	}
 	if len(pruneKeep) > 0 {
-		keepSet := make(map[string]struct{}, len(pruneKeep)+1)
-		keepSet[planfmt.SetupTimingKey] = struct{}{}
-		for _, name := range pruneKeep {
-			keepSet[name] = struct{}{}
+		keep := map[string]bool{planfmt.SetupTimingKey: true}
+		for _, k := range pruneKeep {
+			keep[k] = true
 		}
-		for k := range out {
-			if _, ok := keepSet[k]; !ok {
+		for k := range snapshot {
+			if !keep[k] {
 				delete(out, k)
 			}
 		}
@@ -44,10 +64,15 @@ func pkgEstimatedCost(took map[string]time.Duration) time.Duration {
 	var sum time.Duration
 	for k, d := range took {
 		if k != planfmt.SetupTimingKey {
-			sum += d
+			sum = addCost(sum, d)
 		}
 	}
 	return sum
+}
+
+func medianSetup(ds []time.Duration) time.Duration {
+	slices.Sort(ds)
+	return (clamp(ds[(len(ds)-1)/2]) + clamp(ds[len(ds)/2])) / 2
 }
 
 func resolveTimesPath(customPath, modPrefix string) (string, error) {
@@ -65,36 +90,69 @@ func resolveTimesPath(customPath, modPrefix string) (string, error) {
 	return filepath.Join(dir, "ggstaxx-testfast", slug+"-times.json"), nil
 }
 
-func readTimes(customPath, modPrefix string) map[string]map[string]time.Duration {
-	times := map[string]map[string]time.Duration{}
-	if path, err := resolveTimesPath(customPath, modPrefix); err == nil {
-		if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &times) != nil {
-			clear(times)
+func loadTimes(path string) (timingCache, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return timingCache{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var raw map[string]map[string]*time.Duration
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	invalid := errors.New("invalid null timing cache value")
+	if raw == nil {
+		return nil, invalid
+	}
+	times := timingCache{}
+	for k, m := range raw {
+		if m == nil {
+			return nil, invalid
+		}
+		times[k] = map[string]time.Duration{}
+		for name, d := range m {
+			if d == nil {
+				return nil, invalid
+			}
+			times[k][name] = clamp(*d)
 		}
 	}
-	return times
+	return times, nil
 }
 
-func writeTimes(customPath, modPrefix string, times map[string]map[string]time.Duration) error {
-	path, err := resolveTimesPath(customPath, modPrefix)
-	if err != nil {
+func readTimes(ctx context.Context, path string) (timingCache, error) {
+	var times timingCache
+	err := cachelock.WithLock(ctx, path, func() error {
+		var err error
+		times, err = loadTimes(path)
 		return err
-	}
-	data, err := json.Marshal(times)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + "." + strconv.Itoa(os.Getpid())
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	})
+	return times, err
+}
+
+func writeTimes(ctx context.Context, path string, snapshot timingCache, pkgs []*pkg, o options) error {
+	return cachelock.WithLock(ctx, path, func() error {
+		latest, err := loadTimes(path)
+		if err != nil {
+			return err
+		}
+		for _, p := range pkgs {
+			if len(p.samples) == 0 {
+				continue
+			}
+			var keep []string
+			if o.run == "" && !p.filtered && p.planMode == "all" {
+				keep = p.discovered
+			}
+			k := p.key(o)
+			latest[k] = mergeTimingCache(latest[k], snapshot[k], p.samples, keep)
+		}
+		data, err := json.Marshal(latest)
+		if err != nil {
+			return err
+		}
+		return cachelock.AtomicReplace(path, data)
+	})
 }
