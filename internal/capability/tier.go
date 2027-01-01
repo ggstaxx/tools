@@ -35,6 +35,9 @@ func (t Tier) Rank() int {
 	}
 }
 
+// Worst joins valid tiers by maximum rank. Unknown is absorbing, and invalid
+// inputs normalize to Unknown. The join is associative, commutative and
+// idempotent over valid tiers.
 func Worst(a, b Tier) Tier {
 	if !a.Valid() || !b.Valid() {
 		return TierUnknown
@@ -43,4 +46,35 @@ func Worst(a, b Tier) Tier {
 		return a
 	}
 	return b
+}
+
+// CurrentRulesVersion changes whenever the eligibility rules change.
+const CurrentRulesVersion = 1
+
+// PackageInput identifies one test binary. Root is the checkout root used for
+// symbol and audit paths (default ModuleDir). LinkedPackages can supplement
+// the graph from go list with exact test variant IDs or ordinary import paths.
+type PackageInput struct {
+	ModuleDir, Root, ImportPath, Tags string
+	LinkedPackages                    []string
+}
+
+type CohortInput struct {
+	CoveredSymbols                              []string // slash-separated relPath::Name or relPath::Recv.Name
+	Uncertain, AssetOrBinaryConsumer, AlwaysAll bool
+}
+
+type Result struct {
+	Tier                Tier
+	CacheEligible       bool
+	Reasons, AllReasons []string
+	AuditFindings       []AuditFinding
+}
+
+type AuditFinding struct {
+	Kind          string // exec, file_read or process_global
+	Confidence    string // high or advisory
+	Package, File string
+	Line          int
+	Detail        string
 }
