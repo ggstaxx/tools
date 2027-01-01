@@ -1,9 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -13,38 +15,96 @@ import (
 )
 
 func runExplainCmd(args []string) error {
+	return explain(args, os.Stdout, os.Stderr)
+}
+
+func explain(args []string, out, diagnostics io.Writer) error {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	fs.SetOutput(diagnostics)
+	tiers := fs.Bool("tiers", false, "show static cache eligibility and top blockers (requires -index)")
 	indexPath := fs.String("index", "", "optional coverage index for cohort tier summary")
 	planPath := fs.String("plan", "", "path to plan.json")
 	pkgFilter := fs.String("pkg", "", "optional package import path or substring filter")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *planPath == "" {
-		return fmt.Errorf("explain requires -plan")
+	if *tiers && *indexPath == "" {
+		return fmt.Errorf("-tiers requires -index")
 	}
-	plan, err := planfmt.ReadPlan(*planPath)
-	if err != nil {
-		return err
+	var plan *planfmt.Plan
+	if *planPath != "" {
+		var err error
+		plan, err = planfmt.ReadPlan(*planPath)
+		if err != nil {
+			return err
+		}
+	} else if !*tiers {
+		return fmt.Errorf("explain requires -plan or -tiers")
 	}
 	if *indexPath != "" {
 		idx, err := indexfmt.ReadIndex(*indexPath)
 		if err != nil {
 			return err
 		}
-		if idx.ModulePath != plan.ModulePath || idx.BaseCommit != plan.IndexCommit || idx.BuildIdentity.Digest() != plan.BuildIdentityDigest {
+		if plan != nil && (idx.Scope != plan.Scope || idx.ModulePath != plan.ModulePath || idx.BaseCommit != plan.IndexCommit || idx.BuildIdentity.Digest() != plan.BuildIdentityDigest) {
 			return fmt.Errorf("index does not match plan")
 		}
 		var cohorts []Cohort
 		for _, c := range idx.Cohorts {
 			pkg := idx.Packages[c.PkgID]
-			if _, ok := plan.Packages[pkg]; ok && strings.Contains(pkg, *pkgFilter) {
+			if plan != nil {
+				if _, ok := plan.Packages[pkg]; !ok {
+					continue
+				}
+			}
+			if strings.Contains(pkg, *pkgFilter) {
 				cohorts = append(cohorts, c)
 			}
 		}
-		fmt.Println(tierSummary(cohorts))
+		if *tiers {
+			if _, err := fmt.Fprintf(out, "Index: %s (module=%s scope=%s pkg=%q)\n%s", idx.BaseCommit, idx.ModulePath, idx.Scope, *pkgFilter, tierHistogram(cohorts)); err != nil {
+				return err
+			}
+		} else if _, err := fmt.Fprintln(out, tierSummary(cohorts)); err != nil {
+			return err
+		}
 	}
-	return writeExplain(os.Stdout, plan, *pkgFilter)
+	if plan == nil {
+		return nil
+	}
+	return writeExplain(out, plan, *pkgFilter)
+}
+
+func tierHistogram(cohorts []Cohort) string {
+	counts := map[string]int{}
+	eligible := 0
+	for _, c := range cohorts {
+		if c.CacheEligible {
+			eligible++
+			continue
+		}
+		seen := map[string]bool{}
+		for _, reason := range c.TierReasons {
+			if reason != "" && !seen[reason] {
+				counts[reason]++
+				seen[reason] = true
+			}
+		}
+	}
+	reasons := slices.SortedFunc(maps.Keys(counts), func(a, b string) int {
+		return cmp.Or(cmp.Compare(counts[b], counts[a]), cmp.Compare(a, b))
+	})
+	var b strings.Builder
+	fmt.Fprintf(&b, "Total cohorts: %d\n%s\n", len(cohorts), tierSummary(cohorts))
+	fmt.Fprintf(&b, "Static cache eligibility: %d/%d (%.1f%%), before runtime gates\n", eligible, len(cohorts), 100*float64(eligible)/float64(max(1, len(cohorts))))
+	fmt.Fprintln(&b, "Top blockers (blocked cohorts):")
+	if len(reasons) == 0 {
+		fmt.Fprintln(&b, "  (no recorded reasons)")
+	}
+	for _, reason := range reasons[:min(15, len(reasons))] {
+		fmt.Fprintf(&b, "  %d  %s\n", counts[reason], reason)
+	}
+	return b.String()
 }
 
 func indexedSkipped(p *planfmt.Plan) int {

@@ -379,3 +379,40 @@ func FuzzDecodePortableVerdicts(f *testing.F) {
 		}
 	})
 }
+
+func TestRulesV1ProbeMiss(t *testing.T) {
+	ctx := t.Context()
+	row := example("rules-v1")
+	if row.CapabilityRulesVersion != 1 || indexfmt.CurrentCapabilityRulesVersion != 2 {
+		t.Fatal("expected v1 fixture and v2 current rules")
+	}
+	for _, source := range []string{"local", "portable"} {
+		t.Run(source, func(t *testing.T) {
+			store := Store{Root: t.TempDir(), Mode: ModeReadWrite}
+			var bundle *PortableBundle
+			if source == "local" {
+				must(t, store.RecordTrace(ctx, row.Trace()))
+				must(t, store.WritePass(ctx, row))
+			} else {
+				path := filepath.Join(t.TempDir(), "bundle.gz")
+				must(t, SavePortable(path, "", []PassRow{row}))
+				var err error
+				bundle, err = LoadPortable(path)
+				must(t, err)
+			}
+			// Hold even the cone and binary digests constant to isolate key versioning.
+			trace := row.Trace()
+			old, err := Probe(ctx, &store, bundle, CheckTrust, 0, "", trace, row.BinaryDigest)
+			must(t, err)
+			if !old.Hit || !old.Skip {
+				t.Fatalf("v1 fixture missed: %+v", old)
+			}
+			trace.CapabilityRulesVersion = indexfmt.CurrentCapabilityRulesVersion
+			got, err := Probe(ctx, &store, bundle, CheckTrust, 0, "", trace, row.BinaryDigest)
+			must(t, err)
+			if got.Hit || got.Skip || !got.Verify || got.Key == old.Key {
+				t.Fatalf("v1 pass reused: %+v", got)
+			}
+		})
+	}
+}

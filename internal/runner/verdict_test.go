@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/verdict"
 )
 
@@ -124,5 +127,71 @@ func TestB(t *testing.T){
 				t.Fatalf("lost genuine failure: %+v", events)
 			}
 		})
+	}
+}
+
+func TestRulesV1RequiresExecution(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", "")
+	ctx := t.Context()
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.org/m\n\ngo 1.25\n",
+		"m.go":   "package m\nfunc F() int{return 1}\n",
+		"m_test.go": `package m
+import "testing"
+func TestF(t *testing.T){if F()!=1{t.Fail()}}`,
+	})
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := filepath.Join(t.TempDir(), "test.exe")
+	cmd := exec.CommandContext(ctx, "go", "test", "-c", "-o", bin, ".")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	digest, err := verdict.HashBinary(bin)
+	check(err)
+	cfg := config.Default()
+	id, err := indexfmt.CurrentBuildIdentity(ctx, dir, "")
+	check(err)
+	const mod = "example.org/m"
+	if indexfmt.CurrentCapabilityRulesVersion != 2 {
+		t.Fatal("expected v2 rules")
+	}
+	for _, version := range []int{1, indexfmt.CurrentCapabilityRulesVersion} {
+		input := verdict.ConeInput{ModRoot: dir, Package: mod, BuildIdentity: id, ConfigDigest: cfg.IndexDigest(mod), AnalysisVersion: indexfmt.CurrentAnalysisVersion, CapabilityRulesVersion: version, CoveredSymbols: []string{"m.go::F"}}
+		cone, err := verdict.ComputeConeDigest(ctx, input)
+		check(err)
+		row := verdict.PassRow{Package: mod, Tests: []string{"TestF"}, CoveredSymbols: input.CoveredSymbols, ConeDigest: cone, BinaryDigest: digest, ConfigDigest: input.ConfigDigest, BuildIdentityDigest: id.Digest(), AnalysisVersion: input.AnalysisVersion, CapabilityRulesVersion: version, ExecFlags: verdict.ExecFlags{Count: 1, TimeoutMs: verdict.DefaultTestTimeout.Milliseconds()}, Origin: "executed", RecordedAt: time.Now().Format(time.RFC3339Nano)}
+		row.Key = verdict.ComputeVerdictKey(row.Trace(), digest)
+		for _, source := range []string{"local", "portable"} {
+			v := VerdictOptions{Explicit: true, Enabled: true, Dir: t.TempDir(), Check: string(verdict.CheckTrust)}
+			if source == "portable" {
+				v.In = filepath.Join(t.TempDir(), "bundle.gz")
+				check(verdict.SavePortable(v.In, "", []verdict.PassRow{row}))
+			} else {
+				store := verdict.Store{Root: v.Dir, Mode: verdict.ModeReadWrite}
+				check(store.RecordTrace(ctx, row.Trace()))
+				check(store.WritePass(ctx, row))
+			}
+			run, err := v.start(cfg, dir)
+			check(err)
+			run.module, run.identity, run.stderr = mod, id, io.Discard
+			p := pkg{bin: bin, ImportPath: mod, tests: row.Tests}
+			matches := run.beforeBuild(ctx, mod)
+			parts, left := p.verdictParts(matches, nil, false)
+			if version == 1 {
+				if len(matches) != 0 || len(parts) != 0 || !slices.Equal(left, row.Tests) {
+					t.Fatalf("%s v1 reduced execution: %v %v", source, parts, left)
+				}
+			} else if len(parts) != 1 || len(left) != 0 || len(matches[0].probeHit(ctx)) != 1 || !matches[0].probe.Hit {
+				t.Fatalf("%s v2 control did not hit", source)
+			}
+		}
 	}
 }

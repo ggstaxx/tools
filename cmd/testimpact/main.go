@@ -9,6 +9,7 @@
 //	testimpact plan         [flags] [packages...]  generate a testfast plan.json from base..head
 //	testimpact explain      [flags]                explain a plan.json (savings, widening causes, per-pkg reasons)
 //	testimpact shadow       [flags]                evaluate missed failures against testfast -events
+//	testimpact init         [flags]                generate a starter config
 //	testimpact check-config [flags]                validate config globs, regexps, and package patterns
 package main
 
@@ -45,6 +46,8 @@ func main() {
 		err = runExplainCmd(os.Args[2:])
 	case "shadow":
 		err = runShadowCmd(os.Args[2:])
+	case "init":
+		err = initConfig(ctx, os.Args[2:], os.Stdout, os.Stderr)
 	case "check-config":
 		err = runCheckConfigCmd(ctx, os.Args[2:])
 	case "version", "-version", "--version":
@@ -65,5 +68,5 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: testimpact <index|affected|merge|plan|explain|shadow|check-config|version> [flags] [args...]")
+	fmt.Fprintln(os.Stderr, "usage: testimpact <index|affected|merge|plan|explain|shadow|init|check-config|version> [flags] [args...]")
 }

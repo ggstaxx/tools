@@ -19,7 +19,13 @@ func runCheckConfigCmd(ctx context.Context, args []string) error {
 }
 
 func checkConfig(ctx context.Context, args []string, out io.Writer) error {
+	return checkConfigWithWriters(ctx, args, out, os.Stderr)
+}
+
+func checkConfigWithWriters(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	fs := flag.NewFlagSet("check-config", flag.ContinueOnError)
+	fs.SetOutput(diagnostics)
+	suggest := fs.Bool("suggest", false, "emit YAML suggestions for unmatched audit findings")
 	audit := fs.Bool("audit", false, "report unconfigured test capabilities")
 	strict := fs.Bool("strict", false, "fail on high-confidence audit findings")
 	indexPath := fs.String("index", "", "optional coverage index for audit")
@@ -29,8 +35,8 @@ func checkConfig(ctx context.Context, args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if !*audit && (*strict || *indexPath != "") {
-		return fmt.Errorf("-strict and -index require -audit")
+	if !*audit && (*suggest || *strict || *indexPath != "") {
+		return fmt.Errorf("-suggest, -strict and -index require -audit")
 	}
 	repoRoot, modRoot, modRel, err := resolveModuleLayout(ctx)
 	if err != nil {
@@ -53,10 +59,21 @@ func checkConfig(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("config validation failed:\n  - %s", strings.Join(issues, "\n  - "))
 	}
 	if *audit {
-		high, err := auditConfig(ctx, out, graph, cfg, repoRoot, modRoot, *tags, *indexPath)
+		report, err := collectAudit(ctx, graph, cfg, repoRoot, modRoot, *tags, *indexPath)
 		if err != nil {
 			return err
 		}
+		if *suggest {
+			data, err := suggestions(graph, report.findings, nil, false)
+			if err != nil {
+				return err
+			}
+			if _, err = out.Write(data); err != nil {
+				return err
+			}
+			out = diagnostics
+		}
+		high := report.render(out)
 		if *strict && high > 0 {
 			return fmt.Errorf("config audit: %d high-confidence findings", high)
 		}
@@ -70,23 +87,29 @@ func checkConfig(ctx context.Context, args []string, out io.Writer) error {
 	return nil
 }
 
-func auditConfig(ctx context.Context, out io.Writer, graph *pkgGraph, cfg *config.Config, root, modDir, tags, indexPath string) (int, error) {
+type auditReport struct {
+	index    *indexfmt.Index
+	findings []capability.AuditFinding
+}
+
+func collectAudit(ctx context.Context, graph *pkgGraph, cfg *config.Config, root, modDir, tags, indexPath string) (auditReport, error) {
+	var report auditReport
 	covered := map[string][]string{}
 	if indexPath != "" {
 		idx, err := indexfmt.ReadIndex(indexPath)
 		if err != nil {
-			return 0, err
+			return auditReport{}, err
 		}
 		if idx.ModulePath != graph.modPath || idx.ModuleRel != graph.modRel {
-			return 0, fmt.Errorf("audit index module mismatch")
+			return auditReport{}, fmt.Errorf("audit index module mismatch")
 		}
 		for i, hits := range coveredSymbols(idx) {
 			pkg := idx.Packages[idx.Cohorts[i].PkgID]
 			covered[pkg] = append(covered[pkg], hits...)
 		}
-		fmt.Fprintln(out, tierSummary(idx.Cohorts))
+		report.index = idx
 	}
-	high := 0
+
 	known := graph.knownPackages()
 	for _, pkg := range known {
 		node := graph.nodes[pkg]
@@ -95,40 +118,53 @@ func auditConfig(ctx context.Context, out io.Writer, graph *pkgGraph, cfg *confi
 		}
 		a, err := capability.Load(ctx, capability.PackageInput{Root: root, ModuleDir: modDir, ImportPath: pkg, Tags: tags})
 		if err != nil {
-			return 0, fmt.Errorf("audit %s: %w", pkg, err)
+			return auditReport{}, fmt.Errorf("audit %s: %w", pkg, err)
 		}
 		assets, binaries := cfg.DependencyConsumer(pkg, graph.modPath)
 		always := cfg.IsAlwaysAllPackage(pkg, graph.modPath)
 		result := a.Analyze(capability.CohortInput{CoveredSymbols: covered[pkg], AlwaysAll: always, AssetOrBinaryConsumer: assets || binaries})
 		for _, f := range result.AuditFindings {
-			var rule string
 			switch f.Kind {
 			case "exec":
 				if binaries || always {
 					continue
 				}
-				rule = "deps.binaries or tests.always_all"
 			case "file_read":
 				consumers, _ := cfg.MatchAssetConsumers(f.Path, graph.modPath, known)
 				if always || slices.Contains(consumers, pkg) {
 					continue
 				}
-				rule = "deps.assets or tests.always_all"
 			case "process_global":
 				if cfg.IsNoSplitPackage(pkg, graph.modPath) {
 					continue
 				}
-				rule = "tests.no_split"
 			default:
 				continue
 			}
-			confidence := f.Confidence
-			if confidence == "high" {
-				high++
-				confidence = "high-confidence"
-			}
-			fmt.Fprintf(out, "%s:%d: %s %s (%s): %s; configure %s\n", f.File, f.Line, confidence, f.Kind, pkg, f.Detail, rule)
+			f.Package = pkg
+			report.findings = append(report.findings, f)
 		}
 	}
-	return high, nil
+	return report, nil
+}
+
+func (r auditReport) render(out io.Writer) int {
+	if r.index != nil {
+		fmt.Fprintln(out, tierSummary(r.index.Cohorts))
+	}
+	rules := map[string]string{
+		"exec":           "deps.binaries or tests.always_all",
+		"file_read":      "deps.assets or tests.always_all",
+		"process_global": "tests.no_split",
+	}
+	high := 0
+	for _, f := range r.findings {
+		confidence := f.Confidence
+		if confidence == "high" {
+			high++
+			confidence = "high-confidence"
+		}
+		fmt.Fprintf(out, "%s:%d: %s %s (%s): %s; configure %s\n", f.File, f.Line, confidence, f.Kind, f.Package, f.Detail, rules[f.Kind])
+	}
+	return high
 }

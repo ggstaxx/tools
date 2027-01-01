@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ggstaxx/tools/internal/capability"
+	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 )
 
@@ -48,6 +49,18 @@ func TestAudit(t *testing.T){
 	}
 	audit(true, "-strict")
 	audit(true, "-index", "missing.gz")
+	var yaml, diagnostics strings.Builder
+	err := checkConfigWithWriters(t.Context(), []string{"-audit", "-suggest", "-index", r.index, "-strict"}, &yaml, &diagnostics)
+	if err == nil || !strings.Contains(err.Error(), "high-confidence") || !strings.Contains(diagnostics.String(), "tiers:") {
+		t.Fatalf("strict audit: %v %s", err, &diagnostics)
+	}
+	suggested, err := config.DecodeBytes([]byte(yaml.String()))
+	if err != nil || !strings.Contains(yaml.String(), "# Review exec") || len(suggested.Deps.Binaries) != 0 || !slices.Equal(suggested.Tests.NoSplit, []string{"pkg/p"}) || len(suggested.Deps.Assets) != 1 {
+		t.Fatalf("suggestions: %v %s", err, &yaml)
+	}
+	if err := checkConfig(t.Context(), []string{"-suggest"}, &yaml); err == nil {
+		t.Fatal("accepted -suggest without -audit")
+	}
 	const partial = `tests:
   no_split: [pkg/...]
 deps:
@@ -137,4 +150,29 @@ func BenchmarkIndexCapabilities(b *testing.B) {
 		}
 	}
 	b.Logf("additional capability analysis per index (1 package, 1 cohort): %v", b.Elapsed()/time.Duration(b.N))
+}
+
+func TestSuggestedAssetGroups(t *testing.T) {
+	graph := buildPkgGraph("m", []pkgGraphNode{{ImportPath: "m"}, {ImportPath: "m/p"}})
+	var findings []capability.AuditFinding
+	for _, pkg := range []string{"m/p", "m", "m/p"} {
+		for _, path := range []string{"data/[a]*?.txt", `data/{a}: # "quote"`, `data/a\b`, "data/trailing "} {
+			findings = append(findings, capability.AuditFinding{Kind: "file_read", Path: path, Package: pkg})
+		}
+	}
+	findings = append(findings, capability.AuditFinding{Kind: "file_read", Path: "solo", Package: "m"})
+	data, err := suggestions(graph, findings, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DecodeBytes(data)
+	if err != nil || len(cfg.Deps.Assets) != 2 || strings.Count(string(data), "# Review file_read") != 2 {
+		t.Fatalf("%v %s", err, data)
+	}
+	for path, want := range map[string][]string{"data/[a]*?.txt": {"m", "m/p"}, `data/{a}: # "quote"`: {"m", "m/p"}, "solo": {"m"}, "data/abc.txt": nil, "data/[a]X?.txt": nil, "data/a/b": nil} {
+		got, _ := cfg.MatchAssetConsumers(path, "m", graph.knownPackages())
+		if !slices.Equal(got, want) {
+			t.Errorf("%q got %v want %v\n%s", path, got, want, data)
+		}
+	}
 }
