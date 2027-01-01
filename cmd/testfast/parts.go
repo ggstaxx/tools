@@ -7,12 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/doc"
+	"go/parser"
+	"go/token"
 	"math"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
@@ -22,15 +29,17 @@ import (
 const newTest = 300 * time.Millisecond
 
 type pkg struct {
-	ImportPath, Dir string
-	bin             string
-	tests           []string
-	discovered      []string
-	spotSet         map[string]bool
-	planMode        string
-	filtered        bool
-	previous        map[string]FailureEntry
-	removed         []string
+	ImportPath, Dir           string
+	TestGoFiles, XTestGoFiles []string
+	emptyVerified             bool
+	bin                       string
+	tests                     []string
+	discovered                []string
+	spotSet                   map[string]bool
+	planMode                  string
+	filtered                  bool
+	previous                  map[string]FailureEntry
+	removed                   []string
 	observations
 	setups []time.Duration
 }
@@ -54,15 +63,12 @@ func list(ctx context.Context, o options, patterns []string) ([]*pkg, error) {
 	}
 	var pkgs []*pkg
 	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
-		var p struct {
-			pkg
-			TestGoFiles, XTestGoFiles []string
-		}
+		var p pkg
 		if err := dec.Decode(&p); err != nil {
 			return nil, err
 		}
 		if len(p.TestGoFiles)+len(p.XTestGoFiles) > 0 {
-			pkgs = append(pkgs, &p.pkg)
+			pkgs = append(pkgs, &p)
 		}
 	}
 	return pkgs, nil
@@ -84,7 +90,57 @@ func (p *pkg) build(ctx context.Context, o options, buildOnly, hasImpactPlan boo
 	if err != nil {
 		return err
 	}
+	if len(tests) == 0 && listExpr != "." {
+		// A user filter may legitimately match nothing. Check full discovery
+		// before diagnosing a suppressed listing.
+		if _, err := p.listTests(ctx, "."); err != nil {
+			return err
+		}
+	}
 	p.tests = tests
+	return nil
+}
+
+// A TestMain that exits before m.Run suppresses even -test.list.
+func (p *pkg) verifyEmptyList() error {
+	for _, name := range slices.Concat(p.TestGoFiles, p.XTestGoFiles) {
+		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(p.Dir, name), nil, parser.ParseComments|parser.SkipObjectResolution)
+		if err != nil {
+			return fmt.Errorf("checking empty test list: %w", err)
+		}
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil {
+				continue
+			}
+			n := fn.Name.Name
+			if !strings.HasPrefix(n, "Test") && !strings.HasPrefix(n, "Fuzz") {
+				continue
+			}
+			r, _ := utf8.DecodeRuneInString(n[4:])
+			if unicode.IsLower(r) {
+				continue
+			}
+			// TestMain(*testing.T) is a test, TestMain(*testing.M) is not.
+			if n == "TestMain" && fn.Type.Params.NumFields() == 1 {
+				if star, ok := fn.Type.Params.List[0].Type.(*ast.StarExpr); ok {
+					typ := star.X
+					if sel, ok := typ.(*ast.SelectorExpr); ok {
+						typ = sel.Sel
+					}
+					if id, ok := typ.(*ast.Ident); ok && id.Name == "M" {
+						continue
+					}
+				}
+			}
+			return fmt.Errorf("empty -test.list despite %s in %s", n, name)
+		}
+		for _, e := range doc.Examples(f) {
+			if e.Output != "" || e.EmptyOutput {
+				return fmt.Errorf("empty -test.list despite Example%s in %s", e.Name, name)
+			}
+		}
+	}
 	return nil
 }
 
@@ -95,7 +151,11 @@ func (p *pkg) listTests(ctx context.Context, expr string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing the tests: %w", err)
 	}
-	return planfmt.ParseTestList(string(out)), nil
+	names := planfmt.ParseTestList(string(out))
+	if len(names) == 0 && expr == "." {
+		return nil, p.verifyEmptyList()
+	}
+	return names, nil
 }
 
 func intersectTests(selected, allowed []string) []string {
@@ -169,31 +229,31 @@ func (p *pkg) key(o options) string {
 	return b.String()
 }
 
-// singlePart keeps the package in a single process unless filtered tests exceed
-// MaxRunArgBytes (in which case byte-capped splitting is still required).
+// prepareSingle ensures a no_split selection fits in one process.
+func (p *pkg) prepareSingle(o options, suffix string) error {
+	if !p.filtered || len(p.tests) == 0 || len(planfmt.AnchoredRunRegexp(p.tests))+len(suffix) <= planfmt.MaxRunArgBytes {
+		return nil
+	}
+	if o.run != "" || o.failed {
+		return fmt.Errorf("no_split package %s: -run exceeds %d bytes and cannot widen user selection", p.ImportPath, planfmt.MaxRunArgBytes)
+	}
+	p.tests, p.filtered, p.planMode = p.discovered, false, "all"
+	return nil
+}
+
 func (p *pkg) singlePart(took map[string]time.Duration, filtered bool, subSuffix string) []part {
 	if len(p.tests) == 0 {
 		return nil
 	}
-	if !filtered {
-		var total time.Duration
-		for _, test := range p.tests {
-			if d, ok := took[test]; ok {
-				total = addCost(total, d)
-			} else {
-				total = addCost(total, newTest)
-			}
+	var total time.Duration
+	for _, test := range p.tests {
+		d, ok := took[test]
+		if !ok {
+			d = newTest
 		}
-		return []part{{
-			pkg:       p,
-			tests:     slices.Clone(p.tests),
-			cost:      total,
-			allTests:  true,
-			subSuffix: subSuffix,
-		}}
+		total = addCost(total, d)
 	}
-	// Filtered single-part still enforces MaxRunArgBytes.
-	return p.split(took, math.MaxInt64, true, subSuffix)
+	return []part{{pkg: p, tests: slices.Clone(p.tests), cost: total, allTests: !filtered, subSuffix: subSuffix}}
 }
 
 func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered bool, subSuffix string) []part {
@@ -279,6 +339,10 @@ func (p part) runRegexp() string {
 	return planfmt.AnchoredRunRegexp(p.tests) + p.subSuffix
 }
 
+func (p *pkg) spotOnly(names []string) bool {
+	return len(names) > 0 && !slices.ContainsFunc(names, func(name string) bool { return !p.spotSet[name] })
+}
+
 func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single bool, suffix string) []part {
 	// A build failure or deleted last test can leave just TestMain to recheck.
 	if len(p.tests) == 0 && !p.filtered && len(p.previous) > 0 {
@@ -288,12 +352,11 @@ func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single
 	if single {
 		parts := p.singlePart(took, p.filtered, suffix)
 		for i := range parts {
-			parts[i].spot = true
+			parts[i].spot = p.spotOnly(parts[i].tests)
 			for _, name := range parts[i].tests {
 				if _, failed := p.previous[name]; failed || all {
 					parts[i].priority = 2
 				}
-				parts[i].spot = parts[i].spot && p.spotSet[name]
 			}
 		}
 		return parts

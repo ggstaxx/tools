@@ -99,3 +99,19 @@ func TestSpotExplain(t *testing.T) {
 		}
 	}
 }
+
+func TestSpotSurvivingExternalTest(t *testing.T) {
+	const internal = "package p\nimport \"testing\"\nfunc TestKeep(t *testing.T){}\n"
+	const external = "package p_test\nimport \"testing\"\nfunc TestShared(t *testing.T)"
+	r := newDemoRepo(t, map[string]string{
+		"go.mod":           "module ex.test/p\n\ngo 1.25\n",
+		"p.go":             "package p\nfunc F(){}\n",
+		"p_test.go":        internal + "func TestShared(t *testing.T){F()}\n",
+		"external_test.go": external + "{}\n",
+	})
+	r.write(map[string]string{"p_test.go": internal, "external_test.go": external + "{t.Fatal(\"survived\")}\n"})
+	p := r.plan(func(o *planOptions) { o.mode = "spot"; o.spotPercentSet = true; o.spotPercent = 100; o.worktree = true })
+	if pp := p.Packages["ex.test/p"]; pp.Mode != "all" || len(pp.SpotTests) != 0 {
+		t.Fatalf("%+v", p)
+	}
+}

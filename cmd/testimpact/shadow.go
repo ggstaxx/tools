@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 // ShadowReport compares observed failures to the baseline impact selection.
 type ShadowReport struct {
+	Unattributed       []planfmt.TestEvent `json:"unattributed,omitempty"`
 	SampleOnly         bool                `json:"sample_only,omitempty"`
 	Incomplete         bool                `json:"incomplete"`
 	IncompleteReason   string              `json:"incomplete_reason,omitempty"`
@@ -74,9 +76,15 @@ func validateShadowRun(plan *planfmt.Plan, events []planfmt.TestEvent, m *planfm
 		return fmt.Errorf("missing final run_manifest")
 	case m.SchemaVersion != planfmt.SchemaVersion:
 		return fmt.Errorf("unsupported manifest schema %d", m.SchemaVersion)
-	case plan.PlanDigest != "" && m.PlanDigest != plan.PlanDigest:
+	case plan.PlanDigest != planfmt.ComputePlanDigest(plan) || m.PlanDigest != plan.PlanDigest:
 		return fmt.Errorf("plan digest mismatch")
-	case m.PlanMode != "" && m.PlanMode != plan.Mode:
+	case m.Incompatible:
+		return fmt.Errorf("dirty or incompatible run")
+	case m.CheckoutDigest == "" || m.CheckoutDigest != cmp.Or(plan.WorktreeTree, plan.HeadCommit):
+		return fmt.Errorf("checkout mismatch")
+	case m.BuildIdentityDigest == "" || m.BuildIdentityDigest != plan.BuildIdentityDigest:
+		return fmt.Errorf("build identity mismatch")
+	case m.PlanMode != plan.Mode:
 		return fmt.Errorf("plan mode mismatch")
 	case !m.Completed:
 		return fmt.Errorf("run did not complete")
@@ -86,7 +94,7 @@ func validateShadowRun(plan *planfmt.Plan, events []planfmt.TestEvent, m *planfm
 		return fmt.Errorf("cached results")
 	case len(events) == 0 || m.EventCount != len(events):
 		return fmt.Errorf("empty or inconsistent event count")
-	case m.Count < 0:
+	case m.Count <= 0:
 		return fmt.Errorf("invalid run count")
 	}
 	type key struct{ pkg, test string }
@@ -119,12 +127,16 @@ func validateShadowRun(plan *planfmt.Plan, events []planfmt.TestEvent, m *planfm
 			continue
 		}
 		expected := m.DiscoveredInventory[pkg]
+		pp, planned := plan.Packages[pkg]
+		if len(expected) == 0 && len(pp.Tests)+len(pp.SpotTests) > 0 {
+			return fmt.Errorf("empty inventory for %s", pkg)
+		}
 		// A spot run intentionally leaves part of the discovered inventory unexecuted.
-		if pp, ok := plan.Packages[pkg]; ok && plan.Mode == "spot" && pp.Mode != "all" {
+		if planned && plan.Mode == "spot" && pp.Mode != "all" {
 			expected = slices.Concat(pp.Tests, pp.SpotTests)
 		}
 		for _, test := range expected {
-			if results[key{pkg, test}] < max(1, m.Count) {
+			if results[key{pkg, test}] < planfmt.ExpectedTestRuns(test, m.Count) {
 				return fmt.Errorf("missing terminal result for %s %s", pkg, test)
 			}
 		}
@@ -134,6 +146,14 @@ func validateShadowRun(plan *planfmt.Plan, events []planfmt.TestEvent, m *planfm
 
 func evaluateShadow(plan *planfmt.Plan, events []planfmt.TestEvent) ShadowReport {
 	rep := ShadowReport{SampleOnly: plan != nil && plan.Mode == "spot"}
+	type key struct{ pkg, parent string }
+	unclean := map[key]bool{}
+	verified := map[key]bool{}
+	for _, ev := range events {
+		if ev.Status != "pass" || ev.FirstAttemptFailed || ev.Cached {
+			unclean[key{ev.Package, planfmt.TopLevelParent(ev.Test)}] = true
+		}
+	}
 	for _, ev := range events {
 		if ev.Status == "flaky" {
 			rep.FlakyTests = append(rep.FlakyTests, ev)
@@ -144,7 +164,9 @@ func evaluateShadow(plan *planfmt.Plan, events []planfmt.TestEvent) ShadowReport
 		spot := rep.SampleOnly && (ev.SpotCheck || ev.Contradiction || slices.Contains(plan.Packages[ev.Package].SpotTests, ev.Test))
 		if spot {
 			rep.SpotObservations = append(rep.SpotObservations, ev)
-			if ev.Status == "pass" && !ev.FirstAttemptFailed && !ev.Cached {
+			k := key{ev.Package, ev.Test}
+			if ev.Test != "" && !unclean[k] && !verified[k] {
+				verified[k] = true
 				rep.SpotVerified++
 			}
 		}
@@ -158,7 +180,9 @@ func evaluateShadow(plan *planfmt.Plan, events []planfmt.TestEvent) ShadowReport
 			continue
 		}
 		rep.TotalFailures++
-		if isFailureCoveredByPlan(plan, ev) {
+		if rep.SampleOnly && ev.Test == "" && (ev.ProcessScope == "mixed" || ev.ProcessScope == "spot") {
+			rep.Unattributed = append(rep.Unattributed, ev)
+		} else if isFailureCoveredByPlan(plan, ev) {
 			rep.CaughtFailures++
 		} else {
 			rep.MissedFailures = append(rep.MissedFailures, ev)
@@ -174,6 +198,9 @@ func isFailureCoveredByPlan(plan *planfmt.Plan, ev planfmt.TestEvent) bool {
 	}
 	pp, ok := plan.Packages[ev.Package]
 	if !ok {
+		return true
+	}
+	if plan.Mode == "spot" && ev.Test == "" && ev.ProcessScope == "impacted" {
 		return true
 	}
 	switch pp.Mode {
@@ -215,6 +242,9 @@ func formatShadowSummaryMarkdown(plan *planfmt.Plan, rep ShadowReport) string {
 	}
 	if plan != nil && plan.Mode == "spot" {
 		fmt.Fprintf(&b, "- Spot observations: %d, clean passes: %d, contradictions: %d\n", len(rep.SpotObservations), rep.SpotVerified, len(rep.SpotContradictions))
+		for _, ev := range rep.Unattributed {
+			fmt.Fprintf(&b, "  - Unattributed process failure: %s (%s)\n", ev.Package, ev.Status)
+		}
 		for _, ev := range rep.SpotContradictions {
 			fmt.Fprintf(&b, "  - Spot contradiction: %s %s (%s)\n", ev.Package, ev.Test, ev.Status)
 		}

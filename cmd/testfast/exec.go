@@ -34,7 +34,7 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		}
 	}
 	var obs observations
-	obs.observe(times, events)
+	obs.observeAttempt(p, times, events)
 	if err == nil || o.retry <= 0 || ctx.Err() != nil {
 		return obs, events, out, nil, err
 	}
@@ -75,7 +75,7 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		if len(failed) == 0 {
 			pkgFailure = true
 		}
-		next := part{pkg: p.pkg, tests: rerun, subSuffix: p.subSuffix, spot: p.spot}
+		next := part{pkg: p.pkg, tests: rerun, subSuffix: p.subSuffix, spot: p.spotOnly(rerun)}
 		if len(rerun) == 0 || len(rerun) == len(cur.tests) || len(next.runRegexp()) > planfmt.MaxRunArgBytes {
 			// Nothing to single out (or too much to name): repeat the same run.
 			next = cur
@@ -96,7 +96,7 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		cur = next
 		var rTimes map[string]time.Duration
 		rTimes, events, out, err = cur.exec(ctx, o)
-		obs.observe(rTimes, events)
+		obs.observeAttempt(cur, rTimes, events)
 	}
 
 	settle(events)
@@ -112,14 +112,6 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		})
 	}
 	return obs, settled, out, flakies, nil
-}
-
-// Go applies -test.count to tests and fuzz seeds, but examples run once.
-func expectedResults(name string, count int) int {
-	if strings.HasPrefix(name, "Example") {
-		return 1
-	}
-	return count
 }
 
 // unsettledTests returns the tests of planned that failed or reported fewer
@@ -138,7 +130,7 @@ func unsettledTests(planned []string, events []planfmt.TestEvent, count int) []s
 	}
 	var out []string
 	for _, name := range planned {
-		if failed[name] || results[name] < expectedResults(name, count) {
+		if failed[name] || results[name] < planfmt.ExpectedTestRuns(name, count) {
 			out = append(out, name)
 		}
 	}
@@ -272,6 +264,15 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 		err = nil
 	}
 	outStr := out.String()
+	// A package with no runnable declarations is rechecked in one
+	// unfiltered process. Require the testing harness's framed PASS.
+	if len(p.tests) == 0 && p.allTests && err == nil {
+		if !strings.Contains(outStr, "\x16PASS\n") {
+			err = errors.New("missing package PASS from m.Run")
+		} else {
+			p.emptyVerified = true
+		}
+	}
 	times, events := planfmt.ParseTestOutput(p.ImportPath, outStr, wall, err)
 	events, err = p.checkAttempt(events, o.count, err)
 	for i := range events {
@@ -286,7 +287,8 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 // Only explicit test failures are attributable in that case.
 func (p part) checkAttempt(events []planfmt.TestEvent, count int, err error) ([]planfmt.TestEvent, error) {
 	mixed := !p.spot && len(p.spotSet) > 0 && slices.ContainsFunc(p.tests, func(name string) bool { return p.spotSet[name] })
-	if mixed {
+	unattributed := mixed || (p.spot && len(p.tests) > 1)
+	if unattributed {
 		events = slices.DeleteFunc(events, func(ev planfmt.TestEvent) bool {
 			return ev.Unfinished && p.spotSet[ev.Parent]
 		})
@@ -316,21 +318,36 @@ func (p part) checkAttempt(events []planfmt.TestEvent, count int, err error) ([]
 	// TestMain may exit successfully without invoking m.Run. A successful
 	// process alone is never evidence that the requested tests completed.
 	for _, name := range p.tests {
-		if results[name] >= expectedResults(name, count) {
+		if results[name] >= planfmt.ExpectedTestRuns(name, count) {
 			continue
 		}
 		detail := "missing terminal result for " + name
 		if err == nil {
 			err = errors.New(detail)
 		}
-		if p.spot {
+		if p.spot && !unattributed {
 			events = append(events, planfmt.TestEvent{Package: p.ImportPath, Test: name, Parent: name, Status: "no_event", Detail: detail, SpotCheck: true, Contradiction: true})
 		} else if !packageFailure {
 			events = append(events, planfmt.TestEvent{Package: p.ImportPath, Status: "no_event", Detail: detail})
 			packageFailure = true
 		}
 	}
-	if mixed && packageFailure {
+	if packageFailure {
+		for i := range events {
+			if events[i].Test != "" {
+				continue
+			}
+			switch {
+			case mixed:
+				events[i].ProcessScope = "mixed"
+			case p.spot:
+				events[i].ProcessScope = "spot"
+			default:
+				events[i].ProcessScope = "impacted"
+			}
+		}
+	}
+	if unattributed && packageFailure {
 		err = fmt.Errorf("unattributed package failure: %w", err)
 		for i := range events {
 			if events[i].Test == "" {
@@ -352,6 +369,18 @@ type observations struct {
 type outcome struct {
 	passes          int
 	unclean, failed bool
+}
+
+// A missing result in a singleton process taints its next timing sample
+// without manufacturing a duration or a public test failure.
+func (r *observations) observeAttempt(p part, times map[string]time.Duration, events []planfmt.TestEvent) {
+	r.observe(times, events)
+	if len(p.tests) == 1 && slices.ContainsFunc(events, func(e planfmt.TestEvent) bool { return e.Test == "" && e.Status == "no_event" }) {
+		name := p.tests[0]
+		v := r.outcomes[name]
+		v.failed = true
+		r.outcomes[name] = v
+	}
 }
 
 func (r *observations) observe(times map[string]time.Duration, events []planfmt.TestEvent) {

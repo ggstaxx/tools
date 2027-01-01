@@ -41,6 +41,7 @@ import (
 var version = "dev"
 
 type options struct {
+	identity       indexfmt.BuildIdentity
 	jobs           int
 	buildJobs      int
 	part           time.Duration
@@ -228,11 +229,21 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			plan = loaded
 		}
 	}
+	if plan.Selective() || !o.noCache || o.eventsPath != "" {
+		o.identity, err = indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags)
+		if err != nil {
+			if o.failed {
+				return false, err
+			}
+			fmt.Fprintln(os.Stderr, "testfast: cannot identify build, disabling cache:", err)
+			o.noCache = true
+		}
+	}
 	if plan.Selective() {
 		if mixed {
 			return false, errors.New("selective plans do not support -run with both top-level | and /")
 		}
-		if reason := o.planMismatch(ctx, repoRoot, modRoot, modPrefix, cfg, plan); reason != "" {
+		if reason := o.planMismatch(ctx, repoRoot, modPrefix, cfg, plan); reason != "" {
 			fmt.Fprintf(os.Stderr, "testfast: cannot use plan %s (%s); failing open to full run\n", o.planPath, reason)
 			plan = nil
 		}
@@ -248,14 +259,14 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 		if plan != nil {
 			manifest.PlanMode, manifest.PlanDigest = plan.Mode, plan.PlanDigest
 		}
-		if id, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags); err == nil {
-			manifest.BuildIdentityDigest = id.Digest()
+		if o.identity.GOOS != "" {
+			manifest.BuildIdentityDigest = o.identity.Digest()
 		}
-		if plan != nil && plan.WorktreeTree != "" {
-			if snap, err := worktree.Take(ctx, repoRoot, plan.WorktreeExclude); err == nil {
-				manifest.CheckoutDigest = snap.Tree
-				snap.Close()
-			}
+		manifest.Incompatible = o.short || o.race || o.identity.HasUnsafeGoFlags() || manifest.BuildIdentityDigest == ""
+		if plan != nil && (plan.Mode == "shadow" || plan.Selective()) {
+			digest, reason := checkoutIdentity(ctx, repoRoot, plan)
+			manifest.CheckoutDigest = digest
+			manifest.Incompatible = manifest.Incompatible || reason != "" || manifest.BuildIdentityDigest != plan.BuildIdentityDigest
 		} else if head, err := exec.CommandContext(ctx, "git", "rev-parse", "HEAD").Output(); err == nil {
 			manifest.CheckoutDigest = strings.TrimSpace(string(head))
 		}
@@ -279,9 +290,6 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			failurePath = ""
 		} else {
 			pkgs = store.selectPackages(pkgs, o)
-			if o.failed && len(pkgs) == 0 {
-				return true, nil
-			}
 		}
 		timingPath, err = resolveTimesPath(o.cachePath, modPrefix)
 		if err == nil {
@@ -302,6 +310,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	stopWake := context.AfterFunc(runCtx, q.Wake)
 	defer stopWake()
 
+	var runErr error
 	ok := true
 	failedSet := map[string]struct{}{}
 	flakySet := map[flakyRecord]struct{}{}
@@ -448,6 +457,16 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			return
 		}
 		keepSingle := (noSplitRe != nil && noSplitRe.MatchString(p.ImportPath)) || cfg.IsNoSplitPackage(p.ImportPath, modPrefix)
+		if keepSingle {
+			if err := p.prepareSingle(o, subSuffix); err != nil {
+				mu.Lock()
+				runErr = errors.Join(runErr, err)
+				ok = false
+				triggerFailFast()
+				mu.Unlock()
+				return
+			}
+		}
 		pkgParts := p.schedule(took[p.key(o)], o.part, keepSingle, subSuffix)
 		if len(pkgParts) > 0 {
 			totalParts.Add(int64(len(pkgParts)))
@@ -459,7 +478,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	execWg.Wait()
 
 	if o.eventsPath != "" {
-		manifest.Completed = runCtx.Err() == nil
+		manifest.Completed = runCtx.Err() == nil && runErr == nil
 		for _, p := range pkgs {
 			manifest.DiscoveredInventory[p.ImportPath] = p.discovered
 		}
@@ -473,7 +492,8 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			}
 		}
 		if err := planfmt.WriteEventsJSONLWithManifest(o.eventsPath, allEvents, manifest); err != nil {
-			fmt.Fprintln(os.Stderr, "testfast: writing events:", err)
+			ok = false
+			runErr = errors.Join(runErr, fmt.Errorf("writing events: %w", err))
 		}
 	}
 	if ctx.Err() != nil {
@@ -545,15 +565,15 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			fmt.Fprintln(os.Stderr, "testfast: writing summary:", err)
 		}
 	}
-	return ok, nil
+	return ok, runErr
 }
 
 // planMismatch runs before any package can skip discovery or execution.
-func (o options) planMismatch(ctx context.Context, repoRoot, modRoot, modPath string, cfg *config.Config, plan *planfmt.Plan) string {
+func (o options) planMismatch(ctx context.Context, repoRoot, modPath string, cfg *config.Config, plan *planfmt.Plan) string {
 	if o.race || o.short || o.count != 1 {
 		return "selective execution requires -count=1 without -race or -short"
 	}
-	if reason := planCheckoutMismatch(ctx, repoRoot, plan); reason != "" {
+	if _, reason := checkoutIdentity(ctx, repoRoot, plan); reason != "" {
 		return reason
 	}
 	if modPath == "" || plan.ModulePath != modPath {
@@ -562,8 +582,8 @@ func (o options) planMismatch(ctx context.Context, repoRoot, modRoot, modPath st
 	if plan.ConfigDigest != cfg.PlanDigest(modPath) {
 		return "planning configuration changed"
 	}
-	id, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags)
-	if err != nil {
+	id := o.identity
+	if id.GOOS == "" {
 		return "cannot determine build identity"
 	}
 	if id.HasUnsafeGoFlags() {
@@ -578,12 +598,12 @@ func (o options) planMismatch(ctx context.Context, repoRoot, modRoot, modPath st
 	return ""
 }
 
-func planCheckoutMismatch(ctx context.Context, repoRoot string, plan *planfmt.Plan) string {
-	if !plan.Selective() {
-		return ""
+func checkoutIdentity(ctx context.Context, repoRoot string, plan *planfmt.Plan) (digest, reason string) {
+	if !plan.Selective() && plan.Mode != "shadow" {
+		return digest, ""
 	}
 	if plan.HeadCommit == "" {
-		return "missing head commit"
+		return digest, "missing head commit"
 	}
 	git := func(args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, "git", args...)
@@ -593,36 +613,38 @@ func planCheckoutMismatch(ctx context.Context, repoRoot string, plan *planfmt.Pl
 	}
 	head, err := git("rev-parse", "HEAD")
 	if err != nil {
-		return fmt.Sprintf("cannot resolve HEAD: %v", err)
+		return digest, fmt.Sprintf("cannot resolve HEAD: %v", err)
 	}
+	digest = head
 	if head != plan.HeadCommit {
-		return fmt.Sprintf("planned for commit %.12s, HEAD is %.12s", plan.HeadCommit, head)
+		return digest, fmt.Sprintf("planned for commit %.12s, HEAD is %.12s", plan.HeadCommit, head)
 	}
 	if plan.WorktreeTree != "" {
 		snap, err := worktree.Take(ctx, repoRoot, plan.WorktreeExclude)
 		if err != nil {
-			return fmt.Sprintf("cannot snapshot the working tree: %v", err)
+			return digest, fmt.Sprintf("cannot snapshot the working tree: %v", err)
 		}
 		defer snap.Close()
+		digest = snap.Tree
 		if snap.Tree != plan.WorktreeTree {
-			return "the working tree changed since the plan was made"
+			return digest, "the working tree changed since the plan was made"
 		}
-		return ""
+		return digest, ""
 	}
 	if len(plan.WorktreeExclude) > 0 {
-		return "unexpected worktree exclusions"
+		return digest, "unexpected worktree exclusions"
 	}
 	if err := worktree.CheckIgnored(ctx, repoRoot); err != nil {
-		return err.Error()
+		return digest, err.Error()
 	}
 	dirty, err := git("status", "--porcelain", "--untracked-files=all")
 	if err != nil {
-		return fmt.Sprintf("cannot check working tree: %v", err)
+		return digest, fmt.Sprintf("cannot check working tree: %v", err)
 	}
 	if dirty != "" {
-		return "dirty working tree, use testimpact plan -worktree to include changes"
+		return digest, "dirty working tree, use testimpact plan -worktree to include changes"
 	}
-	return ""
+	return digest, ""
 }
 
 func (o options) build() []string {

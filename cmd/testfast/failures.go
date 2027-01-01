@@ -10,12 +10,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/ggstaxx/tools/internal/cachelock"
+	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
 type FailureEntry struct {
@@ -49,7 +49,7 @@ func failuresPath(custom, mod, root string) (string, error) {
 }
 
 func (p *pkg) variantKey(o options) string {
-	return fmt.Sprintf("%s %s/%s race=%t short=%t tags=%s", p.ImportPath, runtime.GOOS, runtime.GOARCH, o.race, o.short, o.tags)
+	return fmt.Sprintf("%s %s/%s goflags=%s race=%t short=%t tags=%s", p.ImportPath, o.identity.GOOS, o.identity.GOARCH, o.identity.GoFlagsDigest, o.race, o.short, o.tags)
 }
 
 func loadFailures(path string, required bool) (FailureStore, error) {
@@ -166,7 +166,7 @@ func (s *FailureStore) apply(p *pkg, o options) error {
 	}
 	_, wild := entries["*"]
 	slash, _ := runSeparators(o.run)
-	complete := o.run == "" && !p.filtered && p.planMode == "all" && (len(p.tests) > 0 || len(p.setups) > 0)
+	complete := o.run == "" && !p.filtered && p.planMode == "all" && (len(p.tests) > 0 || p.emptyVerified)
 	for _, name := range p.tests {
 		v := p.outcomes[name]
 		switch {
@@ -178,7 +178,7 @@ func (s *FailureStore) apply(p *pkg, o options) error {
 				return err
 			}
 			complete = false
-		case v.unclean || v.passes != o.count || slash >= 0:
+		case v.unclean || v.passes != planfmt.ExpectedTestRuns(name, o.count) || slash >= 0:
 			complete = false
 		default:
 			clearOld(name)

@@ -58,6 +58,15 @@ func TestHomunSplitInvariants(t *testing.T) {
 		want := time.Duration(wantMs) * time.Millisecond
 		var parts []part
 		if noSplit {
+			p.filtered = filtered
+			err := p.prepareSingle(options{run: "user filter"}, subSuffix)
+			if filtered && len(planfmt.AnchoredRunRegexp(tests))+len(subSuffix) > planfmt.MaxRunArgBytes {
+				t.Always("oversize_filter_rejected", err != nil, "no_split cannot split an oversized user filter")
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
 			parts = p.singlePart(took, filtered, subSuffix)
 		} else {
 			parts = p.split(took, want, filtered, subSuffix)

@@ -117,7 +117,7 @@ func TestPlanCheckoutMismatch(t *testing.T) {
 
 	check := func(name string, plan planfmt.Plan, want string) {
 		t.Helper()
-		got := planCheckoutMismatch(ctx, dir, &plan)
+		_, got := checkoutIdentity(ctx, dir, &plan)
 		if (want == "") != (got == "") || !strings.Contains(got, want) {
 			t.Errorf("%s: got %q, want %q", name, got, want)
 		}
@@ -156,5 +156,65 @@ func TestAnnotationFile(t *testing.T) {
 		if got := annotationFile(root, pkgDir, file); got != want {
 			t.Errorf("annotationFile(%q) = %q, want %q", file, got, want)
 		}
+	}
+}
+
+func TestAttemptProvenance(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module ex.test/provenance\n\ngo 1.25\n",
+		"p_test.go": `package p
+import ("os";"testing")
+func first(name string)bool{
+ if _,err:=os.Stat(name);err==nil{return false}
+ return os.WriteFile(name,nil,0600)==nil
+}
+func TestImpacted(t *testing.T){}
+func TestSpotA(t *testing.T){if first("a"){panic("first")}}
+func TestSpotB(t *testing.T){}
+func TestSpotRetry(t *testing.T){if first("retry"){t.Fatal("first")};os.Exit(0)}
+func TestOrdinary(t *testing.T){if first("ordinary"){os.Exit(0)}}
+`})
+	p := &pkg{Dir: dir, ImportPath: "ex.test/provenance", bin: filepath.Join(dir, "p.test"), spotSet: map[string]bool{"TestSpotA": true, "TestSpotB": true, "TestSpotRetry": true}}
+	o := options{jobs: 1, count: 1, retry: 1, timeout: time.Minute}
+	if err := p.build(t.Context(), o, false, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	grouped := part{pkg: p, tests: []string{"TestSpotA", "TestSpotB"}, spot: true}
+	_, events, _, flaky, err := executePartWithRetry(t.Context(), grouped, o)
+	if err != nil || !slices.ContainsFunc(events, func(e planfmt.TestEvent) bool {
+		return e.Test == "TestSpotB" && e.Status == "pass" && !e.Contradiction && !e.FirstAttemptFailed
+	}) || slices.Contains(flaky, flakyRecord{pkg: p.ImportPath, test: "TestSpotB"}) {
+		t.Fatal(events, flaky, err)
+	}
+	mixed := part{pkg: p, tests: []string{"TestImpacted", "TestSpotRetry"}}
+	_, events, _, _, err = executePartWithRetry(t.Context(), mixed, o)
+	if err == nil || !slices.ContainsFunc(events, func(e planfmt.TestEvent) bool {
+		return e.Test == "TestSpotRetry" && e.Status == "no_event" && e.Contradiction
+	}) {
+		t.Fatal(events, err)
+	}
+	ordinary := part{pkg: p, tests: []string{"TestOrdinary"}}
+	obs, events, _, _, err := executePartWithRetry(t.Context(), ordinary, o)
+	if err != nil || !obs.samples["TestOrdinary"].OnlyIfSlower || slices.ContainsFunc(events, func(e planfmt.TestEvent) bool { return e.Contradiction }) {
+		t.Fatal(obs, events, err)
+	}
+}
+
+func TestNoSplitOversize(t *testing.T) {
+	names := []string{"TestA" + strings.Repeat("x", planfmt.MaxRunArgBytes/2), "TestB" + strings.Repeat("x", planfmt.MaxRunArgBytes/2)}
+	p := &pkg{tests: names, discovered: slices.Concat(names, []string{"TestOther"}), filtered: true}
+	for _, o := range []options{{run: "Test"}, {failed: true}} {
+		if p.prepareSingle(o, "") == nil {
+			t.Fatal("silently widened user filter")
+		}
+	}
+	if err := p.prepareSingle(options{}, ""); err != nil {
+		t.Fatal(err)
+	}
+	parts := p.schedule(nil, time.Second, true, "")
+	if len(parts) != 1 || !parts[0].allTests || !slices.Equal(parts[0].tests, p.discovered) {
+		t.Fatal("did not run whole package in one process")
 	}
 }

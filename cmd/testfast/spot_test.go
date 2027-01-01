@@ -180,7 +180,9 @@ func TestOther(t *testing.T) { F() }
 			}) {
 				t.Fatal(events)
 			}
-			if tc.scenario != "filtered" {
+			if tc.scenario == "panic" || tc.scenario == "crash" {
+				cli(true, impact, "shadow", "-plan", path, "-events", log, "-fail-on-miss")
+			} else if tc.scenario != "filtered" {
 				cli(true, impact, "shadow", "-plan", path, "-events", log)
 			}
 		})

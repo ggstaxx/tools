@@ -575,3 +575,41 @@ func TestGoFlagsDiagnostics(t *testing.T) {
 		t.Fatalf("diagnostics: %+v %v", events, err)
 	}
 }
+
+func TestShadowManifestCompatibility(t *testing.T) {
+	dir, tmp := t.TempDir(), t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{"go.mod": "module example.com/shadow\n\ngo 1.25\n", "p_test.go": "package p\nimport \"testing\"\nfunc TestA(t *testing.T){}\n"})
+	p := committedPlan(t, dir)
+	p.Mode = "shadow"
+	p.Packages[p.ModulePath] = planfmt.PackagePlan{Mode: "all"}
+	p.PlanDigest = planfmt.ComputePlanDigest(&p)
+	o := options{noCache: true, planPath: filepath.Join(tmp, "plan"), eventsPath: filepath.Join(tmp, "events"), count: 1, timeout: time.Minute}
+	if err := planfmt.WritePlan(o.planPath, &p); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"clean", "short", "race", "dirty"} {
+		t.Run(name, func(t *testing.T) {
+			o.short, o.race = name == "short", name == "race"
+			if o.race {
+				id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if id.CGOEnabled != "1" {
+					t.Skip("race needs cgo")
+				}
+			}
+			if name == "dirty" {
+				writeFiles(t, dir, map[string]string{"dirty": "x"})
+			}
+			if ok, err := run(t.Context(), o, nil); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			_, m, err := planfmt.ReadEventsAndManifest(o.eventsPath)
+			if err != nil || m == nil || m.Incompatible != (name != "clean") || m.BuildIdentityDigest != p.BuildIdentityDigest || m.CheckoutDigest != p.HeadCommit {
+				t.Fatal(m, err)
+			}
+		})
+	}
+}

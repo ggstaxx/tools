@@ -83,10 +83,11 @@ type TestEvent struct {
 	Status             string  `json:"status"` // pass | fail | skip | flaky | build_fail | panic | timeout | no_event
 	DurationMs         float64 `json:"duration_ms,omitempty"`
 	Detail             string  `json:"detail,omitempty"`
-	File               string  `json:"file,omitempty"`   // source file of the failure, as printed by package testing
-	Line               int     `json:"line,omitempty"`   // line in File
-	Output             string  `json:"output,omitempty"` // captured log of a failure (capped)
-	Unfinished         bool    `json:"-"`                // inferred from an interrupted process, no explicit FAIL record
+	File               string  `json:"file,omitempty"`          // source file of the failure, as printed by package testing
+	Line               int     `json:"line,omitempty"`          // line in File
+	Output             string  `json:"output,omitempty"`        // captured log of a failure (capped)
+	Unfinished         bool    `json:"-"`                       // inferred from an interrupted process, no explicit FAIL record
+	ProcessScope       string  `json:"process_scope,omitempty"` // impacted, spot, or mixed on package failures
 	SpotCheck          bool    `json:"spot_check,omitempty"`
 	Contradiction      bool    `json:"contradiction,omitempty"`
 	Cached             bool    `json:"cached,omitempty"`
@@ -101,6 +102,7 @@ type RunManifest struct {
 	PlanMode            string              `json:"plan_mode"`
 	CheckoutDigest      string              `json:"checkout_digest"`
 	BuildIdentityDigest string              `json:"build_identity_digest"`
+	Incompatible        bool                `json:"incompatible,omitempty"`
 	Filtered            bool                `json:"filtered"`
 	Count               int                 `json:"count"`
 	Completed           bool                `json:"completed"`
@@ -390,6 +392,14 @@ func ParseTestList(out string) []string {
 // IsRunnableTestName reports whether name is a Go Test, Fuzz, or Example entrypoint.
 func IsRunnableTestName(name string) bool {
 	return strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "Fuzz") || strings.HasPrefix(name, "Example")
+}
+
+// ExpectedTestRuns accounts for Go running examples once regardless of -count.
+func ExpectedTestRuns(name string, count int) int {
+	if strings.HasPrefix(name, "Example") {
+		return 1
+	}
+	return count
 }
 
 // AnchoredRunRegexp builds an exact anchored -test.run expression matching tests.

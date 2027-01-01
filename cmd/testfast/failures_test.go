@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -153,7 +154,18 @@ func TestFailedWorkflow(t *testing.T) {
 	if err != nil || len(store.Packages) != 0 {
 		t.Fatal(store, err)
 	}
+	o.eventsPath = filepath.Join(dir, "events")
+	if err := os.WriteFile(o.eventsPath, []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	check(true, false)
+	events, m, err := planfmt.ReadEventsAndManifest(o.eventsPath)
+	if err != nil || len(events) != 0 || m == nil || !m.Completed || !m.Filtered || len(m.DiscoveredInventory) != 0 {
+		t.Fatal(events, m, err)
+	}
+	o.eventsPath = dir
+	check(false, true)
+	o.eventsPath = ""
 	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -227,5 +239,64 @@ func TestFailurePriorityByteLimit(t *testing.T) {
 			t.Fatal("unsafe priority split")
 		}
 		seen[part.tests[0]] = true
+	}
+}
+
+func TestSuppressedDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/exit\n\ngo 1.25\n",
+		"p_test.go": `package p_test
+ import("testing";"os")
+ func TestMain(m *testing.M){if os.Getenv("SUPPRESS_LIST")=="yes"{os.Exit(0)};os.Exit(m.Run())}
+ func TestLive(t *testing.T){t.Fail()}`})
+	o := options{cachePath: filepath.Join(dir, "times"), eventsPath: filepath.Join(dir, "events"), timeout: time.Minute}
+	for _, failed := range []bool{false, true, true} {
+		o.failed = failed
+		if failed {
+			t.Setenv("SUPPRESS_LIST", "yes")
+		}
+		ok, err := run(t.Context(), o, nil)
+		if ok || err != nil {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+		events, err := planfmt.ReadEventsJSONL(o.eventsPath)
+		if err != nil || len(events) != 1 || (failed && !strings.Contains(events[0].Detail, "empty -test.list")) {
+			t.Fatal(events, err)
+		}
+	}
+}
+
+func TestFailureExamplesAndEmptySetup(t *testing.T) {
+	o := options{count: 2}
+	p := &pkg{ImportPath: "p", planMode: "all", setups: []time.Duration{time.Second}, previous: map[string]FailureEntry{"*": {Gen: 1}}}
+	s := FailureStore{Packages: map[string]map[string]FailureEntry{p.variantKey(o): p.previous}}
+	if err := s.apply(p, o); err != nil || len(s.Packages) == 0 {
+		t.Fatal("setup cleared failure", err)
+	}
+	p.tests = []string{"ExampleFoo"}
+	p.observe(nil, []planfmt.TestEvent{{Test: "ExampleFoo", Status: "pass"}})
+	if err := s.apply(p, o); err != nil || len(s.Packages) != 0 {
+		t.Fatal(s, err)
+	}
+}
+
+func TestFailureEffectiveVariant(t *testing.T) {
+	p := &pkg{ImportPath: "p"}
+	seen := map[string]bool{}
+	for _, env := range [][3]string{{"linux", "amd64", ""}, {"windows", "amd64", ""}, {"linux", "arm64", ""}, {"linux", "amd64", "-tags=integration"}, {"linux", "amd64", "-race"}} {
+		t.Setenv("GOOS", env[0])
+		t.Setenv("GOARCH", env[1])
+		t.Setenv("GOFLAGS", env[2])
+		id, err := indexfmt.CurrentBuildIdentity(t.Context(), "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := p.variantKey(options{identity: id})
+		if seen[key] {
+			t.Fatalf("shared key for %v", env)
+		}
+		seen[key] = true
 	}
 }

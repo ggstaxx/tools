@@ -5,6 +5,9 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
 	"os"
 	"os/exec"
@@ -573,19 +576,35 @@ func selectEditedTests(ctx context.Context, c *comparison, lookup *indexLookup, 
 	// An inactive platform file may declare the same name as an active test.
 	lp := sel.targets[e.pkg]
 	file := path.Base(e.modRelPath)
-	if slices.Contains(lp.TestGoFiles, file) || slices.Contains(lp.XTestGoFiles, file) {
-		for _, name := range res.RemovedTests {
-			sel.removed[e.pkg][name] = true
-		}
-	}
+	active := slices.Contains(lp.TestGoFiles, file) || slices.Contains(lp.XTestGoFiles, file)
 	for _, name := range res.AddedTests {
 		sel.added[e.pkg][name] = true
 	}
-	if lp, ok := sel.targets[e.pkg]; ok && len(res.ChangedFuncs) > 0 {
+	if _, ok := sel.targets[e.pkg]; ok && (len(res.ChangedFuncs) > 0 || active && len(res.RemovedTests) > 0) {
 		sources, err := loadHeadTestSources(ctx, c, lp)
 		if err != nil {
 			sel.addAll(e.pkg, e.repoRel, fmt.Sprintf("%s: failed to inspect test references (%v)", e.repoRel, err))
 			return
+		}
+		// Internal and external tests share one name in the index. Only
+		// publish a removal to fillPlan and sampleSpot after checking both.
+		if active && len(res.RemovedTests) > 0 {
+			for path, src := range sources {
+				f, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
+				if err != nil {
+					sel.addAll(e.pkg, e.repoRel, "cannot inspect test declarations in "+path)
+					return
+				}
+				for _, d := range f.Decls {
+					if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv == nil && slices.Contains(res.RemovedTests, fn.Name.Name) {
+						sel.addAll(e.pkg, e.repoRel, "removed test name still declared in "+path)
+						return
+					}
+				}
+			}
+			for _, name := range res.RemovedTests {
+				sel.removed[e.pkg][name] = true
+			}
 		}
 		if isTestSymbolReferencedElsewhere(sources, res.ChangedFuncs) {
 			sel.addAll(e.pkg, e.repoRel, fmt.Sprintf("%s: edited test referenced by another test", e.repoRel))
