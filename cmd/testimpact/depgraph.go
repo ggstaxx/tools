@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/ggstaxx/tools/internal/indexfmt"
 )
 
 // depGraph is the full build graph of one checkout: module packages plus every
@@ -73,7 +75,7 @@ func loadDepGraph(ctx context.Context, root, modDir, tags string, extraPkgs []st
 	args = append(args, extraPkgs...)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = modDir
-	out, err := cmd.Output()
+	out, err := indexfmt.GoOutput(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("go list -deps: %w", err)
 	}

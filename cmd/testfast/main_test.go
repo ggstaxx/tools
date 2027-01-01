@@ -199,7 +199,10 @@ func TestBeta(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("run(-run TestAlpha/want): ok=%v err=%v", ok, err)
 	}
-	events1, err := planfmt.ReadEventsJSONL(ev1)
+	events1, m, err := planfmt.ReadEventsAndManifest(ev1)
+	if m == nil || !m.Completed || !m.Filtered || m.Count != 1 || m.EventCount != len(events1) || m.BuildIdentityDigest == "" || !slices.Equal(m.DiscoveredInventory["example.com/subfilter/pkg"], []string{"TestAlpha", "TestBeta"}) {
+		t.Fatalf("filtered inventory: %+v %v", m, err)
+	}
 	if err != nil {
 		t.Fatalf("ReadEventsJSONL(ev1): %v", err)
 	}
@@ -460,13 +463,14 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	writeFiles(t, dir, map[string]string{
-		"go.mod":    "module example.com/check\n\ngo 1.25\n",
-		"x_test.go": "package check\nimport \"testing\"\nfunc TestMustRun(t *testing.T) { t.Fail() }\n",
-		"tracked":   "baseline",
+		"go.mod":     "module example.com/check\n\ngo 1.25\n",
+		"x_test.go":  "package check\nimport \"testing\"\nfunc TestMustRun(t *testing.T) { t.Fail() }\n",
+		"tracked":    "baseline",
+		".gitignore": "generated_test.go\n",
 	})
 	base := committedPlan(t, dir)
 	base.Packages[base.ModulePath] = planfmt.PackagePlan{Mode: "build_only"}
-	for _, name := range []string{"valid", "spot", "missing head", "wrong head", "tracked", "untracked", "module", "tags", "identity", "config", "digest", "race", "short", "count"} {
+	for _, name := range []string{"valid", "ignored", "spot", "missing head", "wrong head", "tracked", "untracked", "module", "tags", "identity", "config", "digest", "race", "short", "count"} {
 		t.Run(name, func(t *testing.T) {
 			tmp := t.TempDir()
 			o := options{
@@ -479,6 +483,9 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 			switch name {
 			case "spot":
 				p.Mode = "spot"
+			case "ignored":
+				writeFiles(t, dir, map[string]string{"generated_test.go": "package check\nimport \"testing\"\nfunc TestGenerated(t *testing.T){t.Fail()}\n"})
+				t.Cleanup(func() { os.Remove("generated_test.go") })
 			case "missing head":
 				p.HeadCommit = ""
 			case "wrong head":
@@ -527,11 +534,18 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 				t.Fatalf("ok=%v err=%v", ok, err)
 			}
 			if ok {
+				_, m, err := planfmt.ReadEventsAndManifest(o.eventsPath)
+				if err != nil || m == nil || m.PlanDigest != p.PlanDigest || m.CheckoutDigest != p.HeadCommit || !slices.Equal(m.DiscoveredInventory[p.ModulePath], []string{"TestMustRun"}) {
+					t.Fatalf("build_only inventory: %+v %v", m, err)
+				}
 				return
 			}
 			events, err := planfmt.ReadEventsJSONL(o.eventsPath)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if name == "ignored" && !slices.ContainsFunc(events, func(e planfmt.TestEvent) bool { return e.Test == "TestGenerated" && e.Status == "fail" }) {
+				t.Fatalf("ignored failure missing: %+v", events)
 			}
 			if !slices.ContainsFunc(events, func(e planfmt.TestEvent) bool { return e.Test == "TestMustRun" && e.Status == "fail" }) {
 				t.Fatalf("expected TestMustRun failure, got %+v", events)
@@ -540,5 +554,24 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 				t.Fatalf("unexpected cache status: %v", err)
 			}
 		})
+	}
+}
+
+func TestGoFlagsDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"go.mod":    "module example.com/flags\n\ngo 1.25\n",
+		"p_test.go": "package flags\nimport \"testing\"\nfunc TestA(t *testing.T){}\n",
+	})
+	t.Setenv("GOFLAGS", "-ldflags=-secretCompilerValue")
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	ok, err := run(t.Context(), options{eventsPath: path, noCache: true}, []string{"."})
+	if err != nil || ok {
+		t.Fatalf("expected build failure: %v %v", ok, err)
+	}
+	events, err := planfmt.ReadEventsJSONL(path)
+	if err != nil || len(events) != 1 || events[0].Status != "build_fail" || !strings.Contains(events[0].Detail, "[REDACTED_GOFLAGS]") || strings.Contains(events[0].Detail+events[0].Output, "secretCompilerValue") {
+		t.Fatalf("diagnostics: %+v %v", events, err)
 	}
 }

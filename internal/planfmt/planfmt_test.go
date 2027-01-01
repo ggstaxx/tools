@@ -224,3 +224,25 @@ func TestV4PlanStructure(t *testing.T) {
 		t.Fatal("accepted trailing JSON")
 	}
 }
+
+func TestEventsManifestRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	events := []TestEvent{{Package: "p", Test: "TestA", Status: "pass", Cached: true}}
+	m := RunManifest{PlanDigest: "digest", Completed: true, DiscoveredInventory: map[string][]string{"p": {"TestA", "TestB"}}}
+	if err := WriteEventsJSONLWithManifest(path, events, m); err != nil {
+		t.Fatal(err)
+	}
+	got, meta, err := ReadEventsAndManifest(path)
+	if err != nil || !slices.Equal(got, events) || meta == nil || meta.Status != "run_manifest" || meta.SchemaVersion != SchemaVersion || meta.EventCount != 1 || meta.CachedCount != 1 || !meta.Completed || meta.PlanDigest != m.PlanDigest || !slices.Equal(meta.DiscoveredInventory["p"], m.DiscoveredInventory["p"]) {
+		t.Fatalf("%+v %+v %v", got, meta, err)
+	}
+	if legacy, err := ReadEventsJSONL(path); err != nil || !slices.Equal(legacy, events) {
+		t.Fatalf("legacy reader: %+v %v", legacy, err)
+	}
+	if err := WriteEventsJSONL(path, events); err != nil {
+		t.Fatal(err)
+	}
+	if _, meta, err := ReadEventsAndManifest(path); err != nil || meta != nil {
+		t.Fatalf("legacy file: %+v %v", meta, err)
+	}
+}

@@ -85,6 +85,13 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		listDir = modRoot
 	}
 	var targets map[string]listedPkg
+	if o.worktree {
+		for _, name := range repoRelFiles(repoRoot, o.outPath) {
+			if err := worktree.CheckExclusion(ctx, repoRoot, name); err != nil {
+				return err
+			}
+		}
+	}
 	// Whatever goes wrong from here on, the answer is a plan that runs all.
 	plan := &planfmt.Plan{SchemaVersion: planfmt.SchemaVersion, Mode: o.mode}
 	fallback := func(reason string) error {
@@ -97,6 +104,13 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		plan.PlanDigest = planfmt.ComputePlanDigest(plan)
 		if err := planfmt.WritePlan(o.outPath, plan); err != nil {
 			return err
+		}
+		if o.worktree {
+			for _, name := range repoRelFiles(repoRoot, o.summaryPath) {
+				if err := worktree.CheckExclusion(ctx, repoRoot, name); err != nil {
+					o.summaryPath = ""
+				}
+			}
 		}
 		if o.summaryPath != "" {
 			_ = appendPlanSummary(o.summaryPath, plan)
@@ -194,7 +208,8 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	// Changes are judged from the commit the index describes.
 	copts := comparisonOptions{
 		cfg: cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
-		baseRev: idx.BaseCommit, headRev: headSHA, headInPlace: headSHA == currentSHA,
+		baseRev: idx.BaseCommit, headRev: headSHA,
+		headInPlace: headSHA == currentSHA && (o.worktree || requireCleanCheckout(ctx, repoRoot) == nil),
 	}
 	if staleCommits == 0 {
 		copts.baseDir = o.baseDir
@@ -296,8 +311,16 @@ func repoRelFiles(repoRoot string, files ...string) []string {
 		if err != nil {
 			continue
 		}
-		if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-			abs = filepath.Join(dir, filepath.Base(abs))
+		// Resolve aliases of the repository root (e.g. /var on macOS)
+		// without erasing symlink components inside the repository.
+		if rel, err := filepath.Rel(repoRoot, abs); err != nil || !filepath.IsLocal(rel) {
+			for dir := filepath.Dir(abs); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+				if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved == repoRoot {
+					suffix, _ := filepath.Rel(dir, abs)
+					abs = filepath.Join(repoRoot, suffix)
+					break
+				}
+			}
 		}
 		if rel, err := filepath.Rel(repoRoot, abs); err == nil && filepath.IsLocal(rel) {
 			out = append(out, filepath.ToSlash(rel))

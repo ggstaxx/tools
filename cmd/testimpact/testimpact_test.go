@@ -222,6 +222,11 @@ func TestMergeIndexes(t *testing.T) {
 		PkgAllTests:      map[string][]string{"0": {"TestUIB"}},
 	}
 
+	duplicate := *s2
+	duplicate.UnindexedPackages = s1.UnindexedPackages
+	if _, err := mergeIndexes([]*Index{s1, &duplicate}); err == nil || !strings.Contains(err.Error(), "duplicate unindexed package") {
+		t.Fatalf("duplicate unindexed package: %v", err)
+	}
 	merged, err := mergeIndexes([]*Index{s1, s2})
 	if err != nil {
 		t.Fatalf("mergeIndexes: %v", err)

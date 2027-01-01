@@ -107,6 +107,9 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 			shardNamesSet[sn] = struct{}{}
 		}
 		for _, up := range in.UnindexedPackages {
+			if _, dup := unindexedSet[up]; dup {
+				return nil, fmt.Errorf("duplicate unindexed package %q across shards", up)
+			}
 			unindexedSet[up] = struct{}{}
 		}
 

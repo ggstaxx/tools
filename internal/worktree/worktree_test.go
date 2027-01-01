@@ -60,11 +60,11 @@ func TestTake(t *testing.T) {
 	if got := take(); got != committed {
 		t.Fatalf("clean tree = %s, want the committed tree %s", got, committed)
 	}
-	// Excluded files count for nothing: ignored, untracked, tracked, missing.
-	write("out/index.gz", "x")
-	write("plan.json", "x")
-	write("tracked.json", "edited\n")
-	if got := take("out/index.gz", "plan.json", "tracked.json", "missing.json"); got != committed {
+	// Exact untracked, ignored and missing outputs are safe.
+	write("out/summary.md", "### Test Impact Plan (")
+	write("plan.json", "{\"schema_version\":4,\"mode\":\"full\"}")
+
+	if got := take("out/summary.md", "plan.json", "missing.json"); got != committed {
 		t.Fatalf("excluded files changed the tree: %s", got)
 	}
 	if take() == committed {
@@ -72,10 +72,29 @@ func TestTake(t *testing.T) {
 	}
 	// Same size right after a commit, the case a stale stat cache would miss.
 	write("a.txt", "2\n")
-	if take("plan.json", "tracked.json") == committed {
+	if take("plan.json") == committed {
 		t.Fatal("edit not noticed")
 	}
 	if staged := git("diff", "--cached", "--name-only"); staged != "" {
 		t.Fatalf("Take staged files: %s", staged)
+	}
+
+	write("fake.json", "{}")
+	write("staged.json", "new")
+	git("add", "staged.json")
+	git("rm", "-q", "tracked.json")
+	if err := os.Symlink("out", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"fake.json", "out", "alias", "alias/plan.json", "tracked.json", "staged.json", "../escape", "testdata/a.json", "source.go", "go.mod"} {
+		if snap, err := Take(t.Context(), dir, []string{name}); err == nil {
+			snap.Close()
+			t.Errorf("excluded %q", name)
+		}
+	}
+	write("out/generated_test.go", "package out")
+	if snap, err := Take(t.Context(), dir, nil); err == nil {
+		snap.Close()
+		t.Fatal("ignored Go file missed")
 	}
 }

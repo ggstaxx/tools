@@ -6,11 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
 // Snapshot is a git tree object holding the working tree's current content.
@@ -29,9 +34,121 @@ func (s *Snapshot) Close() {
 	}
 }
 
+func buildInput(name string) bool {
+	if strings.Contains("/"+name, "/testdata/") {
+		return true
+	}
+	switch path.Base(name) {
+	case "go.mod", "go.sum", "go.work", "go.work.sum":
+		return true
+	}
+	switch strings.ToLower(path.Ext(name)) {
+	case ".go", ".c", ".h", ".s", ".cc", ".cpp", ".cxx", ".m", ".f", ".for", ".f90", ".syso", ".swig", ".swigcxx":
+		return true
+	}
+	return false
+}
+
+// CheckIgnored rejects build inputs git add and ordinary status omit.
+// Scan individual files, including those below ignored directories.
+func CheckIgnored(ctx context.Context, root string) error {
+	cmd := exec.CommandContext(ctx, "git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+	cmd.Dir = root
+	data, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("check ignored inputs: %w", err)
+	}
+	for name := range strings.SplitSeq(string(data), "\x00") {
+		if !strings.HasPrefix(name, ".tia/") && buildInput(name) {
+			return fmt.Errorf("dirty checkout: ignored build input %q", name)
+		}
+	}
+	return nil
+}
+
+// CheckArtifact permits only exact, untracked, non-input paths. Outputs may
+// not exist yet. Never follow a symlink, including in a parent directory.
+func CheckArtifact(ctx context.Context, root, name string) error {
+	if name == "." || !fs.ValidPath(name) || !filepath.IsLocal(name) || strings.ContainsAny(name, "\\\x00") || buildInput(name) {
+		return fmt.Errorf("invalid tool artifact %q", name)
+	}
+	current := root
+	for component := range strings.SplitSeq(name, "/") {
+		current = filepath.Join(current, component)
+		info, err := os.Lstat(current)
+		if errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if current == filepath.Join(root, name) {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("not a regular tool file: %q", name)
+			}
+		} else if !info.IsDir() {
+			return fmt.Errorf("invalid tool directory: %q", current)
+		}
+	}
+	for _, args := range [][]string{{"ls-files", "-z", "--"}, {"ls-tree", "-z", "HEAD", "--"}} {
+		cmd := exec.CommandContext(ctx, "git", append(args, ":(literal)"+name)...)
+		cmd.Dir = root
+		data, err := cmd.Output()
+		if err != nil {
+			return err
+		}
+		if len(data) > 0 {
+			return fmt.Errorf("tracked tool path %q", name)
+		}
+	}
+	return nil
+}
+
+// CheckExclusion additionally verifies existing artifacts. A plan supplied
+// by another process cannot establish file provenance by filename alone.
+func CheckExclusion(ctx context.Context, root, name string) error {
+	if err := CheckArtifact(ctx, root, name); err != nil {
+		return err
+	}
+	full := filepath.Join(root, name)
+	f, err := os.Open(full)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	const heading = "### Test Impact Plan ("
+	var prefix [len(heading)]byte
+	n, err := io.ReadFull(f, prefix[:])
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return err
+	}
+	if string(prefix[:n]) == heading {
+		return nil
+	}
+	if n >= 2 && prefix[0] == 0x1f && prefix[1] == 0x8b {
+		if _, err := indexfmt.ReadIndex(full); err == nil {
+			return nil
+		}
+	} else if _, err := planfmt.ReadPlan(full); err == nil {
+		return nil
+	}
+	return fmt.Errorf("unrecognized tool artifact %q", name)
+}
+
 // Take snapshots the working tree at repoRoot. Files ignored by git are left
 // out, and exclude (repo-relative slash paths) keep their committed content.
 func Take(ctx context.Context, repoRoot string, exclude []string) (*Snapshot, error) {
+	if err := CheckIgnored(ctx, repoRoot); err != nil {
+		return nil, err
+	}
+	for _, name := range exclude {
+		if err := CheckExclusion(ctx, repoRoot, name); err != nil {
+			return nil, err
+		}
+	}
 	indexPath, err := gitPath(ctx, repoRoot, "index")
 	if err != nil {
 		return nil, err

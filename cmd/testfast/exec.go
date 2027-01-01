@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -236,5 +237,9 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 	}
 	outStr := out.String()
 	times, events := planfmt.ParseTestOutput(p.ImportPath, outStr, wall, err)
-	return times, events, planfmt.DisplayTestOutput(outStr), err
+	for i := range events {
+		events[i].Detail = indexfmt.RedactGoFlags(events[i].Detail)
+		events[i].Output = indexfmt.RedactGoFlags(events[i].Output)
+	}
+	return times, events, indexfmt.RedactGoFlags(planfmt.DisplayTestOutput(outStr)), err
 }

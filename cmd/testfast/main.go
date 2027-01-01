@@ -228,6 +228,24 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	}
 	// Verify the requested count before normalization clamps it to one.
 	o.normalize()
+	var manifest planfmt.RunManifest
+	if o.eventsPath != "" {
+		manifest = planfmt.RunManifest{PlanMode: "full", Count: o.count, Filtered: o.run != "", DiscoveredInventory: make(map[string][]string)}
+		if plan != nil {
+			manifest.PlanMode, manifest.PlanDigest = plan.Mode, plan.PlanDigest
+		}
+		if id, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags); err == nil {
+			manifest.BuildIdentityDigest = id.Digest()
+		}
+		if plan != nil && plan.WorktreeTree != "" {
+			if snap, err := worktree.Take(ctx, repoRoot, plan.WorktreeExclude); err == nil {
+				manifest.CheckoutDigest = snap.Tree
+				snap.Close()
+			}
+		} else if head, err := exec.CommandContext(ctx, "git", "rev-parse", "HEAD").Output(); err == nil {
+			manifest.CheckoutDigest = strings.TrimSpace(string(head))
+		}
+	}
 	hasImpactPlan := plan.Selective()
 	topRunExpr, subSuffix := splitRunFilter(o.run)
 
@@ -342,7 +360,7 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 			fmt.Fprintf(os.Stderr, "testfast: %s\n", warn)
 			mu.Unlock()
 		}
-		if hasImpactPlan && o.run != "" && mode != "build_only" && len(selected) > 0 {
+		if (hasImpactPlan || o.eventsPath != "") && o.run != "" && mode != "build_only" && len(selected) > 0 {
 			matched, err := p.listTests(runCtx, cmp.Or(topRunExpr, "."))
 			if err != nil {
 				if ctx.Err() != nil || (o.failFast && runCtx.Err() != nil) {
@@ -388,13 +406,17 @@ func run(ctx context.Context, o options, patterns []string) (bool, error) {
 	q.Close()
 	execWg.Wait()
 
-	if ctx.Err() != nil {
-		return false, ctx.Err()
-	}
 	if o.eventsPath != "" {
-		if err := planfmt.WriteEventsJSONL(o.eventsPath, allEvents); err != nil {
+		manifest.Completed = runCtx.Err() == nil
+		for _, p := range pkgs {
+			manifest.DiscoveredInventory[p.ImportPath] = p.discovered
+		}
+		if err := planfmt.WriteEventsJSONLWithManifest(o.eventsPath, allEvents, manifest); err != nil {
 			fmt.Fprintln(os.Stderr, "testfast: writing events:", err)
 		}
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
 	}
 	if o.junitPath != "" {
 		if err := planfmt.WriteJUnitXML(o.junitPath, allEvents); err != nil {
@@ -518,6 +540,12 @@ func planCheckoutMismatch(ctx context.Context, repoRoot string, plan *planfmt.Pl
 			return "the working tree changed since the plan was made"
 		}
 		return ""
+	}
+	if len(plan.WorktreeExclude) > 0 {
+		return "unexpected worktree exclusions"
+	}
+	if err := worktree.CheckIgnored(ctx, repoRoot); err != nil {
+		return err.Error()
 	}
 	dirty, err := git("status", "--porcelain", "--untracked-files=all")
 	if err != nil {

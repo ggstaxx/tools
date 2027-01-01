@@ -135,8 +135,11 @@ func TestPlanCheckoutMismatch(t *testing.T) {
 	}
 	snap.Close()
 	plan := planfmt.Plan{Mode: "impact", HeadCommit: head, WorktreeTree: snap.Tree, WorktreeExclude: []string{"plan.json"}}
-	writeFiles(t, dir, map[string]string{"plan.json": "{}", "ignored": "x"})
+	writeFiles(t, dir, map[string]string{"plan.json": "{\"schema_version\":4,\"mode\":\"full\"}", "ignored": "x"})
 	check("same worktree", plan, "")
+	invalid := plan
+	invalid.WorktreeExclude = []string{"a.txt"}
+	check("tracked exclusion", invalid, "tracked tool path")
 	writeFiles(t, dir, map[string]string{"new.txt": "m\n"})
 	check("edited worktree", plan, "working tree changed")
 	if status := gitIn(t, dir, "diff", "--cached", "--name-only"); status != "" {

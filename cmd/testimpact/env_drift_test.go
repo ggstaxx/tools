@@ -194,12 +194,29 @@ func auditEnvFile(t *testing.T, fs *token.FileSet, f *ast.File, check func(strin
 					return true
 				}
 				tool := resolve(args[0])
-				if len(tool) != 1 || tool[0] != "go" {
+				if len(tool) == 1 && tool[0] != "" && tool[0] != "go" {
 					return true
 				}
 				var words []string
 				for _, a := range args[1:] {
 					words = append(words, resolve(a)...)
+				}
+				if len(tool) != 1 || tool[0] == "" {
+					// No dynamic executable is currently allowlisted to query env.
+					for _, word := range words {
+						if word == "env" {
+							check(where, "")
+							break
+						}
+					}
+					return true
+				}
+				for len(words) > 0 && strings.HasPrefix(words[0], "-") {
+					flag := words[0]
+					words = words[1:]
+					if (flag == "-C" || flag == "--C") && len(words) > 0 {
+						words = words[1:]
+					}
 				}
 				if len(words) > 0 && words[0] == "env" {
 					for _, k := range words[1:] {
@@ -274,6 +291,8 @@ func TestDriftScanner(t *testing.T) {
  args:=[]string{"env","-json",key}
  args=append(args,"APPENDED")
  exec.Command("go",args...)
+ exec.Command("go","-C",dynamic,"env","UNKNOWN_GLOBAL")
+ exec.CommandContext(ctx,dynamic,"env","GOOS")
  }`
 	fs := token.NewFileSet()
 	f, err := parser.ParseFile(fs, "fixture.go", source, 0)
@@ -282,7 +301,7 @@ func TestDriftScanner(t *testing.T) {
 	}
 	var keys []string
 	auditEnvFile(t, fs, f, func(_ string, k string) { keys = append(keys, k) })
-	if strings.Join(keys, ",") != "UNKNOWN,,DIRECT,SET,UNKNOWN,APPENDED" {
+	if strings.Join(keys, ",") != "UNKNOWN,,DIRECT,SET,UNKNOWN,APPENDED,UNKNOWN_GLOBAL," {
 		t.Fatalf("scanner collected %q", keys)
 	}
 }

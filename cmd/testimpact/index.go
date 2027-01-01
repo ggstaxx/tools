@@ -21,6 +21,7 @@ import (
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 type indexOptions struct {
@@ -434,9 +435,8 @@ func buildCoveredBinary(ctx context.Context, modRoot string, o indexOptions, bp 
 	args = append(args, bp.info.ImportPath)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = modRoot
-	// Go and linker diagnostics can echo flags (including -ldflags values).
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("build covered test binary %s: %w", bp.info.ImportPath, err)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("build covered test binary %s: %w\n%s", bp.info.ImportPath, err, indexfmt.RedactGoFlags(string(out)))
 	}
 
 	listCmd := exec.CommandContext(ctx, bp.bin, "-test.list", ".")
@@ -491,7 +491,7 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 		if errors.Is(err, exec.ErrWaitDelay) {
 			return cohortResult{err: fmt.Errorf("test left stdio open past WaitDelay (strict collection failure): %w", err)}
 		}
-		return cohortResult{err: fmt.Errorf("cohort test failed: %w\n%s", err, tailString(planfmt.DisplayTestOutput(out.String()), 4000))}
+		return cohortResult{err: fmt.Errorf("cohort test failed: %w\n%s", err, tailString(planfmt.DisplayTestOutput(indexfmt.RedactGoFlags(out.String())), 4000))}
 	}
 
 	observed := make(map[string]struct{}, len(job.spec.Tests))
@@ -698,8 +698,7 @@ func listPackagesWithTests(ctx context.Context, dir, tags string, patterns []str
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Stderr = os.Stderr
-	out, err := cmd.Output()
+	out, err := indexfmt.GoOutput(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
 	}
@@ -769,27 +768,33 @@ func tailString(s string, maxChars int) string {
 // Only exact untracked index artifacts may be excluded. Tracked edits,
 // directories, symlinks and source files must never disappear via -prev.
 func requireCleanCheckout(ctx context.Context, root string, outputs ...string) error {
+	if err := worktree.CheckIgnored(ctx, root); err != nil {
+		return err
+	}
+	allowed := repoRelFiles(root, outputs...)
+	for _, name := range allowed {
+		if err := worktree.CheckArtifact(ctx, root, name); err != nil {
+			return fmt.Errorf("dirty checkout: %w", err)
+		}
+		full := filepath.Join(root, name)
+		if _, err := os.Lstat(full); !errors.Is(err, os.ErrNotExist) {
+			if _, err := indexfmt.ReadIndex(full); err != nil {
+				return fmt.Errorf("dirty checkout: invalid index %q: %w", name, err)
+			}
+		}
+	}
 	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
 	cmd.Dir = root
 	data, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("check clean checkout: %w", err)
 	}
-	allowed := repoRelFiles(root, outputs...)
 	for record := range strings.SplitSeq(string(data), "\x00") {
 		if record == "" {
 			continue
 		}
 		if path, ok := strings.CutPrefix(record, "?? "); ok && slices.Contains(allowed, path) {
-			full := filepath.Join(root, path)
-			if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() {
-				if strings.HasSuffix(path, ".json.gz") {
-					continue
-				}
-				if _, err := indexfmt.ReadIndex(full); err == nil {
-					continue
-				}
-			}
+			continue
 		}
 		return fmt.Errorf("dirty checkout: %q (requires clean tracked and untracked inputs)", record)
 	}

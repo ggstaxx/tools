@@ -229,12 +229,26 @@ func TestPlanEditScenarios(t *testing.T) {
 		})
 	}
 
+	t.Run("dirty module cannot mask committed dependency", func(t *testing.T) {
+		r.t = t
+		r.reset()
+		r.write(replaced("go.mod", "third/dep1", "third/dep2"))
+		r.commit()
+		r.write(map[string]string{"go.mod": demoGoMod})
+		p := r.plan(nil)
+		if p.Mode != "impact" || p.Packages["ex.test/m/usedep"].Mode != "all" {
+			t.Fatalf("committed dep2 must run TestV: %+v", p)
+		}
+	})
 	t.Run("worktree", func(t *testing.T) {
 		r.t = t
 		r.reset()
 		r.write(replaced("lib/lib.go", "return 1", "return 2"))
 		if got := modes(r.plan(nil)); got != untouched {
 			t.Fatalf("a commit plan must not see uncommitted edits: %s", got)
+		}
+		if p := r.plan(func(o *planOptions) { o.worktree = true; o.summaryPath = "lib" }); p.Mode != "full" || len(p.WorktreeExclude) > 0 {
+			t.Fatalf("excluded lib: %+v", p)
 		}
 		objects := r.git("count-objects")
 		inRepo := func(o *planOptions) { o.worktree = true; o.outPath = filepath.Join(r.dir, "plan.json") }
@@ -356,6 +370,38 @@ func TestSnapshotAndIdentityGuards(t *testing.T) {
 		"p/p_test.go": "package p\nimport \"testing\"\nfunc TestP(t *testing.T) {}\n",
 	})
 	opts := indexOptions{outPath: "out.json.gz", prevPath: r.index, shard: "all", maxCohortTests: 10, coverPkg: "./...", timeout: time.Minute}
+	for _, name := range []string{"p/testdata/input.json.gz", "fake.json.gz"} {
+		r.write(map[string]string{name: "invalid"})
+		if strings.Contains(name, "/testdata/") {
+			// Even a valid index is a test input here.
+			idx, err := indexfmt.ReadIndex(r.index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := indexfmt.WriteIndex(name, idx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, out := range []bool{true, false} {
+			o := opts
+			if out {
+				o.outPath = name
+			} else {
+				o.prevPath = name
+			}
+			if err := buildIndex(t.Context(), o, []string{"./..."}); err == nil || !strings.Contains(err.Error(), "dirty checkout") {
+				t.Fatalf("allowed %s out=%v: %v", name, out, err)
+			}
+		}
+		r.reset()
+	}
+	r.write(map[string]string{".gitignore": "generated_test.go\n"})
+	r.commit()
+	r.write(map[string]string{"p/generated_test.go": "package p\nimport \"testing\"\nfunc TestIgnored(t *testing.T){t.Fail()}\n"})
+	if err := buildIndex(t.Context(), opts, []string{"./..."}); err == nil || !strings.Contains(err.Error(), "ignored build input") {
+		t.Fatalf("ignored test: %v", err)
+	}
+	r.reset()
 	for _, name := range []string{"p/p_test.go", "p/untracked.go"} {
 		r.write(map[string]string{name: "package p\n"})
 		for _, prev := range []string{"", r.index, name} {

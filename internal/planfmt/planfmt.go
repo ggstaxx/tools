@@ -3,7 +3,6 @@
 package planfmt
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/json"
 	"encoding/xml"
@@ -271,6 +270,24 @@ func ApplyPackagePlanV4(plan *Plan, importPath string, discovered []string) Plan
 
 // WriteEventsJSONL atomically writes structured test events as NDJSON.
 func WriteEventsJSONL(path string, events []TestEvent) error {
+	return writeEvents(path, events, nil)
+}
+
+// WriteEventsJSONLWithManifest appends a single terminal inventory record.
+func WriteEventsJSONLWithManifest(path string, events []TestEvent, m RunManifest) error {
+	m.Status = "run_manifest"
+	m.SchemaVersion = SchemaVersion
+	m.EventCount = len(events)
+	m.CachedCount = 0
+	for _, e := range events {
+		if e.Cached {
+			m.CachedCount++
+		}
+	}
+	return writeEvents(path, events, &m)
+}
+
+func writeEvents(path string, events []TestEvent, manifest *RunManifest) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -282,6 +299,13 @@ func WriteEventsJSONL(path string, events []TestEvent) error {
 	enc := json.NewEncoder(f)
 	for _, ev := range events {
 		if err := enc.Encode(ev); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+	}
+	if manifest != nil {
+		if err := enc.Encode(manifest); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
 			return err
@@ -300,26 +324,44 @@ func WriteEventsJSONL(path string, events []TestEvent) error {
 
 // ReadEventsJSONL reads NDJSON events written by WriteEventsJSONL.
 func ReadEventsJSONL(path string) ([]TestEvent, error) {
+
+	events, _, err := ReadEventsAndManifest(path)
+	return events, err
+}
+
+// ReadEventsAndManifest returns a nil manifest for legacy event streams.
+func ReadEventsAndManifest(path string) ([]TestEvent, *RunManifest, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 	var events []TestEvent
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
+	var manifest *RunManifest
+	dec := json.NewDecoder(f)
+	for {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, nil, fmt.Errorf("decode event line: %w", err)
+		}
+		if manifest != nil {
+			return nil, nil, fmt.Errorf("run_manifest must be final")
 		}
 		var ev TestEvent
-		if err := json.Unmarshal(line, &ev); err != nil {
-			return nil, fmt.Errorf("decode event line: %w", err)
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return nil, nil, err
+		}
+		if ev.Status == "run_manifest" {
+			if err := json.Unmarshal(raw, &manifest); err != nil {
+				return nil, nil, err
+			}
+			continue
 		}
 		events = append(events, ev)
 	}
-	return events, sc.Err()
+	return events, manifest, nil
 }
 
 // ParseTestList extracts unique runnable top-level Test/Fuzz/Example names

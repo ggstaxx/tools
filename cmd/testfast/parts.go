@@ -7,13 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -40,8 +40,7 @@ type part struct {
 func list(ctx context.Context, o options, patterns []string) ([]*pkg, error) {
 	args := append([]string{"list", "-json=ImportPath,Dir,TestGoFiles,XTestGoFiles"}, o.build()...)
 	cmd := exec.CommandContext(ctx, "go", append(args, patterns...)...)
-	cmd.Stderr = os.Stderr
-	out, err := cmd.Output()
+	out, err := indexfmt.GoOutput(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
 	}
@@ -64,13 +63,13 @@ func list(ctx context.Context, o options, patterns []string) ([]*pkg, error) {
 func (p *pkg) build(ctx context.Context, o options, buildOnly, hasImpactPlan bool, topRunExpr string) error {
 	args := append([]string{"test", "-c", "-o", p.bin}, o.build()...)
 	if out, err := exec.CommandContext(ctx, "go", append(args, p.ImportPath)...).CombinedOutput(); err != nil {
-		return errors.New(strings.TrimSpace(string(out)))
+		return errors.New(strings.TrimSpace(indexfmt.RedactGoFlags(string(out))))
 	}
-	if buildOnly {
+	if buildOnly && o.eventsPath == "" {
 		return nil
 	}
 	listExpr := "."
-	if !hasImpactPlan && topRunExpr != "" {
+	if !hasImpactPlan && o.eventsPath == "" && topRunExpr != "" {
 		listExpr = topRunExpr
 	}
 	tests, err := p.listTests(ctx, listExpr)

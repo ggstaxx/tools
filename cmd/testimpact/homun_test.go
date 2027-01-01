@@ -313,7 +313,7 @@ func TestHomunMergeIndexesInvariants(t *testing.T) {
 				Cohorts:           cohorts,
 				Symbols:           syms,
 				PkgAllTests:       pkgAll,
-				UnindexedPackages: []string{"example.com/mod/e2e"},
+				UnindexedPackages: []string{fmt.Sprintf("example.com/mod/e2e%d", si)},
 			}
 		}
 
@@ -326,6 +326,8 @@ func TestHomunMergeIndexesInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("mergeIndexes B: %v", err)
 		}
+
+		t.Always("order_invariant_unindexed", len(mergedA.UnindexedPackages) == numShards && slices.Equal(mergedA.UnindexedPackages, mergedB.UnindexedPackages), "A=%v B=%v", mergedA.UnindexedPackages, mergedB.UnindexedPackages)
 
 		// Semantic symbol -> set of "pkg::cohortName" must be invariant to shard order.
 		resolveSymMap := func(idx *Index) map[string][]string {

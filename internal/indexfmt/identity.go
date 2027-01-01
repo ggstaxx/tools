@@ -1,6 +1,7 @@
 package indexfmt
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -95,7 +96,7 @@ func identityFromEnv(env map[string]string, tags string) (BuildIdentity, error) 
 	}
 	id := BuildIdentity{
 		GoVersion: env["GOVERSION"], GOOS: env["GOOS"], GOARCH: env["GOARCH"], ArchLevel: env[archKey[env["GOARCH"]]],
-		CGOEnabled: env["CGO_ENABLED"], BuildTags: strings.TrimSpace(tags),
+		CGOEnabled: env["CGO_ENABLED"], BuildTags: tags,
 		GoExperiment: env["GOEXPERIMENT"], GoFIPS140: env["GOFIPS140"], GoDebug: env["GODEBUG"],
 		GoFlagsDigest: digest([]byte(env["GOFLAGS"])), UnsafeGoFlag: unsafeGoFlag(env["GOFLAGS"]), GoWorkDigest: "off",
 	}
@@ -114,4 +115,43 @@ func identityFromEnv(env map[string]string, tags string) (BuildIdentity, error) 
 		id.GoWorkDigest = framedDigest(string(work), string(sum))
 	}
 	return id, nil
+}
+
+// RedactGoFlags removes both the raw environment string and individual
+// values that Go or the linker may quote separately in diagnostics.
+func RedactGoFlags(s string) string {
+	flags := os.Getenv("GOFLAGS")
+	if flags == "" || s == "" {
+		return s
+	}
+	const marker = "[REDACTED_GOFLAGS]"
+	pairs := []string{flags, marker}
+	for _, field := range strings.Fields(flags) {
+		field = strings.Trim(field, "'\"")
+		if field == "" {
+			continue
+		}
+		pairs = append(pairs, field, marker)
+		for {
+			_, value, ok := strings.Cut(field, "=")
+			if !ok || value == "" {
+				break
+			}
+			pairs = append(pairs, value, marker)
+			field = value
+		}
+	}
+	return strings.NewReplacer(pairs...).Replace(s)
+}
+
+// GoOutput keeps stdout machine-readable and sanitizes stderr before
+// forwarding it. Buffer diagnostics so flags split across writes stay hidden.
+func GoOutput(cmd *exec.Cmd) ([]byte, error) {
+	var diagnostics bytes.Buffer
+	cmd.Stderr = &diagnostics
+	out, err := cmd.Output()
+	if diagnostics.Len() > 0 {
+		fmt.Fprint(os.Stderr, RedactGoFlags(diagnostics.String()))
+	}
+	return out, err
 }

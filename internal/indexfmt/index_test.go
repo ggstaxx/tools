@@ -129,7 +129,7 @@ func TestBuildIdentity(t *testing.T) {
 		return id
 	}
 	a := get()
-	if a.ArchLevel != "softfloat" || a.BuildTags != "demo" || a.CGOFlagsDigest != "" || a.GoWorkDigest != "off" {
+	if a.ArchLevel != "softfloat" || a.BuildTags != " demo " || a.CGOFlagsDigest != "" || a.GoWorkDigest != "off" {
 		t.Fatal(a)
 	}
 	env["CC"] = "ab"
@@ -169,5 +169,19 @@ func TestTierOrder(t *testing.T) {
 		if !tier.Valid() || tier.Rank() != i+1 || tier.Cacheable() != (i < 3) || capability.Worst(tier, capability.TierPure) != tier {
 			t.Fatal(tier)
 		}
+	}
+}
+
+func TestExactBuildTags(t *testing.T) {
+	a, err := identityFromEnv(nil, "netgo,sample")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := identityFromEnv(nil, "netgo,sample ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == b || a.Digest() == b.Digest() || b.BuildTags != "netgo,sample " {
+		t.Fatal("lost trailing build tag space")
 	}
 }
