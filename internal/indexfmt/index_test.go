@@ -164,15 +164,28 @@ func TestBuildIdentity(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "go.work")
 	env["GOWORK"] = path
-	if err := os.WriteFile(path, []byte("go 1.27"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("go 1.27\nuse .\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	work := get()
-	if err := os.WriteFile(path+".sum", []byte("sum"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("go 1.27\r\nuse .\r\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if work.GoWorkDigest == get().GoWorkDigest {
+	if work.GoWorkDigest != get().GoWorkDigest {
+		t.Fatal("CRLF line endings changed GoWorkDigest")
+	}
+	if err := os.WriteFile(path+".sum", []byte("sum\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	withSum := get()
+	if work.GoWorkDigest == withSum.GoWorkDigest {
 		t.Fatal("workspace checksum ignored")
+	}
+	if err := os.WriteFile(path+".sum", []byte("sum\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if withSum.GoWorkDigest != get().GoWorkDigest {
+		t.Fatal("CRLF line endings changed GoWorkDigest sum")
 	}
 }
 

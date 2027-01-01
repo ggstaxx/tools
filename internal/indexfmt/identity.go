@@ -120,7 +120,8 @@ func identityFromEnv(env map[string]string, tags string) (BuildIdentity, error) 
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return BuildIdentity{}, err
 		}
-		id.GoWorkDigest = framedDigest(string(work), string(sum))
+		norm := func(b []byte) string { return strings.ReplaceAll(string(b), "\r\n", "\n") }
+		id.GoWorkDigest = framedDigest(norm(work), norm(sum))
 	}
 	return id, nil
 }
