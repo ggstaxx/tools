@@ -156,12 +156,6 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 		for _, w := range cs.wide {
 			wide = append(wide, w.pkg)
 		}
-		for pkg := range c.graph.reverseDistances(wide) {
-			if c.graph.nodes[pkg] == nil {
-				continue
-			}
-			dirtyPkgs[pkg] = struct{}{}
-		}
 		for _, l := range cs.local {
 			dirtyPkgs[l.pkg] = struct{}{}
 		}
@@ -172,10 +166,22 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 			}
 			edited = append(edited, e.pkg)
 			for _, sym := range e.result.ChangedFuncs {
+				// Custom coverage may have omitted this package entirely.
+				// Zero hits then tell us nothing about its callers.
+				if o.coverPkg != "./..." && len(prev.Symbols[sym]) == 0 {
+					wide = append(wide, e.pkg)
+					break
+				}
 				for _, cid := range prev.Symbols[sym] {
 					dirtyPkgs[prev.Packages[prev.Cohorts[cid].PkgID]] = struct{}{}
 				}
 			}
+		}
+		for pkg := range c.graph.reverseDistances(wide) {
+			if c.graph.nodes[pkg] == nil {
+				continue
+			}
+			dirtyPkgs[pkg] = struct{}{}
 		}
 		possible := c.graph.reverseDistances(edited)
 		for _, cohort := range prev.Cohorts {

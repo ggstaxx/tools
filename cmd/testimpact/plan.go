@@ -465,6 +465,9 @@ func selectImpacted(ctx context.Context, c *comparison, lookup *indexLookup, sel
 		if res.TestOnly {
 			sel.near(e.pkg, 0)
 			selectEditedTests(ctx, c, lookup, sel, e, res)
+			if len(res.AddedDecls)+len(res.AddedFuncs) > 0 {
+				selectUncertain(sel, lookup, e.pkg, "uncertain cohort in package with added test declarations")
+			}
 			continue
 		}
 		editedPkgs = append(editedPkgs, e.pkg)

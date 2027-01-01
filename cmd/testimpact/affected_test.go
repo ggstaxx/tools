@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/ggstaxx/tools/internal/indexfmt"
 )
 
 func TestAffected(t *testing.T) {
@@ -27,5 +30,29 @@ func TestAffected(t *testing.T) {
 	}
 	if r := queryAffected(idx, graph, []string{"T.F"}, "ignored"); len(r.Symbols)+len(r.Uncertain) != 0 || len(r.Unindexed) != 1 {
 		t.Fatalf("filter: %+v", r)
+	}
+}
+
+func TestAffectedBuildMismatch(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{
+		"go.mod":     "module ex.test/m\n\ngo 1.25\n",
+		"lib/lib.go": demoLib, "use/f_test.go": demoUse,
+	})
+	idx, err := indexfmt.ReadIndex(r.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sym = "lib/lib.go::F"
+	query := func() affectedReport { return localAffected(context.Background(), idx, r.index, []string{sym}, "") }
+	if got := query(); got.Warning != "" || len(got.Reverse) != 1 {
+		t.Fatalf("matching checkout: %+v", got)
+	}
+	if idx.BuildIdentity.GOOS == "linux" {
+		idx.BuildIdentity.GOOS = "darwin"
+	} else {
+		idx.BuildIdentity.GOOS = "linux"
+	}
+	if got := query(); !strings.Contains(got.Warning, "build identity mismatch") || len(got.Reverse) != 0 || len(got.Symbols[sym]) != 1 || got.Symbols[sym][0].Tests[0] != "TestF" {
+		t.Fatalf("different GOOS: %+v", got)
 	}
 }

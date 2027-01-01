@@ -25,6 +25,11 @@ type demoRepo struct {
 // newDemoRepo commits files, enters the repository, and indexes patterns.
 func newDemoRepo(t *testing.T, files map[string]string, patterns ...string) *demoRepo {
 	t.Helper()
+	return newDemoRepoWithCover(t, files, "./...", patterns...)
+}
+
+func newDemoRepoWithCover(t *testing.T, files map[string]string, cover string, patterns ...string) *demoRepo {
+	t.Helper()
 	r := &demoRepo{t: t, dir: t.TempDir(), index: filepath.Join(t.TempDir(), "index.json.gz")}
 	r.git("init", "-q", "-b", "main")
 	r.git("config", "user.email", "test@example.com")
@@ -37,7 +42,7 @@ func newDemoRepo(t *testing.T, files map[string]string, patterns ...string) *dem
 		patterns = []string{"./..."}
 	}
 	if err := buildIndex(context.Background(), indexOptions{
-		outPath: r.index, shard: "all", jobs: 4, maxCohortTests: 10, timeout: time.Minute, coverPkg: "./...",
+		outPath: r.index, shard: "all", jobs: 4, maxCohortTests: 10, timeout: time.Minute, coverPkg: cover,
 	}, patterns); err != nil {
 		t.Fatalf("buildIndex: %v", err)
 	}
@@ -277,19 +282,7 @@ func TestPlanEditScenarios(t *testing.T) {
 		r.reset()
 		r.write(replaced("go.mod", "third/dep1", "third/dep2"))
 		r.commit()
-		prev, err := indexfmt.ReadIndex(r.index)
-		if err != nil {
-			t.Fatal(err)
-		}
-		root, err := filepath.EvalSymlinks(r.dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		reuse := preparePrevReuse(context.Background(), indexOptions{prevPath: r.index, coverPkg: "./...", maxCohortTests: 10},
-			root, root, "", "ex.test/m", r.git("rev-parse", "HEAD"), prev.BuildIdentity, config.Default(), prev.ConfigDigest)
-		if !reuse.reusable {
-			t.Fatalf("index not reusable: %s", reuse.invalidationNote)
-		}
+		reuse := r.prevReuse()
 		if got := slices.Sorted(maps.Keys(reuse.dirtyPkgs)); !slices.Equal(got, []string{"ex.test/m/usedep"}) {
 			t.Fatalf("dirty packages = %v", got)
 		}
@@ -560,5 +553,94 @@ func TestA(t *testing.T){if b.B()!=1{t.Fail()}}
 	pp := p.Packages["ex.test/m/a"]
 	if modes(p) != "a=all" || pp.Depth == nil || *pp.Depth != 3 {
 		t.Fatalf("reentry: %+v", p)
+	}
+}
+
+func (r *demoRepo) prevReuse() *prevReuseState {
+	t := r.t
+	t.Helper()
+	prev, err := indexfmt.ReadIndex(r.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reuse := preparePrevReuse(context.Background(), indexOptions{prevPath: r.index, coverPkg: prev.CoverPkg, maxCohortTests: 10},
+		root, root, "", "ex.test/m", r.git("rev-parse", "HEAD"), prev.BuildIdentity, config.Default(), prev.ConfigDigest)
+	if !reuse.reusable {
+		t.Fatalf("index not reusable: %s", reuse.invalidationNote)
+	}
+	return reuse
+}
+
+func TestPrevCustomCoverPkg(t *testing.T) {
+	const f = `package f
+import "ex.test/m/g"
+func F() int { return 1 }
+func Other() int { return g.H() }
+`
+	r := newDemoRepoWithCover(t, map[string]string{
+		"go.mod": "module ex.test/m\n\ngo 1.25\n",
+		"g/g.go": "package g\nfunc H() int { return 2 }\nfunc G() int { return 1 }\n",
+		"f/f.go": f,
+		"use/a_test.go": `package use
+import ("testing"; "ex.test/m/f")
+func TestA(t *testing.T) { if f.F()+f.Other()!=3 { t.Fatal() } }
+`,
+	}, "./g")
+	r.write(map[string]string{"f/f.go": strings.Replace(f, "return 1", "return g.G()", 1)})
+	r.commit()
+	reuse := r.prevReuse()
+	idx := reuse.prev
+	if len(idx.Cohorts) != 1 || idx.Cohorts[0].Uncertain || len(idx.Symbols["f/f.go::F"]) != 0 || len(idx.Symbols["g/g.go::H"]) != 1 {
+		t.Fatalf("expected a certain cohort with only H instrumented: %+v %v", idx.Cohorts, idx.Symbols)
+	}
+	if _, ok := reuse.dirtyPkgs["ex.test/m/use"]; !ok {
+		t.Fatalf("TestA would be reused: %v", reuse.dirtyPkgs)
+	}
+}
+
+func TestGroupedEmbedMove(t *testing.T) {
+	const base = `package lib
+import _ "embed"
+var (
+ //go:embed a.txt
+ A string
+ B string
+)
+func F() int { return len(A) }
+`
+	head := strings.Replace(base, " //go:embed a.txt\n A string", " A string\n //go:embed a.txt", 1)
+	if res := classifyGoFileChange([]byte(base), []byte(head), "lib/lib.go"); res.Isolated {
+		t.Errorf("isolated embed move: %+v", res)
+	}
+	r := newDemoRepo(t, map[string]string{
+		"go.mod":     "module ex.test/m\n\ngo 1.25\n",
+		"lib/lib.go": base, "lib/a.txt": "a", "use/f_test.go": demoUse,
+	})
+	r.write(map[string]string{"lib/lib.go": head})
+	r.commit()
+	if got := modes(r.plan(nil)); got != "use=all" {
+		t.Errorf("plan: %s", got)
+	}
+	if _, ok := r.prevReuse().dirtyPkgs["ex.test/m/use"]; !ok {
+		t.Error("embed move reused dependent")
+	}
+}
+
+func TestTestDeclarationSelectsUncertain(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{
+		"go.mod":     "module ex.test/m\n\ngo 1.25\n",
+		"lib/lib.go": demoLib, "use/f_test.go": demoUse,
+		"use/skip_test.go": "package use\nimport \"testing\"\nfunc TestSkip(t *testing.T){t.Skip()}\n",
+	})
+	for _, decl := range []string{"const local = 1", "type local int", "func helper() {}"} {
+		r.write(map[string]string{"use/f_test.go": demoUse + "\n" + decl + "\n"})
+		r.commit()
+		if got := modes(r.plan(nil)); got != "use=select:TestSkip" {
+			t.Errorf("%s: %s", decl, got)
+		}
 	}
 }

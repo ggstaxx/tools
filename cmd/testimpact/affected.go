@@ -46,21 +46,30 @@ func runAffectedCmd(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	report := localAffected(ctx, idx, *file, fs.Args(), *filter)
+	return report.write(os.Stdout, *asJSON)
+}
+
+func localAffected(ctx context.Context, idx *Index, file string, queries []string, filter string) affectedReport {
 	var graph *depGraph
 	var warning string
 	root, mod, rel, err := resolveModuleLayout(ctx)
 	head, gitErr := gitOutput(ctx, root, "rev-parse", "HEAD")
-	if err != nil || gitErr != nil || head != idx.BaseCommit || rel != idx.ModuleRel || requireCleanCheckout(ctx, root, *file) != nil {
+	if err != nil || gitErr != nil || head != idx.BaseCommit || rel != idx.ModuleRel || requireCleanCheckout(ctx, root, file) != nil {
 		warning = "HEAD or worktree differs from the indexed checkout or could not be verified"
+	} else if ident, err := indexfmt.CurrentBuildIdentity(ctx, mod, idx.BuildIdentity.BuildTags); err != nil {
+		warning = fmt.Sprintf("reverse dependency graph omitted: cannot verify local build identity: %v", err)
+	} else if ident != idx.BuildIdentity {
+		warning = "reverse dependency graph omitted: build identity mismatch between local checkout and index"
 	} else {
 		graph, err = loadDepGraph(ctx, root, mod, idx.BuildIdentity.BuildTags, nil)
 		if err != nil {
 			warning = "reverse dependency graph unavailable"
 		}
 	}
-	report := queryAffected(idx, graph, fs.Args(), *filter)
+	report := queryAffected(idx, graph, queries, filter)
 	report.Warning = warning
-	return report.write(os.Stdout, *asJSON)
+	return report
 }
 
 func queryAffected(idx *Index, g *depGraph, queries []string, filter string) affectedReport {

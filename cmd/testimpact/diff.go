@@ -436,6 +436,7 @@ func hasSinglePointerParam(params *ast.FieldList, typeName string) bool {
 }
 
 type declAnchor struct {
+	specs []ast.Spec
 	pos   token.Pos
 	end   token.Pos
 	label string
@@ -445,16 +446,20 @@ func buildDeclAnchors(file *ast.File) []declAnchor {
 	anchors := make([]declAnchor, 0, len(file.Decls))
 	for _, decl := range file.Decls {
 		var label string
+		var specs []ast.Spec
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			sigDecl := &ast.FuncDecl{Recv: d.Recv, Name: d.Name, Type: d.Type}
 			label = "func:" + canonicalNode(sigDecl)
 		case *ast.GenDecl:
 			label = "decl:" + canonicalNode(d)
+			if d.Lparen.IsValid() {
+				specs = d.Specs
+			}
 		default:
 			label = "other"
 		}
-		anchors = append(anchors, declAnchor{pos: decl.Pos(), end: decl.End(), label: label})
+		anchors = append(anchors, declAnchor{specs: specs, pos: decl.Pos(), end: decl.End(), label: label})
 	}
 	return anchors
 }
@@ -462,6 +467,15 @@ func buildDeclAnchors(file *ast.File) []declAnchor {
 func anchorForPos(anchors []declAnchor, pos token.Pos) string {
 	for _, a := range anchors {
 		if pos >= a.pos && pos <= a.end {
+			// A directive between grouped specs applies to the next spec.
+			for i, spec := range a.specs {
+				if pos < spec.Pos() {
+					return fmt.Sprintf("before-spec:%d:%s", i, a.label)
+				}
+				if pos <= spec.End() {
+					return fmt.Sprintf("in-spec:%d:%s", i, a.label)
+				}
+			}
 			return "in:" + a.label
 		}
 		if pos < a.pos {
