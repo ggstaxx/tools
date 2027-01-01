@@ -319,16 +319,25 @@ func TestHelperMutantGate(t *testing.T) {
 		{"qualified", "TestX", direct + "; func Bridge()int{return makeVal()}", "p.Bridge()", "return 2", false},
 		{"dot", "TestX", direct + "; func Bridge()int{return makeVal()}", "Bridge()", "return 2", false},
 		{"added", "TestUseHelper", direct, "makeVal()", "return 2", false},
-		{"write", "TestGlobal", direct + "; var sharedFlag int", "makeVal()", "sharedFlag=1;return 2", true},
-		{"forward", "TestGlobal", direct + "; var sharedFlag int; func setFlag(){sharedFlag=1}", "makeVal()", "setFlag();return 2", true},
-		{"clear", "TestGlobal", direct + "; var globalMap=map[int]int{1:1}", "makeVal()", "clear(globalMap);return 2", true},
+		{"write", "TestGlobal", direct + "; var sharedFlag int", "makeVal()", "sharedFlag=1;return 1", true},
+		{"forward", "TestGlobal", direct + "; var sharedFlag int; func setFlag(){sharedFlag=1}", "makeVal()", "setFlag();return 1", true},
+		{"clear", "TestGlobal", direct + "; var globalMap=map[int]int{1:1}", "makeVal()", "clear(globalMap);return 1", true},
+		{"typeOrder", "TestHit", `type X struct{}
+type Y struct{}
+func(Y) M()byte{return 0}
+func(X) M()byte{return 3}
+var counter byte
+func next()byte{counter++; return counter}
+var A [len([1]func()byte{Y{}.M})]byte = [1]byte{next()}
+var B = next()
+var unrelated = X{}.M()`, "(Y{}).M()", "return B-B", true},
 		{"promoted", "TestOrder", "type Inner struct{}; type Outer struct{Inner}; func(Outer) N(){}; func(Inner) M()int{return 1}; var i interface{M()int;N()}=Outer{}; var result=i.M()", "result", "return 2", true},
 		{"generic", "TestOrder", "type Inner struct{}; func(Inner) M()int{return 1}; func call[T interface{M()int}](v T)int{return v.M()}; var result=call(Inner{})", "result", "return 2", true},
 		{"methodValue", "TestOrder", "type Inner struct{};func(Inner) M()int{return 1}; var f=Inner{}.M; var result=f()", "result", "return 2", true},
 		{"concrete", "TestClose", "type X struct{}; type Y struct{};func(Y) Close()int{return 1};func(X) Close()int{return 3};var x X;var result=x.Close()", "(Y{}).Close()", "return 2", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			typed := tc.test == "TestOrder" || tc.test == "TestClose"
+			typed := tc.name == "typeOrder" || tc.test == "TestOrder" || tc.test == "TestClose"
 			file := "p/export_test.go"
 			if typed {
 				file = "p/method.go"
@@ -352,15 +361,24 @@ func TestHelperMutantGate(t *testing.T) {
 				body = "t.Run(\"sub\",func(t *testing.T){" + body + "})"
 			}
 			other := "_=Count()"
+			sibling, failure := "TestOther", tc.test
+			original := "return 1"
 			switch tc.name {
 			case "write", "forward":
-				other += ";_=sharedFlag"
+				other += ";if sharedFlag!=0{t.Fail()}"
+				failure = sibling
 			case "clear":
-				other += ";_=globalMap[1]"
+				other += ";if globalMap[1]!=1{t.Fail()}"
+				failure = sibling
+			case "typeOrder":
+				original = "return 0"
+				body = "if Count()!=1 || (Y{}).M()!=0{t.Fail()}"
+				other += ";if A[0]!=1{t.Fail()}"
+				sibling, failure = "TestOrder", "TestOrder"
 			}
 			files := map[string]string{"go.mod": "module ex.test/m\n\ngo 1.25\n", "p/p.go": "package p\nfunc Count()int{return 1}", file: prefix + tc.decl,
 				"p/a_test.go": testPrefix + "func " + tc.test + "(t *testing.T){" + body + "}",
-				"p/z_test.go": "package p\nimport \"testing\"\nfunc TestOther(t *testing.T){" + other + "}"}
+				"p/z_test.go": "package p\nimport \"testing\"\nfunc " + sibling + "(t *testing.T){" + other + "}"}
 			r := newDemoRepo(t, files)
 			if out, err := exec.Command("go", "test", "-count=1", "./...").CombinedOutput(); err != nil {
 				t.Fatalf("%v %s", err, out)
@@ -373,7 +391,7 @@ func TestHelperMutantGate(t *testing.T) {
 			if readGraphIndex(t, prev.outPath).ReuseGen["ex.test/m/p"] != 1 {
 				t.Fatal("expected actual reuse")
 			}
-			edit := map[string]string{file: strings.Replace(files[file], "return 1", tc.mutation, 1)}
+			edit := map[string]string{file: strings.Replace(files[file], original, tc.mutation, 1)}
 			tests := []string{tc.test}
 			if tc.name == "added" {
 				edit["p/a_test.go"] = files["p/a_test.go"] + "\nfunc TestNew(t *testing.T){_=makeVal()}"
@@ -382,14 +400,14 @@ func TestHelperMutantGate(t *testing.T) {
 			slices.Sort(tests)
 			ran := slices.Clone(tests)
 			if tc.all {
-				ran = append(ran, "TestOther")
+				ran = append(ran, sibling)
 			}
 			if tc.name == "sub" {
 				ran = append(ran, "TestSub/sub")
 			}
 			r.write(edit)
 			r.commit()
-			m := mutant{tc.name, "p", tc.test, edit}
+			m := mutant{tc.name, "p", failure, edit}
 			m.checkFull(t)
 			for _, index := range []string{r.index, prev.outPath} {
 				o := graphPlanOptions(r)

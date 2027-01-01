@@ -24,6 +24,8 @@ func TestInitMethodOrigin(t *testing.T) {
 		disjoint bool
 	}{
 		{"var result=Outer{}.M()", true},
+		{"var result=Outer{}.M(); var a [len([1]func()int{Y{}.M})]byte", false},
+		{"var result=Outer{}.M(); var a [len(\"x\")]byte", false},
 		{"var result=Outer{}.M(); var err=error(nil)", true},
 		{"var result=Inner[int].M(Inner[int]{})", true},
 		{"var result=Outer{}.M", false},

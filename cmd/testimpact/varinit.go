@@ -121,7 +121,16 @@ func differentInitReceiver(cl *typeload.Closure, syntax packageSyntax, key strin
 			for _, d := range f.Decls {
 				if gen, ok := d.(*ast.GenDecl); ok && gen.Tok == token.VAR {
 					for _, spec := range gen.Specs {
-						for _, rhs := range spec.(*ast.ValueSpec).Values {
+						v := spec.(*ast.ValueSpec)
+						// Even unevaluated array bounds can introduce init-order
+						// dependencies. Only simple type names are trivial.
+						if v.Type != nil {
+							if _, ok := v.Type.(*ast.Ident); !ok {
+								return false
+							}
+							roots = append(roots, v.Type)
+						}
+						for _, rhs := range v.Values {
 							roots = append(roots, rhs)
 						}
 					}

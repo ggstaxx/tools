@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"go/ast"
 	"go/doc"
 	"go/token"
@@ -9,6 +10,42 @@ import (
 	"slices"
 	"strings"
 )
+
+// The test binary can call an unexported helper without a Go reference
+// in this package. Require inspectable sources for every non-std dependency.
+func (v *treeView) helperSourcesSafe(pkg string) bool {
+	meta := v.nodes[pkg]
+	if meta == nil || v.deps == nil || v.native[meta.RelDir] {
+		return false
+	}
+	seen := map[string]bool{meta.RelDir: true}
+	for _, id := range v.deps.linkedPackages(pkg) {
+		d, ok := v.deps.raw[id]
+		if !ok {
+			return false
+		}
+		if id == pkg+".test" || d.standard {
+			continue
+		}
+		if d.dir == "" {
+			return false
+		}
+		if seen[d.dir] {
+			continue
+		}
+		seen[d.dir] = true
+		files, err := v.repoFiles(d.dir)
+		if err != nil || len(files) == 0 {
+			return false
+		}
+		for _, src := range files {
+			if bytes.Contains(src, []byte("//go:linkname")) {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // As with coverage selection, tests must be deterministic and independent.
 // We reject visible shared state, but cannot detect undeclared side effects
@@ -22,14 +59,15 @@ type helperNode struct {
 	callers, callees                   []helperID
 	escaped, varInitRef, mutatesGlobal bool
 	boundary, runnable                 bool
+	method, opaqueCall                 bool
 }
 
 type helperGraph struct {
-	nodes   map[helperID]*helperNode
-	byName  map[string][]helperID
-	files   [2]map[string]*ast.File
-	globals map[string]bool
-	invalid bool
+	nodes                   map[helperID]*helperNode
+	byName                  map[string][]helperID
+	files                   [2]map[string]*ast.File
+	globals                 map[string]bool
+	invalid, mutatingMethod bool
 }
 
 func helperKey(f *ast.File, name string) helperID {
@@ -71,6 +109,12 @@ func newHelperGraph(base, head map[string]*ast.File) *helperGraph {
 						g.nodes[k] = n
 						g.byName[name] = append(g.byName[name], k)
 					}
+					if x.Body == nil {
+						g.invalid = true
+					}
+					if x.Recv != nil {
+						n.method = true
+					}
 					if x.Recv != nil || name == "TestMain" || name == "init" || x.Body == nil || !strings.HasSuffix(file, "_test.go") {
 						n.boundary = true
 					}
@@ -97,6 +141,15 @@ func newHelperGraph(base, head map[string]*ast.File) *helperGraph {
 			g.scan(file, f)
 		}
 	}
+	// An opaque call can dispatch to a local method implicitly (e.g.
+	// fmt.Sprint). Include methods that mutate through local callees.
+	var queue []helperID
+	for k, n := range g.nodes {
+		if n.method {
+			queue = append(queue, k)
+		}
+	}
+	g.mutatingMethod = g.unsafeCalls(queue)
 	return g
 }
 
@@ -117,9 +170,9 @@ func calleeIdent(expr ast.Expr) *ast.Ident {
 }
 
 // Do not treat an arbitrary object's Run method as a synchronous callback.
-func inlineTestCallback(sel *ast.SelectorExpr, argc int, stack []ast.Node) bool {
+func inlineTestCallback(testing string, sel *ast.SelectorExpr, argc int, stack []ast.Node) bool {
 	id, ok := ast.Unparen(sel.X).(*ast.Ident)
-	if !ok {
+	if !ok || id.Obj == nil || testing == "" {
 		return false
 	}
 	for _, parent := range slices.Backward(stack) {
@@ -134,15 +187,28 @@ func inlineTestCallback(sel *ast.SelectorExpr, argc int, stack []ast.Node) bool 
 		}
 		for _, param := range sig.Params.List {
 			for _, p := range param.Names {
-				if p.Name != id.Name {
+				// Require the actual parameter binding, including inside
+				// nested blocks, ranges and function literals.
+				if p.Obj != id.Obj || len(param.Names) != 1 {
 					continue
 				}
-				field := &ast.FieldList{List: []*ast.Field{param}}
+				star, ok := param.Type.(*ast.StarExpr)
+				if !ok {
+					return false
+				}
+				typ, ok := star.X.(*ast.SelectorExpr)
+				if !ok {
+					return false
+				}
+				qualifier, ok := typ.X.(*ast.Ident)
+				if !ok || qualifier.Name != testing || qualifier.Obj != nil {
+					return false
+				}
 				switch sel.Sel.Name {
 				case "Run":
-					return argc == 2 && (hasSinglePointerParam(field, "T") || hasSinglePointerParam(field, "B"))
+					return argc == 2 && (typ.Sel.Name == "T" || typ.Sel.Name == "B")
 				case "Fuzz":
-					return argc == 1 && hasSinglePointerParam(field, "F")
+					return argc == 1 && typ.Sel.Name == "F"
 				}
 				return false
 			}
@@ -153,7 +219,16 @@ func inlineTestCallback(sel *ast.SelectorExpr, argc int, stack []ast.Node) bool 
 
 func (g *helperGraph) scan(file string, f *ast.File) {
 	flags := map[string]bool{}
+	testing := ""
+	dot := false
 	for _, imp := range fileImports(f) {
+		dot = dot || imp.name == "."
+		if imp.path == "testing" {
+			testing = imp.name
+			if testing == "" {
+				testing = "testing"
+			}
+		}
 		if imp.path == "flag" {
 			name := imp.name
 			if name == "" {
@@ -174,15 +249,24 @@ func (g *helperGraph) scan(file string, f *ast.File) {
 		direct := map[*ast.Ident]bool{}
 		inline := map[*ast.FuncLit]bool{}
 		ast.PreorderStack(decl, nil, func(n ast.Node, stack []ast.Node) bool {
+			if node != nil && !node.mutatesGlobal && importedMutation(n, dot) {
+				node.mutatesGlobal = true
+			}
 			switch x := n.(type) {
 			case *ast.CallExpr:
 				id := calleeIdent(x.Fun)
 				direct[id] = true
+				if node != nil {
+					fn, named := ast.Unparen(x.Fun).(*ast.Ident)
+					if !named || dot || len(g.byName[fn.Name]) == 0 || (fn.Obj != nil && fn.Obj.Kind != ast.Fun) {
+						node.opaqueCall = true
+					}
+				}
 				if lit, ok := ast.Unparen(x.Fun).(*ast.FuncLit); ok {
 					inline[lit] = true
 				}
 				if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
-					if inlineTestCallback(sel, len(x.Args), stack) {
+					if inlineTestCallback(testing, sel, len(x.Args), stack) {
 						if lit, ok := ast.Unparen(x.Args[len(x.Args)-1]).(*ast.FuncLit); ok {
 							inline[lit] = true
 						}
@@ -194,7 +278,7 @@ func (g *helperGraph) scan(file string, f *ast.File) {
 				}
 				// Any use includes writes, aliases, addresses, builtin mutations and
 				// arguments to opaque code. Shadowing only makes this more conservative.
-				if node != nil && (g.globals[x.Name] || flags[x.Name] || flags["."] || x.Name == "Setenv" || x.Name == "Unsetenv" || x.Name == "Chdir") {
+				if node != nil && (g.globals[x.Name] || flags[x.Name] || flags["."] || x.Name == "Setenv" || x.Name == "Unsetenv" || x.Name == "Chdir" || x.Name == "Clearenv") {
 					node.mutatesGlobal = true
 				}
 				for _, k := range g.byName[x.Name] {
@@ -230,6 +314,51 @@ func (g *helperGraph) scan(file string, f *ast.File) {
 			return true
 		})
 	}
+}
+
+func importedMutation(n ast.Node, dot bool) bool {
+	switch x := n.(type) {
+	case *ast.AssignStmt:
+		for _, lhs := range x.Lhs {
+			if importedWrite(lhs, dot) {
+				return true
+			}
+		}
+	case *ast.RangeStmt:
+		return x.Tok == token.ASSIGN && (importedWrite(x.Key, dot) || x.Value != nil && importedWrite(x.Value, dot))
+	case *ast.IncDecStmt:
+		return importedWrite(x.X, dot)
+	case *ast.UnaryExpr:
+		return x.Op == token.AND && importedWrite(x.X, dot)
+	case *ast.SendStmt:
+		return importedWrite(x.Chan, dot)
+	case *ast.CallExpr:
+		if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok && len(x.Args) > 0 {
+			switch id.Name {
+			case "clear", "delete", "copy", "append", "close":
+				return importedWrite(x.Args[0], dot)
+			}
+		}
+	}
+	return false
+}
+
+// An exported selector in a mutation target may name an imported
+// variable, even if the package name differs from the import path.
+func importedWrite(expr ast.Expr, dot bool) bool {
+	for n := range ast.Preorder(expr) {
+		switch x := n.(type) {
+		case *ast.SelectorExpr:
+			if x.Sel.IsExported() {
+				return true
+			}
+		case *ast.Ident:
+			if dot && x.IsExported() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (g *helperGraph) root(file, name string, base, head *pkgGraphNode) (helperID, bool) {
@@ -305,6 +434,13 @@ func (g *helperGraph) callers(e goFileEdit, base, head *pkgGraphNode) ([]string,
 		queue = append(queue, n.callers...)
 		forward = append(forward, k)
 	}
+	if g.unsafeCalls(forward) {
+		return nil, false
+	}
+	return slices.Sorted(maps.Keys(tests)), true
+}
+
+func (g *helperGraph) unsafeCalls(forward []helperID) bool {
 	// Keep the walks separate: other callers of a common pure callee are
 	// unaffected. Production callees can still mutate package state.
 	seen := map[helperID]bool{}
@@ -316,10 +452,10 @@ func (g *helperGraph) callers(e goFileEdit, base, head *pkgGraphNode) ([]string,
 		}
 		seen[k] = true
 		n := g.nodes[k]
-		if n.mutatesGlobal {
-			return nil, false
+		if n.mutatesGlobal || g.mutatingMethod && n.opaqueCall {
+			return true
 		}
 		forward = append(forward, n.callees...)
 	}
-	return slices.Sorted(maps.Keys(tests)), true
+	return false
 }

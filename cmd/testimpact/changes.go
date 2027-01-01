@@ -39,6 +39,7 @@ func countList(ctx context.Context) {
 // treeView is a revision backed by either a checkout or prefetched blobs.
 type treeView struct {
 	typed    varInitCache
+	native   map[string]bool // repository-relative directories with native files
 	counts   *comparisonCounts
 	modRel   string
 	checkout func(context.Context) (string, error)
@@ -115,6 +116,9 @@ func (v *treeView) inspectTree(ctx context.Context, modPath string, cfg *config.
 		if fields[1] != "blob" || fields[0] == "120000" || path.Base(name) == ".gitattributes" {
 			ambiguous = true
 			continue
+		}
+		if dirs[path.Dir(name)] {
+			v.noteNative(path.Dir(name), name)
 		}
 		if dirs[path.Dir(name)] && strings.HasSuffix(name, ".go") {
 			names = append(names, name)
@@ -195,21 +199,44 @@ func (v *treeView) inspectTree(ctx context.Context, modPath string, cfg *config.
 }
 
 func (v *treeView) packageFiles(dir string) (map[string][]byte, error) {
+	return v.repoFiles(path.Join(".", v.modRel, dir))
+}
+
+func (v *treeView) noteNative(dir, name string) {
+	ext := strings.ToLower(path.Ext(name))
+	switch ext {
+	case ".s", ".c", ".cc", ".cxx", ".cpp", ".syso", ".m", ".f", ".for", ".f90":
+	default:
+		if !strings.HasPrefix(ext, ".swig") {
+			return
+		}
+	}
+	if v.native == nil {
+		v.native = map[string]bool{}
+	}
+	v.native[dir] = true
+}
+
+func (v *treeView) repoFiles(dir string) (map[string][]byte, error) {
 	if v.root == noCheckout {
-		files, ok := v.sources[path.Join(".", v.modRel, dir)]
+		files, ok := v.sources[dir]
 		if !ok {
 			return nil, fmt.Errorf("unread git directory %q", dir)
 		}
 		return files, nil
 	}
-	abs := filepath.Join(v.modDir, filepath.FromSlash(dir))
+	abs := filepath.Join(v.root, filepath.FromSlash(dir))
 	entries, err := os.ReadDir(abs)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read directory %q: %w", dir, unwrapPath(err))
 	}
 	files := map[string][]byte{}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+		if e.IsDir() {
+			continue
+		}
+		v.noteNative(dir, e.Name())
+		if !strings.HasSuffix(e.Name(), ".go") {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(abs, e.Name()))
@@ -369,15 +396,30 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 			return checkout(ctx, o.baseRev, "testimpact-base-")
 		}
 		if o.baseGraph != nil && !o.noBaseGraph {
+			pg, dg := hydrateGraph(o.baseGraph, o.modPath, o.modRel)
 			dirs := map[string]bool{}
+			testDirs := map[string]bool{}
 			for _, ch := range c.changes {
 				if strings.HasSuffix(ch.Path, ".go") {
 					dirs[path.Dir(ch.Path)] = true
+					if strings.HasSuffix(ch.Path, "_test.go") {
+						testDirs[path.Dir(ch.Path)] = true
+					}
+				}
+			}
+			// Batch linked sources with the changed files so helper analysis
+			// can check incoming linknames without materializing BASE.
+			for pkg, n := range pg.nodes {
+				if testDirs[n.RelDir] {
+					for _, id := range dg.linkedPackages(pkg) {
+						if d := dg.raw[id]; !d.standard && d.dir != "" && id != pkg+".test" {
+							dirs[d.dir] = true
+						}
+					}
 				}
 			}
 			if e := c.base.inspectTree(ctx, o.modPath, o.cfg, dirs); e == nil && slices.Equal(c.base.binaries, o.baseGraph.Binaries) {
-				var pg *pkgGraph
-				pg, c.base.deps = hydrateGraph(o.baseGraph, o.modPath, o.modRel)
+				c.base.deps = dg
 				c.base.nodes = pg.nodes
 				c.graph.union(pg)
 				return c, nil
@@ -798,7 +840,8 @@ func readPackage(v *treeView, dir string) (packageSyntax, error) {
 		return p, err
 	}
 	for _, filename := range slices.Sorted(maps.Keys(sources)) {
-		file, err := parser.ParseFile(token.NewFileSet(), path.Join(dir, filename), sources[filename], parser.ParseComments|parser.SkipObjectResolution)
+		// Preserve file-local bindings for testing callback receivers.
+		file, err := parser.ParseFile(token.NewFileSet(), path.Join(dir, filename), sources[filename], parser.ParseComments)
 		if err != nil {
 			return p, err
 		}
@@ -950,6 +993,9 @@ func (c *comparison) analyzeEdits(ctx context.Context, cs *changeSet) error {
 			if len(r.ChangedHelpers) > 0 {
 				if helpers == nil {
 					helpers = newHelperGraph(base.files, head.files)
+					if !c.base.helperSourcesSafe(pkg) || !c.head.helperSourcesSafe(pkg) {
+						helpers.invalid = true
+					}
 				}
 				tests, ok := helpers.callers(e, c.base.nodes[pkg], c.head.nodes[pkg])
 				if !ok || c.cfg.IsNoSplitPackage(pkg, c.modPath) {
