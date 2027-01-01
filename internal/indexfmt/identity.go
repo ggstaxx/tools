@@ -11,7 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
+
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 // BuildIdentity remains comparable. Raw command-line and compiler flags are
@@ -75,18 +78,22 @@ func unsafeGoFlag(flags string) string {
 	return ""
 }
 
-func CurrentBuildIdentity(ctx context.Context, dir, buildTags string) (BuildIdentity, error) {
+func CurrentBuildIdentity(ctx context.Context, dir, buildTags string, env []string) (BuildIdentity, error) {
 	cmd := exec.CommandContext(ctx, "go", "env", "-json")
 	cmd.Dir = dir
+	if env == nil {
+		env = workspace.SingleModeEnv()
+	}
+	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		return BuildIdentity{}, fmt.Errorf("go env -json: %w", err)
 	}
-	var env map[string]string
-	if err := json.Unmarshal(out, &env); err != nil {
+	var values map[string]string
+	if err := json.Unmarshal(out, &values); err != nil {
 		return BuildIdentity{}, fmt.Errorf("decode go env: %w", err)
 	}
-	return identityFromEnv(env, buildTags)
+	return identityFromEnv(values, buildTags)
 }
 
 func identityFromEnv(env map[string]string, tags string) (BuildIdentity, error) {
@@ -162,6 +169,9 @@ func GoOutputTo(cmd *exec.Cmd, stderr io.Writer) ([]byte, error) {
 	out, err := cmd.Output()
 	if diagnostics.Len() > 0 {
 		fmt.Fprint(stderr, RedactGoFlags(diagnostics.String()))
+	}
+	if err != nil && slices.Contains(cmd.Env, "GOWORK=off") {
+		err = workspace.Hint(cmd.Dir, err)
 	}
 	return out, err
 }

@@ -112,8 +112,8 @@ func TestReadWritePlan(t *testing.T) {
 	for name, body := range map[string]string{
 		"bad_json":    `{`,
 		"bad_version": `{"schema_version":2,"mode":"full"}`,
-		"bad_mode":    `{"schema_version":5,"mode":"bogus"}`,
-		"empty_pkgs":  `{"schema_version":5,"mode":"impact","packages":{}}`,
+		"bad_mode":    `{"schema_version":5,"scope":"single","symbol_key_version":2,"mode":"bogus"}`,
+		"empty_pkgs":  `{"schema_version":5,"scope":"single","symbol_key_version":2,"mode":"impact","packages":{}}`,
 	} {
 		if _, err := ReadPlan(write(name+".json", body)); err == nil {
 			t.Fatalf("ReadPlan(%s) unexpectedly succeeded", name)
@@ -193,7 +193,7 @@ func TestV4PlanStructure(t *testing.T) {
 		`{"mode":"build_only","tests":["A"]}`, `{"mode":"select"}`, `{"mode":"run"}`,
 		`{"mode":"select","tests":["A"],"spot_tests":["A"]}`,
 	} {
-		if err := os.WriteFile(path, []byte(`{"schema_version":5,"mode":"spot","packages":{"p":`+body+`}}`), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(`{"schema_version":5,"scope":"single","symbol_key_version":2,"mode":"spot","packages":{"p":`+body+`}}`), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := ReadPlan(path); err == nil {
@@ -217,7 +217,7 @@ func TestV4PlanStructure(t *testing.T) {
 	if _, err := ReadPlan(path); err == nil {
 		t.Fatal("accepted impact with spot tests")
 	}
-	if err := os.WriteFile(path, []byte(`{"schema_version":5,"mode":"full"} {}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"schema_version":5,"scope":"single","symbol_key_version":2,"mode":"full"} {}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ReadPlan(path); err == nil {
@@ -263,9 +263,9 @@ func TestJUnitContradictionOverridesStatus(t *testing.T) {
 }
 
 func FuzzReadPlan(f *testing.F) {
-	f.Add([]byte(`{"schema_version":5,"mode":"full"}`))
-	f.Add([]byte(`{"schema_version":5,"mode":"spot","packages":{"p":{"mode":"select","tests":["TestA"],"spot_tests":["TestB"]}}}`))
-	f.Add([]byte(`{"schema_version":5,"mode":"impact","packages":{}}`))
+	f.Add([]byte(`{"schema_version":5,"scope":"single","symbol_key_version":2,"mode":"full"}`))
+	f.Add([]byte(`{"schema_version":5,"scope":"single","symbol_key_version":2,"mode":"spot","packages":{"p":{"mode":"select","tests":["TestA"],"spot_tests":["TestB"]}}}`))
+	f.Add([]byte(`{"schema_version":5,"scope":"single","symbol_key_version":2,"mode":"impact","packages":{}}`))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > 64<<10 {
 			return

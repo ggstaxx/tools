@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 
 	"github.com/ggstaxx/tools/internal/capability"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
+
+type WorkspaceModule = workspace.Module
 
 const (
 	SchemaVersion                 = 5
@@ -34,6 +37,10 @@ type Cohort struct {
 
 // Index stores the cohort-level dynamic coverage inverted index.
 type Index struct {
+	WorkspaceVersion int               `json:"workspace_version"`
+	WorkFileRel      string            `json:"work_file_rel,omitempty"`
+	WorkspaceModules []WorkspaceModule `json:"workspace_modules,omitempty"`
+
 	Scope                  string              `json:"scope,omitempty"`
 	BaseGraph              *GraphSnapshot      `json:"base_graph,omitempty"`
 	GraphSnapshotVersion   int                 `json:"graph_snapshot_version,omitempty"`
@@ -131,9 +138,6 @@ func decodeIndex(r io.Reader, limit int64) (*Index, error) {
 	var idx Index
 	if err := json.Unmarshal(data, &idx); err != nil {
 		return nil, fmt.Errorf("decode index: %w", err)
-	}
-	if idx.Scope == "" {
-		idx.Scope = "single"
 	}
 	if err := ValidateIndex(&idx, ValidateOptions{}); err != nil {
 		return nil, err

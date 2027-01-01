@@ -192,7 +192,7 @@ func TestMergeIndexes(t *testing.T) {
 
 	ident := BuildIdentity{GoVersion: "go1.27.5", GOOS: "linux", GOARCH: "amd64", CGOEnabled: "0", GoWorkDigest: "off"}
 	s1 := &Index{
-		SchemaVersion:          indexfmt.SchemaVersion,
+		Scope: "single", SchemaVersion: indexfmt.SchemaVersion,
 		ModulePath:             "mod",
 		SymbolKeyVersion:       indexfmt.CurrentSymbolKeyVersion,
 		AnalysisVersion:        indexfmt.CurrentAnalysisVersion,
@@ -210,7 +210,7 @@ func TestMergeIndexes(t *testing.T) {
 		UnindexedPackages:      []string{"mod/e2e"},
 	}
 	s2 := &Index{
-		SchemaVersion:          indexfmt.SchemaVersion,
+		Scope: "single", SchemaVersion: indexfmt.SchemaVersion,
 		ModulePath:             "mod",
 		SymbolKeyVersion:       indexfmt.CurrentSymbolKeyVersion,
 		AnalysisVersion:        indexfmt.CurrentAnalysisVersion,

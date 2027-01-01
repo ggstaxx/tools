@@ -25,12 +25,15 @@ import (
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 	"github.com/ggstaxx/tools/internal/verdict"
+	"github.com/ggstaxx/tools/internal/workspace"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 // Options describes one invocation. PlanPath is used only for diagnostics.
 // Set HasPlan even if loading the plan failed.
 type Options struct {
+	Workspace      *bool
+	work           *workspace.Workspace
 	Stdout, Stderr io.Writer
 	// Env is the child environment. Nil preserves inherited command defaults.
 	Env         []string
@@ -106,6 +109,14 @@ type RunResult struct {
 func (o Options) command(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = o.Env
+	if name == "go" {
+		if o.work != nil {
+			cmd.Dir = o.work.Root
+		}
+		o.work.Configure(cmd)
+	} else if name != "git" {
+		cmd.Env = o.work.Env(o.Env)
+	}
 	return cmd
 }
 
@@ -154,7 +165,7 @@ func (o Options) buildIdentity(ctx context.Context, root string) (indexfmt.Build
 			delete(env, "GOGCCFLAGS")
 			return env, nil
 		}
-		inherited, err := read(Options{})
+		inherited, err := read(Options{work: o.work})
 		if err != nil {
 			return indexfmt.BuildIdentity{}, err
 		}
@@ -163,7 +174,7 @@ func (o Options) buildIdentity(ctx context.Context, root string) (indexfmt.Build
 			return indexfmt.BuildIdentity{}, errors.New("injected Go environment differs from build identity")
 		}
 	}
-	return indexfmt.CurrentBuildIdentity(ctx, root, o.Tags)
+	return indexfmt.CurrentBuildIdentity(ctx, root, o.Tags, o.work.Env(o.Env))
 }
 
 func (o *Options) normalize() {
@@ -222,13 +233,27 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
+	o.work, err = cfg.OpenWorkspace(ctx, repoRoot, o.Workspace)
+	if err != nil {
+		return RunResult{}, err
+	}
+	defer o.work.Close()
+	ctx = workspace.With(ctx, o.work)
+	if o.work != nil {
+		modRoot = o.work.Root
+		v := o.Verdicts
+		enabled, _ := cfg.VerdictCache()
+		if enabled || v.Enabled || v.Explicit || v.Disable || v.Dir != "" || v.In != "" || v.Out != "" || v.Check == "trust" || v.Check == "spot" {
+			fmt.Fprintln(o.Stderr, "testfast: verdict cache and traces disabled in workspace mode")
+		}
+	}
 	// Probes must neither import nor publish portable verdicts.
 	var vr *verdictRun
 	depthLimited := o.MaxDepth > 0 || o.MaxDepthSet && o.MaxDepth == 0
 	if depthLimited && o.Plan != nil && o.Plan.Mode == "shadow" {
 		return RunResult{}, errors.New("-depth cannot be combined with -mode shadow")
 	}
-	if !o.Subtests && !depthLimited {
+	if o.work == nil && !o.Subtests && !depthLimited {
 		o.Verdicts.Disable = o.Verdicts.Disable || o.verdictCacheDisabled()
 		if o.Verdicts.Check == "" {
 			o.Verdicts.Check = "shadow"
@@ -290,6 +315,9 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	if o.HasPlan {
 		if o.PlanLoadErr == nil {
 			o.PlanLoadErr = planfmt.ValidatePlan(plan)
+			if o.PlanLoadErr == nil && !o.work.Matches(plan.Scope, plan.WorkFileRel, plan.WorkspaceModules) {
+				o.PlanLoadErr = errors.New("workspace scope mismatch")
+			}
 		}
 		if o.PlanLoadErr != nil {
 			fallback = o.PlanLoadErr.Error()
@@ -326,10 +354,11 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	}
 	// Verify the requested count before normalization clamps it to one.
 	o.normalize()
-	manifest := planfmt.RunManifest{PlanMode: "full", Count: o.Count, Filtered: o.Run != "" || o.Failed, DiscoveredInventory: make(map[string][]string)}
+	manifest := planfmt.RunManifest{SchemaVersion: planfmt.SchemaVersion, PlanMode: "full", Count: o.Count, Filtered: o.Run != "" || o.Failed, DiscoveredInventory: make(map[string][]string)}
 	if plan != nil {
 		manifest.PlanMode, manifest.PlanDigest = plan.Mode, plan.PlanDigest
 	}
+	manifest.Bind(o.work)
 	if o.identity.GOOS != "" {
 		manifest.BuildIdentityDigest = o.identity.Digest()
 	}
@@ -791,7 +820,10 @@ func (o Options) planMismatch(ctx context.Context, repoRoot, modRoot, modPath st
 	if _, reason := o.checkoutIdentity(ctx, repoRoot, plan); reason != "" {
 		return reason
 	}
-	if modPath == "" || plan.ModulePath != modPath {
+	if !o.work.Matches(plan.Scope, plan.WorkFileRel, plan.WorkspaceModules) {
+		return "workspace scope mismatch"
+	}
+	if o.work == nil && modPath == "" || plan.ModulePath != modPath {
 		return "missing or mismatched module path"
 	}
 	if plan.ConfigDigest != cfg.PlanDigest(modPath) {
@@ -823,10 +855,16 @@ func (o Options) checkPlanInputs(ctx context.Context, root, modRoot, modPath str
 	if err != nil {
 		return err
 	}
-	packages := []string{"./..."}
+	packages := o.work.Patterns([]string{"./..."})
 	for _, bc := range cfg.BinaryConsumers() {
 		bin := config.ResolvePkgSpec(modPath, bc.Binary)
 		rel := strings.TrimPrefix(strings.TrimPrefix(bin, modPath), "/")
+		if o.work != nil {
+			rel = o.work.Dir(bin)
+			if rel == "" {
+				return fmt.Errorf("binary %q outside workspace", bin)
+			}
+		}
 		if _, err := os.Stat(filepath.Join(modRoot, filepath.FromSlash(rel))); !os.IsNotExist(err) {
 			packages = append(packages, bin)
 		}
@@ -929,9 +967,7 @@ func (o Options) discoverRoots(ctx context.Context) (repoRoot, modRoot string) {
 		repoRoot = strings.TrimSpace(string(out))
 	}
 	cmd := o.command(ctx, "go", "env", "GOMOD")
-	if o.Env == nil {
-		cmd.Env = append(os.Environ(), "GOWORK=off")
-	}
+
 	if out, err := cmd.Output(); err == nil {
 		if gomod := strings.TrimSpace(string(out)); gomod != "" && gomod != os.DevNull {
 			modRoot = filepath.Dir(gomod)
@@ -951,10 +987,11 @@ func (o Options) discoverRoots(ctx context.Context) (repoRoot, modRoot string) {
 }
 
 func (o Options) modulePath(ctx context.Context) string {
-	cmd := o.command(ctx, "go", "list", "-m")
-	if o.Env == nil {
-		cmd.Env = append(os.Environ(), "GOWORK=off")
+	if o.work != nil {
+		return ""
 	}
+	cmd := o.command(ctx, "go", "list", "-m")
+
 	out, err := cmd.Output()
 	if err != nil {
 		return ""

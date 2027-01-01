@@ -51,7 +51,11 @@ func failuresPath(custom, mod, root string) (string, error) {
 }
 
 func (p *pkg) variantKey(o Options) string {
-	return fmt.Sprintf("%s %s/%s goflags=%s race=%t short=%t tags=%s", p.ImportPath, o.identity.GOOS, o.identity.GOARCH, o.identity.GoFlagsDigest, o.Race, o.Short, o.Tags)
+	prefix := ""
+	if o.work != nil {
+		prefix = o.work.Key() + " "
+	}
+	return prefix + fmt.Sprintf("%s %s/%s goflags=%s race=%t short=%t tags=%s", p.ImportPath, o.identity.GOOS, o.identity.GOARCH, o.identity.GoFlagsDigest, o.Race, o.Short, o.Tags)
 }
 
 func loadFailures(path string, required bool) (FailureStore, error) {

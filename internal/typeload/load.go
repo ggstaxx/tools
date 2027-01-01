@@ -22,7 +22,8 @@ import (
 type Request struct {
 	ModuleDir, Root, ImportPath, Tags string
 	LinkedPackages                    []string
-	Env                               []string // nil inherits the go command's environment
+	Env                               []string // nil defaults to single-module mode
+	BuildFlags                        []string
 }
 
 // PackageMeta retains the exact go list ImportPath as ID. ImportPath is the
@@ -78,7 +79,13 @@ func Load(ctx context.Context, req Request) (*Closure, error) {
 	if req.Tags != "" {
 		args = append(args, "-tags", req.Tags)
 	}
+	args = append(args, req.BuildFlags...)
 	args = append(args, req.ImportPath)
+	// Production callers pass a pinned environment. Standalone users of
+	// this stdlib-only package also default to single-module isolation.
+	if req.Env == nil {
+		req.Env = append(os.Environ(), "GOWORK=off")
+	}
 	listCmd := exec.CommandContext(ctx, "go", args...)
 	listCmd.Dir = req.ModuleDir
 	listCmd.Env = req.Env

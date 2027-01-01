@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 // ValidateOptions optionally binds a shard or previous index to a collection policy.
@@ -18,16 +20,32 @@ func ValidateIndex(idx *Index, opts ValidateOptions) error {
 	if idx == nil {
 		return fmt.Errorf("missing index")
 	}
-	if idx.SchemaVersion != SchemaVersion || idx.SymbolKeyVersion != CurrentSymbolKeyVersion || idx.AnalysisVersion != CurrentAnalysisVersion || idx.CapabilityRulesVersion != CurrentCapabilityRulesVersion {
+	if idx.SchemaVersion != SchemaVersion || idx.AnalysisVersion != CurrentAnalysisVersion || idx.CapabilityRulesVersion != CurrentCapabilityRulesVersion {
 		return fmt.Errorf("unsupported index versions (schema=%d symbol=%d analysis=%d capability=%d)", idx.SchemaVersion, idx.SymbolKeyVersion, idx.AnalysisVersion, idx.CapabilityRulesVersion)
 	}
-	if idx.Scope != "" && idx.Scope != "single" {
-		return fmt.Errorf("unsupported index scope %q", idx.Scope)
+	if err := workspace.Validate(idx.Scope, idx.WorkFileRel, idx.WorkspaceModules, idx.WorkspaceVersion, idx.SymbolKeyVersion); err != nil {
+		return err
+	}
+	var w *workspace.Workspace
+	if idx.Scope == workspace.Multi {
+		w = &workspace.Workspace{Modules: idx.WorkspaceModules}
+		if idx.ModulePath != "" || idx.ModuleRel != "" || idx.CoverPkg != w.CoverPkg() {
+			return fmt.Errorf("invalid workspace collection policy")
+		}
 	}
 	if err := validateGraph(idx); err != nil {
 		return fmt.Errorf("invalid base graph: %w", err)
 	}
-	if strings.TrimSpace(idx.BaseCommit) == "" || strings.TrimSpace(idx.ModulePath) == "" || idx.Symbols == nil {
+	if w != nil && idx.BaseGraph != nil {
+		g := idx.BaseGraph
+		for _, node := range g.PkgNodes {
+			pkg := g.Paths[node.ImportPath-1]
+			if w.Dir(pkg) != node.RelDir {
+				return fmt.Errorf("workspace graph directory mismatch for %s", pkg)
+			}
+		}
+	}
+	if strings.TrimSpace(idx.BaseCommit) == "" || w == nil && strings.TrimSpace(idx.ModulePath) == "" || idx.Symbols == nil {
 		return fmt.Errorf("index requires base_commit, module_path and symbols")
 	}
 	if strings.TrimSpace(idx.CoverPkg) == "" || idx.CoverMode != "count" || idx.MaxCohortTests <= 0 ||
@@ -44,7 +62,7 @@ func ValidateIndex(idx *Index, opts ValidateOptions) error {
 	pkgs := map[string]bool{}
 	for _, group := range [][]string{idx.Packages, idx.UnindexedPackages} {
 		for _, pkg := range group {
-			if pkg == "" || pkgs[pkg] {
+			if pkg == "" || pkgs[pkg] || w != nil && w.Dir(pkg) == "" {
 				return fmt.Errorf("empty or duplicate package %q", pkg)
 			}
 			pkgs[pkg] = true
@@ -71,7 +89,7 @@ func ValidateIndex(idx *Index, opts ValidateOptions) error {
 		if c.ID != i || c.PkgID < 0 || c.PkgID >= len(remaining) || len(c.Tests) == 0 {
 			return fmt.Errorf("invalid cohort %d", i)
 		}
-		if !c.Tier.Valid() || c.CacheEligible && (!c.Tier.Cacheable() || c.Uncertain) {
+		if !c.Tier.Valid() || c.CacheEligible && (w != nil || !c.Tier.Cacheable() || c.Uncertain) {
 			return fmt.Errorf("invalid capability metadata for cohort %d", i)
 		}
 		for _, name := range c.Tests {
@@ -87,6 +105,12 @@ func ValidateIndex(idx *Index, opts ValidateOptions) error {
 		}
 	}
 	for _, sym := range slices.Sorted(maps.Keys(idx.Symbols)) {
+		if w != nil {
+			file, name, ok := strings.Cut(sym, "::")
+			if _, found := w.ModuleForFile(file); !found || !ok || name == "" || !strings.HasSuffix(file, ".go") {
+				return fmt.Errorf("invalid workspace symbol %q", sym)
+			}
+		}
 		ids := idx.Symbols[sym]
 		prev := -1
 		for _, id := range ids {

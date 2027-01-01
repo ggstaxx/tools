@@ -56,7 +56,7 @@ func TestGraphSnapshot(t *testing.T) {
 	idx.GraphSnapshotVersion = 1
 	idx.Scope = "workspace"
 	check(false)
-	idx.Scope = ""
+	idx.Scope = "single"
 	idx.UnindexedPackages = []string{"missing"}
 	check(false)
 	idx.UnindexedPackages = nil

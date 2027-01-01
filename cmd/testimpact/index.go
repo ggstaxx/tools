@@ -26,10 +26,13 @@ import (
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 	"github.com/ggstaxx/tools/internal/verdict"
+	"github.com/ggstaxx/tools/internal/workspace"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 type indexOptions struct {
+	fullCoverage   bool
+	workspace      *bool
 	diagnostics    io.Writer
 	counts         *comparisonCounts
 	noBaseGraph    bool
@@ -49,10 +52,11 @@ type indexOptions struct {
 }
 
 type listedPkg struct {
-	ImportPath   string   `json:"ImportPath"`
-	Dir          string   `json:"Dir"`
-	TestGoFiles  []string `json:"TestGoFiles"`
-	XTestGoFiles []string `json:"XTestGoFiles"`
+	GoFiles, CgoFiles []string
+	ImportPath        string   `json:"ImportPath"`
+	Dir               string   `json:"Dir"`
+	TestGoFiles       []string `json:"TestGoFiles"`
+	XTestGoFiles      []string `json:"XTestGoFiles"`
 }
 
 type builtPkg struct {
@@ -83,6 +87,7 @@ type cohortResult struct {
 func runIndexCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("index", flag.ContinueOnError)
 	var o indexOptions
+	workspace.Flag(fs, &o.workspace)
 	fs.BoolVar(&o.noBaseGraph, "no-base-graph", false, "use a BASE checkout instead of the index graph")
 	fs.BoolVar(&o.recordTraces, "record-traces", false, "record experimental verdict traces for eligible cohorts")
 	fs.StringVar(&o.verdictDir, "verdict-dir", os.Getenv("GGSTAXX_VERDICT_DIR"), "verdict store directory (enables trace recording)")
@@ -141,6 +146,9 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 	if ident.HasUnsafeGoFlags() {
 		return fail("unsafe GOFLAGS")
 	}
+	if !workspace.From(ctx).Matches(prev.Scope, prev.WorkFileRel, prev.WorkspaceModules) {
+		return fail("workspace mismatch")
+	}
 	if prev.ModulePath != modPath || prev.ModuleRel != modRel {
 		return fail("module mismatch")
 	}
@@ -182,7 +190,7 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 			for _, sym := range e.result.ChangedFuncs {
 				// Custom coverage may have omitted this package entirely.
 				// Zero hits then tell us nothing about its callers.
-				if o.coverPkg != "./..." && len(prev.Symbols[sym]) == 0 {
+				if !o.fullCoverage && len(prev.Symbols[sym]) == 0 {
 					wide = append(wide, e.pkg)
 					break
 				}
@@ -236,19 +244,13 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 }
 
 func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
-	repoRoot, modRoot, modRel, err := resolveModuleLayout(ctx)
+	layout, err := openLayout(ctx, o.configPath, o.noConfig, o.workspace)
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig, modRoot)
-	if err != nil {
-		return err
-	}
-	listDir, err := os.Getwd()
-	if err != nil {
-		listDir = modRoot
-	}
-	return buildIndexAt(ctx, o, patterns, repoRoot, modRoot, modRel, listDir, cfg, nil)
+	defer layout.work.Close()
+	ctx = workspace.With(ctx, layout.work)
+	return buildIndexAt(ctx, o, patterns, layout.root, layout.mod, layout.rel, layout.listDir, layout.cfg, nil)
 }
 
 // buildIndexAt collects in the supplied checkout without changing the process
@@ -256,6 +258,20 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRoot, modRoot, modRel, listDir string, cfg *config.Config, result *Index) error {
 	began := time.Now()
 	o.jobs = max(o.jobs, 1)
+	w := workspace.From(ctx)
+	if w != nil {
+		if o.coverPkg != "./..." && o.coverPkg != w.CoverPkg() {
+			return fmt.Errorf("workspace requires full -coverpkg=%s", w.CoverPkg())
+		}
+		o.coverPkg = w.CoverPkg()
+		if len(o.coverPkg) > 16<<10 {
+			return fmt.Errorf("workspace -coverpkg exceeds portable argument limit")
+		}
+		if o.recordTraces || o.verdictDir != "" {
+			fmt.Fprintln(cmp.Or(o.diagnostics, io.Writer(os.Stderr)), "testimpact index: verdict traces disabled in workspace mode")
+		}
+	}
+	o.fullCoverage = o.coverPkg == w.CoverPkg()
 	if o.diagnostics == nil {
 		o.diagnostics = os.Stderr
 	}
@@ -273,7 +289,7 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 	if err != nil {
 		return err
 	}
-	ident, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags)
+	ident, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags, w.Env(nil))
 	if err != nil {
 		return err
 	}
@@ -369,12 +385,14 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 
 	var store *verdict.Store
 	// Partial instrumentation cannot establish a complete verifying trace.
-	if o.coverPkg == "./..." && o.timeout == verdict.DefaultTestTimeout && (o.recordTraces || o.verdictDir != "") && len(toBuild) > 0 {
+	if w == nil && o.fullCoverage && o.timeout == verdict.DefaultTestTimeout && (o.recordTraces || o.verdictDir != "") && len(toBuild) > 0 {
 		dir, err := verdict.StoreDir(o.verdictDir)
 		if err != nil {
 			return err
 		}
 		store = &verdict.Store{Root: dir, Mode: verdict.ModeReadWrite}
+	}
+	if (store != nil || w != nil) && len(toBuild) > 0 {
 		var names []string
 		for _, bp := range toBuild {
 			names = append(names, bp.info.ImportPath)
@@ -385,6 +403,9 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 		}
 		for _, bp := range toBuild {
 			bp.linkedMain = graph.linkedMainPackages(bp.info.ImportPath)
+			if w != nil && len(bp.info.GoFiles)+len(bp.info.CgoFiles) == 0 {
+				bp.linkedMain = slices.DeleteFunc(bp.linkedMain, func(p string) bool { return p == bp.info.ImportPath })
+			}
 		}
 	}
 	buildBegan := time.Now()
@@ -435,6 +456,7 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 		}
 
 		spans := newASTSpanIndex(modRoot)
+		spans.work = w
 		results := make([]cohortResult, len(jobs))
 		runBegan := time.Now()
 		runPool(o.jobs, jobs, func(job cohortJob) {
@@ -490,6 +512,10 @@ func buildIndexAt(ctx context.Context, o indexOptions, patterns []string, repoRo
 		Symbols:                symbols,
 		PkgAllTests:            pkgAllTests,
 		UnindexedPackages:      unindexedPkgs,
+	}
+	if w != nil {
+		idx.Scope, idx.WorkspaceVersion, idx.SymbolKeyVersion = workspace.Multi, workspace.Version, workspace.SymbolVersion
+		idx.WorkFileRel, idx.WorkspaceModules = w.WorkFileRel, w.Modules
 	}
 	if snapshot != nil {
 		idx.BaseGraph = snapshot
@@ -553,12 +579,17 @@ func buildCoveredBinary(ctx context.Context, modRoot string, o indexOptions, bp 
 	args = append(args, bp.info.ImportPath)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = modRoot
+	workspace.From(ctx).Configure(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if workspace.From(ctx) == nil {
+			err = workspace.Hint(modRoot, err)
+		}
 		return fmt.Errorf("build covered test binary %s: %w\n%s", bp.info.ImportPath, err, indexfmt.RedactGoFlags(string(out)))
 	}
 
 	listCmd := exec.CommandContext(ctx, bp.bin, "-test.list", ".")
 	listCmd.Dir = bp.info.Dir
+	workspace.From(ctx).Configure(listCmd)
 	listOut, err := listCmd.Output()
 	if err != nil {
 		return fmt.Errorf("list tests in %s: %w", bp.info.ImportPath, err)
@@ -597,7 +628,8 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 	}
 	cmd := exec.CommandContext(ctx, job.pkg.bin, args...)
 	cmd.Dir = job.pkg.info.Dir
-	cmd.Env = setEnvVar(os.Environ(), "GOCOVERDIR", childCovDir)
+	w := workspace.From(ctx)
+	cmd.Env = setEnvVar(w.Env(nil), "GOCOVERDIR", childCovDir)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	cmd.WaitDelay = 10 * time.Second
@@ -639,6 +671,20 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 
 	decStart := time.Now()
 	var syms, uncertainReasons []string
+	if w != nil && len(job.pkg.linkedMain) > 0 {
+		verify := exec.CommandContext(ctx, covdataBin, "pkglist", "-i="+covDir)
+		w.Configure(verify)
+		out, err := verify.Output()
+		if err != nil {
+			return cohortResult{err: fmt.Errorf("check workspace instrumentation: %w", err)}
+		}
+		covered := strings.Fields(string(out))
+		for _, pkg := range job.pkg.linkedMain {
+			if !slices.Contains(covered, pkg) {
+				return cohortResult{err: fmt.Errorf("missing workspace coverage for linked package %s", pkg)}
+			}
+		}
+	}
 	if hasCounters {
 		syms, uncertainReasons, err = decodeCoverDir(ctx, covdataBin, covDir, modPath, spans)
 		if err != nil {
@@ -693,14 +739,19 @@ func resolveModuleLayout(ctx context.Context) (repoRoot, modRoot, modRel string,
 	if err != nil {
 		return "", "", "", fmt.Errorf("resolve repo root: %w", err)
 	}
+	if workspace.From(ctx) != nil {
+		return repoRoot, repoRoot, "", nil
+	}
 	cmd := exec.CommandContext(ctx, "go", "env", "GOMOD")
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	workspace.From(ctx).Configure(cmd)
+
 	if out, goErr := cmd.Output(); goErr == nil {
 		gomod := strings.TrimSpace(string(out))
 		if gomod != "" && gomod != os.DevNull {
 			modRoot = filepath.Dir(gomod)
 		}
 	}
+
 	if modRoot == "" {
 		modRoot = repoRoot
 	}
@@ -762,6 +813,7 @@ func setEnvVar(env []string, key, value string) []string {
 func resolveCovdataBin(ctx context.Context, dir string) (string, error) {
 	cmd := exec.CommandContext(ctx, "go", "tool", "-n", "covdata")
 	cmd.Dir = dir
+	workspace.From(ctx).Configure(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("resolve go tool covdata: %w", err)
@@ -777,6 +829,7 @@ func resolveCovdataBin(ctx context.Context, dir string) (string, error) {
 func decodeCoverDir(ctx context.Context, covdataBin, dir, modPath string, spans *astSpanIndex) (syms, uncertainReasons []string, err error) {
 	profPath := filepath.Join(dir, "profile.txt")
 	cmd := exec.CommandContext(ctx, covdataBin, "textfmt", "-i="+dir, "-o="+profPath)
+	workspace.From(ctx).Configure(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -810,39 +863,50 @@ func coverDirContents(dir string) (hasMeta, hasCounters bool, err error) {
 }
 
 func listPackagesWithTests(ctx context.Context, diagnostics io.Writer, dir, tags string, patterns []string) ([]listedPkg, error) {
-	args := []string{"list", "-json=ImportPath,Dir,TestGoFiles,XTestGoFiles"}
+	args := []string{"list", "-json=ImportPath,Dir,GoFiles,CgoFiles,TestGoFiles,XTestGoFiles"}
 	if tags != "" {
 		args = append(args, "-tags", tags)
 	}
-	args = append(args, patterns...)
-	cmd := exec.CommandContext(ctx, "go", args...)
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	out, err := indexfmt.GoOutputTo(cmd, diagnostics)
-	if err != nil {
-		return nil, fmt.Errorf("go list: %w", err)
-	}
 	var pkgs []listedPkg
-	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
-		var lp listedPkg
-		if err := dec.Decode(&lp); err != nil {
-			return nil, err
+	seen := map[string]bool{}
+	w := workspace.From(ctx)
+	for _, batch := range indexfmt.GoListBatches(w.Patterns(patterns)) {
+		args := append(args, batch...)
+		cmd := exec.CommandContext(ctx, "go", args...)
+		cmd.Dir = dir
+		w.Configure(cmd)
+		out, err := indexfmt.GoOutputTo(cmd, diagnostics)
+		if err != nil {
+			return nil, fmt.Errorf("go list: %w", err)
 		}
-		if len(lp.TestGoFiles)+len(lp.XTestGoFiles) > 0 {
-			pkgs = append(pkgs, lp)
+		for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
+			var lp listedPkg
+			if err := dec.Decode(&lp); err != nil {
+				return nil, err
+			}
+			if err := w.CheckPackage(lp.ImportPath, lp.Dir); err != nil {
+				return nil, err
+			}
+			if !seen[lp.ImportPath] && len(lp.TestGoFiles)+len(lp.XTestGoFiles) > 0 {
+				seen[lp.ImportPath] = true
+				pkgs = append(pkgs, lp)
+			}
 		}
 	}
 	return pkgs, nil
 }
 
 func modulePath(ctx context.Context, dir string) (string, error) {
+	if workspace.From(ctx) != nil {
+		return "", nil
+	}
 	cmd := exec.CommandContext(ctx, "go", "list", "-m")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	workspace.From(ctx).Configure(cmd)
+
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("go list -m: %w", err)
+		return "", workspace.Hint(dir, fmt.Errorf("go list -m: %w", err))
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -977,7 +1041,7 @@ func analyzeIndexTo(ctx context.Context, idx *Index, cfg *config.Config, root, m
 		for _, i := range groups[pkg] {
 			c := &idx.Cohorts[i]
 			result := a.Analyze(capability.CohortInput{CoveredSymbols: hits[i], Uncertain: c.Uncertain, AssetOrBinaryConsumer: assets || binaries, AlwaysAll: cfg.IsAlwaysAllPackage(pkg, idx.ModulePath)})
-			c.Tier, c.CacheEligible, c.TierReasons = result.Tier, result.CacheEligible, result.Reasons
+			c.Tier, c.CacheEligible, c.TierReasons = result.Tier, result.CacheEligible && idx.Scope != workspace.Multi, result.Reasons
 		}
 	})
 	return ctx.Err()
@@ -1083,6 +1147,7 @@ func captureGraph(ctx context.Context, diagnostics io.Writer, root, modDir, modP
 	}
 	cmd := exec.CommandContext(ctx, "go", "env", "GOMODCACHE")
 	cmd.Dir = modDir
+	workspace.From(ctx).Configure(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, false, err

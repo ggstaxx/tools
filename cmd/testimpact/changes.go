@@ -22,6 +22,7 @@ import (
 
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 // A NUL cannot name a filesystem path. Passing this sentinel to os.Stat
@@ -39,6 +40,7 @@ func countList(ctx context.Context) {
 
 // treeView is a revision backed by either a checkout or prefetched blobs.
 type treeView struct {
+	work        *workspace.Workspace
 	diagnostics io.Writer
 
 	typed    varInitCache
@@ -132,6 +134,12 @@ func (v *treeView) inspectTree(ctx context.Context, modPath string, cfg *config.
 	for _, bc := range bins {
 		bin := config.ResolvePkgSpec(modPath, bc.Binary)
 		rel := strings.TrimPrefix(strings.TrimPrefix(bin, modPath), "/")
+		if w := workspace.From(ctx); w != nil {
+			rel = w.Dir(bin)
+			if rel == "" {
+				return fmt.Errorf("binary %q outside workspace", bin)
+			}
+		}
 		dir := path.Join(".", v.modRel, rel)
 		if blocked(dir) {
 			return fmt.Errorf("%w: %s", errAmbiguousBinary, bin)
@@ -348,7 +356,24 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 			return nil, fmt.Errorf("checkout HEAD worktree: %w", err)
 		}
 	}
+	w := workspace.From(ctx)
+	bind := func(v *treeView, dir string) error {
+		if w == nil || dir == o.repoRoot {
+			v.work = w
+			return nil
+		}
+		rebased, err := w.Rebase(ctx, dir)
+		if err != nil {
+			return err
+		}
+		c.cleanups = append(c.cleanups, rebased.Close)
+		v.work = rebased
+		return nil
+	}
 	c.head = view(o.headRev, headDir)
+	if err = bind(c.head, headDir); err != nil {
+		return nil, err
+	}
 	diff, err := c.head.git(ctx, "diff", "-z", "--name-status", "--no-renames", o.baseRev, o.headRev)
 	if err != nil {
 		return nil, fmt.Errorf("git diff failed: %w", err)
@@ -356,10 +381,24 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 	if c.changes, err = parseNameStatusZ(diff); err != nil {
 		return nil, fmt.Errorf("parse git diff: %w", err)
 	}
+	// Git supplies revision-specific blob identities for member manifests
+	// and sums. Keep them out of the build key and compare before hydrating BASE.
+	if w != nil {
+		for _, ch := range c.changes {
+			switch path.Base(ch.Path) {
+			case "go.mod", "go.sum", "go.work", "go.work.sum":
+				return nil, fmt.Errorf("workspace metadata changed: %s", ch.Path)
+			}
+			if strings.Contains("/"+ch.Path, "/vendor/") {
+				return nil, fmt.Errorf("workspace vendor changed: %s", ch.Path)
+			}
+		}
+	}
 	if err = c.head.inspectTree(ctx, o.modPath, o.cfg, nil); err != nil {
 		return nil, err
 	}
 	live := func(ctx context.Context, v *treeView) (*pkgGraph, error) {
+		ctx = workspace.With(ctx, v.work)
 		pg, err := listPkgGraph(ctx, v.diagnostics, v.root, v.modDir, o.modPath, o.modRel, o.tags, v.binaries)
 		if err != nil {
 			return nil, err
@@ -398,7 +437,11 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 			if o.counts != nil {
 				o.counts.checkouts++
 			}
-			return checkout(ctx, o.baseRev, "testimpact-base-")
+			dir, err := checkout(ctx, o.baseRev, "testimpact-base-")
+			if err == nil {
+				err = bind(c.base, dir)
+			}
+			return dir, err
 		}
 		if o.baseGraph != nil && !o.noBaseGraph {
 			pg, dg := hydrateGraph(o.baseGraph, o.modPath, o.modRel)
@@ -432,6 +475,11 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 		}
 		if err = c.base.ensureDir(ctx); err != nil {
 			return nil, fmt.Errorf("checkout BASE worktree: %w", err)
+		}
+	}
+	if o.baseDir != "" {
+		if err = bind(c.base, o.baseDir); err != nil {
+			return nil, err
 		}
 	}
 	if err = c.base.inspectTree(ctx, o.modPath, o.cfg, nil); err != nil {
@@ -518,7 +566,13 @@ func (c *comparison) classify(ctx context.Context) (*changeSet, error) {
 					matchedAsset = true
 				}
 			}
-			if owner := enclosingTestdataPkg(c.modPath, modRelPath, c.graph); owner != "" {
+			module, local := c.modPath, modRelPath
+			if w := workspace.From(ctx); w != nil {
+				if m, ok := w.ModuleForFile(repoRel); ok {
+					module, local = m.ModulePath, strings.TrimPrefix(repoRel, m.ModuleRel+"/")
+				}
+			}
+			if owner := enclosingTestdataPkg(module, local, c.graph); owner != "" {
 				cs.local = append(cs.local, cause{owner, repoRel, "testdata changed: " + repoRel})
 				continue
 			}
@@ -529,6 +583,13 @@ func (c *comparison) classify(ctx context.Context) (*changeSet, error) {
 		}
 
 		pkgPath := importPathForFile(c.modPath, modRelPath)
+		if w := workspace.From(ctx); w != nil {
+			pkgPath = w.Import(path.Dir(repoRel))
+			n := c.graph.nodes[pkgPath]
+			if (strings.HasSuffix(repoRel, ".go") || isPackageNativeSource(repoRel)) && (n == nil || n.RelDir != path.Dir(repoRel)) {
+				return nil, fmt.Errorf("source outside workspace packages: %s", repoRel)
+			}
+		}
 
 		if isPackageNativeSource(modRelPath) {
 			if c.graph.nodes[pkgPath] != nil {
@@ -726,6 +787,7 @@ func goModBeyondRequirements(ctx context.Context, src []byte) (map[string]any, e
 	}
 	cmd := exec.CommandContext(ctx, "go", "mod", "edit", "-json", file)
 	cmd.Dir = dir
+	workspace.From(ctx).Configure(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("go mod edit -json: %w", err)

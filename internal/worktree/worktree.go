@@ -17,6 +17,7 @@ import (
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 // Snapshot is a git tree object holding the working tree's current content.
@@ -107,6 +108,7 @@ func checkIgnored(ctx context.Context, root string, configured func(string) bool
 				cacheChecked = true
 				cmd := exec.CommandContext(ctx, "go", "env", "GOMODCACHE")
 				cmd.Dir = root
+				workspace.From(ctx).Configure(cmd)
 				if out, err := cmd.Output(); err == nil {
 					if real, err := CheckoutRoot(root); err == nil {
 						cache = ResolvedRel(real, strings.TrimSpace(string(out)))

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/ggstaxx/tools/internal/typeload"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 // Analyzer holds the type information for one test binary.
@@ -43,7 +44,7 @@ type Analyzer struct {
 func Load(ctx context.Context, in PackageInput) (*Analyzer, error) {
 	c, err := typeload.Load(ctx, typeload.Request{
 		ModuleDir: in.ModuleDir, Root: in.Root, ImportPath: in.ImportPath, Tags: in.Tags,
-		LinkedPackages: in.LinkedPackages,
+		LinkedPackages: in.LinkedPackages, Env: workspace.From(ctx).Env(nil), BuildFlags: workspace.From(ctx).BuildFlags(),
 	})
 	if err != nil {
 		return nil, err

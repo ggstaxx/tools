@@ -22,6 +22,7 @@ import (
 
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 // newTest is the assumed duration for a test with no recorded timing yet.
@@ -70,24 +71,34 @@ func (o Options) uninstrumentedBuild(ctx context.Context, root string) bool {
 
 func list(ctx context.Context, o Options, patterns []string) ([]*pkg, error) {
 	args := append([]string{"list", "-json=ImportPath,Dir,TestGoFiles,XTestGoFiles"}, o.build()...)
-	cmd := o.command(ctx, "go", append(args, patterns...)...)
-	var diagnostics bytes.Buffer
-	cmd.Stderr = &diagnostics
-	out, err := cmd.Output()
-	if diagnostics.Len() > 0 {
-		fmt.Fprint(o.Stderr, indexfmt.RedactGoFlagsWithValue(diagnostics.String(), o.goFlags()))
-	}
-	if err != nil {
-		return nil, fmt.Errorf("go list: %w", err)
-	}
 	var pkgs []*pkg
-	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
-		var p pkg
-		if err := dec.Decode(&p); err != nil {
-			return nil, err
+	seen := map[string]bool{}
+	for _, batch := range indexfmt.GoListBatches(o.work.Patterns(patterns)) {
+		cmd := o.command(ctx, "go", append(args, batch...)...)
+		var diagnostics bytes.Buffer
+		cmd.Stderr = &diagnostics
+		out, err := cmd.Output()
+		if diagnostics.Len() > 0 {
+			fmt.Fprint(o.Stderr, indexfmt.RedactGoFlagsWithValue(diagnostics.String(), o.goFlags()))
 		}
-		if len(p.TestGoFiles)+len(p.XTestGoFiles) > 0 {
-			pkgs = append(pkgs, &p)
+		if err != nil {
+			if o.work == nil {
+				err = workspace.Hint(cmd.Dir, err)
+			}
+			return nil, fmt.Errorf("go list: %w", err)
+		}
+		for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
+			var p pkg
+			if err := dec.Decode(&p); err != nil {
+				return nil, err
+			}
+			if err := o.work.CheckPackage(p.ImportPath, p.Dir); err != nil {
+				return nil, err
+			}
+			if !seen[p.ImportPath] && len(p.TestGoFiles)+len(p.XTestGoFiles) > 0 {
+				seen[p.ImportPath] = true
+				pkgs = append(pkgs, &p)
+			}
 		}
 	}
 	return pkgs, nil
@@ -96,7 +107,11 @@ func list(ctx context.Context, o Options, patterns []string) ([]*pkg, error) {
 func (p *pkg) build(ctx context.Context, o Options, buildOnly bool) error {
 	args := append([]string{"test", "-c", "-o", p.bin}, o.build()...)
 	if out, err := o.command(ctx, "go", append(args, p.ImportPath)...).CombinedOutput(); err != nil {
-		return errors.New(strings.TrimSpace(indexfmt.RedactGoFlagsWithValue(string(out), o.goFlags())))
+		err = errors.New(strings.TrimSpace(indexfmt.RedactGoFlagsWithValue(string(out), o.goFlags())))
+		if o.work == nil {
+			return workspace.Hint(p.Dir, err)
+		}
+		return err
 	}
 	if buildOnly && o.EventsPath == "" {
 		return nil
@@ -169,6 +184,9 @@ func (p *pkg) listTests(ctx context.Context, o Options) ([]string, error) {
 func (p *pkg) key(o Options) string {
 	var b strings.Builder
 	b.WriteString(p.ImportPath)
+	if o.work != nil {
+		b.WriteString(" " + o.work.Key())
+	}
 	if o.Race {
 		b.WriteString(" race")
 	}

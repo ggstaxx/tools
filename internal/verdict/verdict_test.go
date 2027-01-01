@@ -84,7 +84,7 @@ func TestT(t *testing.T){if F()!=helper(){t.Fatal("wrong result")}}
 		write(path, data)
 	}
 	r := example("A")
-	id, err := indexfmt.CurrentBuildIdentity(ctx, dir, "")
+	id, err := indexfmt.CurrentBuildIdentity(ctx, dir, "", nil)
 	must(t, err)
 	in := ConeInput{ModRoot: dir, Package: r.Package, BuildIdentity: id, ConfigDigest: r.ConfigDigest, CoveredSymbols: []string{"f.go::#pkginit", "f.go::F"}, AnalysisVersion: 1, CapabilityRulesVersion: 1}
 	cone := func() string { t.Helper(); d, err := ComputeConeDigest(ctx, in); must(t, err); return d }

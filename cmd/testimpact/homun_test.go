@@ -301,7 +301,7 @@ func TestHomunMergeIndexesInvariants(t *testing.T) {
 			}
 
 			shards[si] = &Index{
-				SchemaVersion:          indexfmt.SchemaVersion,
+				Scope: "single", SchemaVersion: indexfmt.SchemaVersion,
 				ModulePath:             "mod",
 				SymbolKeyVersion:       indexfmt.CurrentSymbolKeyVersion,
 				AnalysisVersion:        indexfmt.CurrentAnalysisVersion,

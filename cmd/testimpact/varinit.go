@@ -31,7 +31,7 @@ func (v *treeView) initTypes(ctx context.Context, pkg string) *typeload.Closure 
 	if v.counts != nil {
 		v.counts.lists++
 	}
-	cl, err := typeload.Load(ctx, typeload.Request{ModuleDir: v.modDir, Root: v.root, ImportPath: pkg, Tags: v.tags})
+	cl, err := typeload.Load(ctx, typeload.Request{Env: v.work.Env(nil), BuildFlags: v.work.BuildFlags(), ModuleDir: v.modDir, Root: v.root, ImportPath: pkg, Tags: v.tags})
 	if err != nil {
 		return nil
 	}

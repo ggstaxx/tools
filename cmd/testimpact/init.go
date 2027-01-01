@@ -19,6 +19,7 @@ import (
 
 	"github.com/ggstaxx/tools/internal/capability"
 	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 func initConfig(ctx context.Context, args []string, out, diagnostics io.Writer) error {
@@ -28,6 +29,8 @@ func initConfig(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	write := fs.Bool("write", false, "create the config instead of printing it")
 	force := fs.Bool("force", false, "allow -write to replace an existing regular file")
 	tags := fs.String("tags", "", "build tags for package discovery and audit")
+	var override *bool
+	workspace.Flag(fs, &override)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -41,7 +44,8 @@ func initConfig(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	flags := os.Getenv("GOFLAGS")
 	if flags == "" {
 		cmd := exec.CommandContext(ctx, "go", "env", "GOFLAGS")
-		cmd.Env = append(os.Environ(), "GOWORK=off")
+		workspace.From(ctx).Configure(cmd)
+
 		value, err := cmd.Output()
 		if err != nil {
 			return fmt.Errorf("go env GOFLAGS: %w", err)
@@ -59,11 +63,25 @@ func initConfig(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	if err != nil {
 		return err
 	}
+	cfg, err := config.Load("", root, false, dir)
+	if err != nil {
+		cfg = config.Default()
+	}
+
+	w, err := cfg.OpenWorkspace(ctx, root, override)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	ctx = workspace.With(ctx, w)
+	if w != nil {
+		dir, rel = root, ""
+	}
 	mod, err := modulePath(ctx, dir)
 	if err != nil {
 		return err
 	}
-	cfg := config.Default()
+	cfg = config.Default()
 	graph, err := loadPkgGraph(ctx, diagnostics, dir, mod, rel, *tags, cfg)
 	if err != nil {
 		return err
@@ -174,6 +192,9 @@ func suggestions(graph *pkgGraph, findings []capability.AuditFinding, globals []
 	}
 	var b bytes.Buffer
 	fmt.Fprintln(&b, "version: 1")
+	if graph.work != nil {
+		fmt.Fprintln(&b, "workspace: true")
+	}
 	if len(globals) > 0 {
 		fmt.Fprintf(&b, "files:\n  global: %s\n", yamlList(globals))
 	}
@@ -189,18 +210,30 @@ func suggestions(graph *pkgGraph, findings []capability.AuditFinding, globals []
 			fmt.Fprintf(&b, "    - match: %s\n      packages: %s\n", yamlList(groups[packages]), packages)
 		}
 	}
-	e2e := starter && slices.ContainsFunc(known, func(pkg string) bool {
-		return pkg == graph.modPath+"/e2e" || strings.HasPrefix(pkg, graph.modPath+"/e2e/")
-	})
-	if e2e || len(noSplit) > 0 {
+	var patterns []string
+	if starter {
+		modules := []string{graph.modPath}
+		if graph.work != nil {
+			modules = nil
+			for _, m := range graph.work.Modules {
+				modules = append(modules, m.ModulePath)
+			}
+		}
+		for _, mod := range modules {
+			if slices.ContainsFunc(known, func(pkg string) bool { return pkg == mod+"/e2e" || strings.HasPrefix(pkg, mod+"/e2e/") }) {
+				pattern := "e2e/..."
+				if graph.work != nil || mod == "e2e" {
+					pattern = mod + "/e2e/..."
+				}
+				patterns = append(patterns, pattern)
+			}
+		}
+	}
+	if len(patterns) > 0 || len(noSplit) > 0 {
 		fmt.Fprintln(&b, "tests:")
 	}
-	if e2e {
-		pattern := "e2e/..."
-		if graph.modPath == "e2e" {
-			pattern = "e2e/e2e/..."
-		}
-		fmt.Fprintf(&b, "  always_all: %s\n", yamlList([]string{pattern}))
+	if len(patterns) > 0 {
+		fmt.Fprintf(&b, "  always_all: %s\n", yamlList(patterns))
 	}
 	if len(noSplit) > 0 {
 		fmt.Fprintf(&b, "  no_split: %s\n", yamlList(slices.Sorted(maps.Keys(noSplit))))

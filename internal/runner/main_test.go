@@ -428,12 +428,12 @@ func committedPlan(t *testing.T, dir string) planfmt.Plan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "")
+	id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return planfmt.Plan{
-		SchemaVersion: planfmt.SchemaVersion, Mode: "impact",
+		Scope: "single", SymbolKeyVersion: 2, SchemaVersion: planfmt.SchemaVersion, Mode: "impact",
 		HeadCommit: gitIn(t, dir, "rev-parse", "HEAD"),
 		ModulePath: mod, ConfigDigest: cfg.PlanDigest(mod), BuildIdentityDigest: id.Digest(),
 		Packages: make(map[string]planfmt.PackagePlan),
@@ -490,7 +490,7 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 				writeFiles(t, tmp, map[string]string{"other.yaml": "version: 1\ntests:\n  always_all: [./...]\n"})
 				o.ConfigPath = filepath.Join(tmp, "other.yaml")
 			case "race":
-				id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "")
+				id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "", nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -605,7 +605,7 @@ func TestShadowManifestCompatibility(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			o.Short, o.Race = name == "short", name == "race"
 			if o.Race {
-				id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "")
+				id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "", nil)
 				if err != nil {
 					t.Fatal(err)
 				}

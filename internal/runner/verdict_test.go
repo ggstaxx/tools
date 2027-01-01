@@ -157,7 +157,7 @@ func TestF(t *testing.T){if F()!=1{t.Fail()}}`,
 	digest, err := verdict.HashBinary(bin)
 	check(err)
 	cfg := config.Default()
-	id, err := indexfmt.CurrentBuildIdentity(ctx, dir, "")
+	id, err := indexfmt.CurrentBuildIdentity(ctx, dir, "", nil)
 	check(err)
 	const mod = "example.org/m"
 	if indexfmt.CurrentCapabilityRulesVersion != 2 {

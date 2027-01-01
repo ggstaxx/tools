@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -25,9 +26,15 @@ func explain(args []string, out, diagnostics io.Writer) error {
 	indexPath := fs.String("index", "", "optional coverage index for cohort tier summary")
 	planPath := fs.String("plan", "", "path to plan.json")
 	pkgFilter := fs.String("pkg", "", "optional package import path or substring filter")
+	scope := artifactFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	w, err := scope.open(context.Background())
+	if err != nil {
+		return err
+	}
+	defer w.Close()
 	if *tiers && *indexPath == "" {
 		return fmt.Errorf("-tiers requires -index")
 	}
@@ -41,10 +48,16 @@ func explain(args []string, out, diagnostics io.Writer) error {
 	} else if !*tiers {
 		return fmt.Errorf("explain requires -plan or -tiers")
 	}
+	if plan != nil && !w.Matches(plan.Scope, plan.WorkFileRel, plan.WorkspaceModules) {
+		return fmt.Errorf("plan workspace scope mismatch")
+	}
 	if *indexPath != "" {
 		idx, err := indexfmt.ReadIndex(*indexPath)
 		if err != nil {
 			return err
+		}
+		if !w.Matches(idx.Scope, idx.WorkFileRel, idx.WorkspaceModules) {
+			return fmt.Errorf("index workspace scope mismatch")
 		}
 		if plan != nil && (idx.Scope != plan.Scope || idx.ModulePath != plan.ModulePath || idx.BaseCommit != plan.IndexCommit || idx.BuildIdentity.Digest() != plan.BuildIdentityDigest) {
 			return fmt.Errorf("index does not match plan")

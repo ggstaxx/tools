@@ -16,9 +16,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
+
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 // version is stamped at build time via -ldflags "-X main.version=...".
@@ -66,6 +69,9 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "testimpact:", err)
+		if errors.Is(err, workspace.ErrOff) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }

@@ -138,7 +138,7 @@ func TestPlanCheckoutMismatch(t *testing.T) {
 	plan := planfmt.Plan{Mode: "impact", HeadCommit: head, WorktreeTree: snap.Tree, WorktreeExclude: []string{"plan.json"}}
 	writeFiles(t, dir, map[string]string{"plan.json": "{\"schema_version\":4,\"mode\":\"full\"}", "ignored": "x"})
 	check("legacy exclusion", plan, "unrecognized tool artifact")
-	writeFiles(t, dir, map[string]string{"plan.json": fmt.Sprintf(`{"schema_version":%d,"mode":"full"}`, planfmt.SchemaVersion)})
+	writeFiles(t, dir, map[string]string{"plan.json": fmt.Sprintf(`{"schema_version":%d,"scope":"single","symbol_key_version":2,"mode":"full"}`, planfmt.SchemaVersion)})
 	check("same worktree", plan, "")
 	invalid := plan
 	invalid.WorktreeExclude = []string{"a.txt"}
@@ -236,7 +236,7 @@ func TestPlanRechecksEmbeds(t *testing.T) {
 	o := Options{Count: 1}
 	o.identity.GOOS = "test"
 	cfg := config.Default()
-	p := &planfmt.Plan{Mode: "impact", HeadCommit: gitIn(t, dir, "rev-parse", "HEAD"), ModulePath: "ex.test/m", ConfigDigest: cfg.PlanDigest("ex.test/m"), BuildIdentityDigest: o.identity.Digest()}
+	p := &planfmt.Plan{Scope: "single", SymbolKeyVersion: 2, Mode: "impact", HeadCommit: gitIn(t, dir, "rev-parse", "HEAD"), ModulePath: "ex.test/m", ConfigDigest: cfg.PlanDigest("ex.test/m"), BuildIdentityDigest: o.identity.Digest()}
 	check := func(want string) {
 		t.Helper()
 		reason := o.planMismatch(ctx, dir, dir, p.ModulePath, cfg, p)

@@ -3,6 +3,7 @@
 package config
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"github.com/goccy/go-yaml"
+
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 // CurrentVersion is the supported config schema version.
@@ -45,10 +48,11 @@ var BuiltinUncertainPatterns = []string{
 
 // Config is the unified schema (version: 1) shared by testimpact and testfast.
 type Config struct {
-	Version int         `yaml:"version,omitempty" json:"version,omitempty"`
-	Files   FilesConfig `yaml:"files,omitempty" json:"files,omitempty"`
-	Deps    DepsConfig  `yaml:"deps,omitempty" json:"deps,omitempty"`
-	Tests   TestsConfig `yaml:"tests,omitempty" json:"tests,omitempty"`
+	Workspace *bool       `yaml:"workspace,omitempty" json:"workspace,omitempty"`
+	Version   int         `yaml:"version,omitempty" json:"version,omitempty"`
+	Files     FilesConfig `yaml:"files,omitempty" json:"files,omitempty"`
+	Deps      DepsConfig  `yaml:"deps,omitempty" json:"deps,omitempty"`
+	Tests     TestsConfig `yaml:"tests,omitempty" json:"tests,omitempty"`
 
 	// Derived / compiled state populated by Decode/Load.
 	sourcePath     string
@@ -606,6 +610,7 @@ func (c *Config) IsUncertainTestName(name string) bool {
 // change the digest.
 func (c *Config) IndexDigest(modPath string) string {
 	type payload struct {
+		Workspace bool     `json:"workspace,omitempty"`
 		Version   int      `json:"version"`
 		AlwaysAll []string `json:"always_all"`
 		Uncertain []string `json:"uncertain"`
@@ -614,6 +619,7 @@ func (c *Config) IndexDigest(modPath string) string {
 	p.Version = CurrentVersion
 	if c != nil {
 		p.Version = c.Version
+		p.Workspace = c.Workspace != nil && *c.Workspace
 		for _, pat := range c.alwaysAllPats {
 			p.AlwaysAll = append(p.AlwaysAll, pat.Canonical(modPath))
 		}
@@ -722,4 +728,37 @@ func (c *Config) VerdictCache() (bool, bool) {
 		return false, false
 	}
 	return *c.Tests.VerdictCache, true
+}
+
+// OpenWorkspace applies the effective CLI/config choice before computing
+// digests. Workspace callers use an empty module prefix. Normalize relative
+// selectors once so every consumer sees the same full import paths.
+func (c *Config) OpenWorkspace(ctx context.Context, root string, override *bool) (*workspace.Workspace, error) {
+	if override != nil {
+		c.Workspace = override
+	}
+	if c.Workspace == nil || !*c.Workspace {
+		return nil, nil
+	}
+	w, err := workspace.Discover(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	bind := func(pats []PkgPattern) {
+		for i := range pats {
+			pats[i].work = w
+		}
+	}
+	bind(c.alwaysAllPats)
+	bind(c.noSplitPats)
+	for _, a := range c.compiledAssets {
+		bind(a.packages)
+	}
+	for i, b := range c.binarySpecs {
+		p, _ := ParsePkgPattern(b.Binary)
+		p.work = w
+		c.binarySpecs[i].Binary = p.Resolve("")
+		bind(b.Consumers)
+	}
+	return w, nil
 }

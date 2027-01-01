@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 // PkgPattern represents an exact or recursive ('...') Go package selector
 // relative to a module path (or a full import path).
 type PkgPattern struct {
+	work      *workspace.Workspace
 	Raw       string
 	Base      string // "." for module root, or cleaned module-relative / full path without "/..."
 	Recursive bool
@@ -88,8 +91,24 @@ func ResolvePkgSpec(modPath, spec string) string {
 	return p.Resolve(modPath)
 }
 
+// Explicit ./ selectors refer to checkout directories. Bare selectors
+// matching a member import path take precedence over directory names.
+func (p PkgPattern) relative() bool {
+	if p.work == nil {
+		return false
+	}
+	_, full := p.work.ModuleForImport(p.Base)
+	return !full || strings.HasPrefix(strings.ReplaceAll(p.Raw, "\\", "/"), "./")
+}
+
 // Resolve returns the full base import path for p under modPath.
 func (p PkgPattern) Resolve(modPath string) string {
+	if p.work != nil {
+		if p.relative() {
+			return p.work.Import(p.Base)
+		}
+		return p.Base
+	}
 	if p.Base == "." || p.Base == "" {
 		return modPath
 	}
@@ -101,6 +120,12 @@ func (p PkgPattern) Resolve(modPath string) string {
 
 // Canonical returns the canonical module-resolved string representation.
 func (p PkgPattern) Canonical(modPath string) string {
+	if p.relative() && p.Recursive {
+		if p.Base == "." {
+			return "./..."
+		}
+		return "./" + p.Base + "/..."
+	}
 	base := p.Resolve(modPath)
 	if p.Recursive {
 		if base == "" {
@@ -113,6 +138,12 @@ func (p PkgPattern) Canonical(modPath string) string {
 
 // Match reports whether importPath satisfies p under modPath.
 func (p PkgPattern) Match(importPath, modPath string) bool {
+	// A recursive checkout directory can span nested Use roots with
+	// unrelated import paths, or be above every member.
+	if p.relative() && p.Recursive {
+		dir := p.work.Dir(importPath)
+		return dir != "" && (p.Base == "." || dir == p.Base || strings.HasPrefix(dir, p.Base+"/"))
+	}
 	base := p.Resolve(modPath)
 	if !p.Recursive {
 		return importPath == base

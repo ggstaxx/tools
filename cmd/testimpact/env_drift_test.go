@@ -51,7 +51,7 @@ func TestEnvAndToolchainDrift(t *testing.T) {
 	for k := range env {
 		check("go env", k)
 	}
-	for _, dir := range []string{"cmd/testimpact", "cmd/testfast", "internal/indexfmt", "internal/config", "internal/worktree", "internal/runner", "internal/typeload", "internal/capability", "internal/verdict"} {
+	for _, dir := range []string{"cmd/testimpact", "cmd/testfast", "internal/indexfmt", "internal/config", "internal/worktree", "internal/runner", "internal/workspace", "internal/typeload", "internal/capability", "internal/verdict"} {
 		paths, err := filepath.Glob(filepath.Join("../..", dir, "*.go"))
 		if err != nil || len(paths) == 0 {
 			t.Fatalf("scan %s: %v", dir, err)
@@ -114,13 +114,16 @@ func envArgs(e ast.Expr, depth int) []string {
 		}
 		return args
 	case *ast.CallExpr:
+		if identName(x.Fun) == "SingleModeEnv" {
+			return []string{"GOWORK=off"}
+		}
 		if identName(x.Fun) == "append" {
 			for _, v := range x.Args {
 				args = append(args, next(v)...)
 			}
 			return args
 		}
-		if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Environ" {
+		if sel, ok := x.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Environ" || identName(sel.X) == "workspace" && sel.Sel.Name == "SingleModeEnv" || sel.Sel.Name == "Env" && identName(sel.X) == "w") {
 			return nil
 		}
 	}
@@ -188,6 +191,9 @@ func auditEnvFile(t *testing.T, fs *token.FileSet, f *ast.File, check func(strin
 					check(where, k)
 				}
 			case "command", "Command", "CommandContext":
+				if filepath.Base(pos.Filename) == "workspace.go" && len(x.Args) > 3 && identName(x.Args[2]) == "kind" {
+					return true
+				}
 				args := x.Args
 				if name == "command" || name == "CommandContext" {
 					args = args[1:]
@@ -242,6 +248,17 @@ func auditEnvFile(t *testing.T, fs *token.FileSet, f *ast.File, check func(strin
 				}
 				rhs := x.Rhs[i]
 				// Forwarded worktree slices and the caller-supplied runner environment.
+				if filepath.Base(pos.Filename) == "run.go" {
+					if c, ok := rhs.(*ast.CallExpr); ok {
+						if sel, ok := c.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Env" {
+							continue
+						}
+					}
+				}
+				if filepath.Base(pos.Filename) == "identity.go" && identName(rhs) == "env" {
+					continue
+				}
+
 				if src, ok := rhs.(*ast.SelectorExpr); ok {
 					key := filepath.Base(pos.Filename) + ":" + identName(src.X) + "." + src.Sel.Name
 					if key == "run.go:o.Env" || key == "load.go:req.Env" || key == "changes.go:v.gitEnv" || key == "worktree.go:s.Env" || key == "worktree_test.go:s.Env" {

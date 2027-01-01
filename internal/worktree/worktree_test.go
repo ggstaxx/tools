@@ -62,7 +62,7 @@ func TestTake(t *testing.T) {
 	}
 	// Exact untracked, ignored and missing outputs are safe.
 	write("out/summary.md", "### Test Impact Plan (")
-	write("plan.json", "{\"schema_version\":5,\"mode\":\"full\"}")
+	write("plan.json", `{"schema_version":5,"scope":"single","symbol_key_version":2,"mode":"full"}`)
 
 	if got := take("out/summary.md", "plan.json", "missing.json"); got != committed {
 		t.Fatalf("excluded files changed the tree: %s", got)

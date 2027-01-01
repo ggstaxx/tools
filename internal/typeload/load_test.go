@@ -137,7 +137,7 @@ func TestTargetEnvironment(t *testing.T) {
  import "unsafe"
  const Width=unsafe.Sizeof(int(0))`,
 	})
-	req.Env = append(os.Environ(), "GOOS=linux", "GOARCH=386", "CGO_ENABLED=0")
+	req.Env = append(os.Environ(), "GOWORK=off", "GOOS=linux", "GOARCH=386", "CGO_ENABLED=0")
 	req.Tags = "enabled"
 	c, err := Load(t.Context(), req)
 	if err != nil {

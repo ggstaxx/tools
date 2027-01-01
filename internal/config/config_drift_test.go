@@ -18,6 +18,7 @@ func TestConfigFieldsDrift(t *testing.T) {
 		execOnly = "exec_only"
 	)
 	rules := map[string]struct{ class, mutation string }{
+		"workspace":               {index, "workspace: true"},
 		"version":                 {meta, "version: 1"},
 		"files":                   {meta, "files: {}"},
 		"deps":                    {meta, "deps: {}"},
@@ -106,7 +107,7 @@ func TestConfigFieldsDrift(t *testing.T) {
 			node["type"], node["minLength"] = "string", 1
 		case reflect.Bool:
 			node["type"] = "boolean"
-			if path == "tests.verdict_cache" {
+			if path == "tests.verdict_cache" || path == "workspace" {
 				node["default"] = false
 			}
 			if path == "files.default_ignore" || path == "tests.default_uncertain" {

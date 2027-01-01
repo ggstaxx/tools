@@ -2,6 +2,22 @@
 
 Lightweight Go developer & CI acceleration tools for large multi-package Go repositories.
 
+## Workspace migration (v0.7 development)
+
+Both tools set `GOWORK=off` by default. Repositories that rely on an ambient `go.work` should opt in with `-workspace` on both tools or add `workspace: true` to the repository’s `.github/testtools.yaml`. An explicit `-workspace=false` overrides that setting. Unset a conflicting `GOWORK` before opting in.
+
+```sh
+testimpact check-config -workspace
+testimpact index -workspace -out ../base.gz
+# After committing changes
+testimpact plan -workspace -index ../base.gz -out ../plan.json
+testfast -workspace -plan ../plan.json
+```
+
+The checkout must contain the workfile, all member modules and all local replacements. Use portable relative paths and prepare dependency checksums before running the tools. Workspace builds refuse updates to `go.work.sum`. A root `go.mod` is optional. The default `./...` includes every member. In config, use full import paths or repository-relative package selectors such as `./services/api/...`.
+
+Regenerate indexes and plans for schema 5. Workspace symbols use repository-relative paths. Changes to workspace or module metadata trigger a full run. Verdict caching and trace recording are disabled for every workspace, including a workspace with one member.
+
 ## v0.6.0 Migration Note
 
 Upgrade both tools together. `planfmt.SchemaVersion` and `indexfmt.SchemaVersion` are now **4**. Upgrade before adding `tests.spot_percent` or `tests.verdict_cache` because v0.5.0 binaries reject unknown config keys.

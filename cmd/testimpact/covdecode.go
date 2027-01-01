@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"sync"
 
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 type funcSpan struct {
@@ -35,6 +37,7 @@ type fileSpans struct {
 
 // astSpanIndex caches parsed top-level FuncDecl spans for repository Go files.
 type astSpanIndex struct {
+	work     *workspace.Workspace
 	repoRoot string
 	mu       sync.Mutex
 	files    map[string]*fileSpans
@@ -159,10 +162,17 @@ func parseTextfmtProfile(r io.Reader, modPath string, spans *astSpanIndex) ([]st
 		fileRef := loc[:colon]
 		spanPart := loc[colon+1:]
 
-		if !strings.HasPrefix(fileRef, modPrefix) {
+		relPath := strings.TrimPrefix(fileRef, modPrefix)
+		if w := spans.work; w != nil {
+			dir := w.Dir(path.Dir(fileRef))
+			if dir == "" || path.Clean(fileRef) != fileRef || strings.Contains(fileRef, "\\") {
+				uncertainSet["unmapped workspace coverage file "+fileRef] = struct{}{}
+				continue
+			}
+			relPath = path.Join(dir, path.Base(fileRef))
+		} else if !strings.HasPrefix(fileRef, modPrefix) {
 			continue
 		}
-		relPath := strings.TrimPrefix(fileRef, modPrefix)
 
 		sL, sC, eL, eC, ok := parseBlockSpan(spanPart)
 		if !ok {

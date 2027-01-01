@@ -315,7 +315,7 @@ func TestFailureEffectiveVariant(t *testing.T) {
 		t.Setenv("GOOS", env[0])
 		t.Setenv("GOARCH", env[1])
 		t.Setenv("GOFLAGS", env[2])
-		id, err := indexfmt.CurrentBuildIdentity(t.Context(), "", "")
+		id, err := indexfmt.CurrentBuildIdentity(t.Context(), "", "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

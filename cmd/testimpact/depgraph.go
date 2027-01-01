@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
 
@@ -87,7 +88,7 @@ func (m *listedModule) identity() string {
 // loadDepGraph lists the dependency closure of ./... (plus extraPkgs) in
 // modDir. root is the checkout root that relDir values are relative to.
 func loadDepGraph(ctx context.Context, diagnostics io.Writer, root, modDir, tags string, extraPkgs []string) (*depGraph, error) {
-	return listDepGraph(ctx, diagnostics, root, modDir, tags, append([]string{"./..."}, extraPkgs...))
+	return listDepGraph(ctx, diagnostics, root, modDir, tags, append(workspace.From(ctx).Patterns([]string{"./..."}), extraPkgs...))
 }
 
 func listDepGraph(ctx context.Context, diagnostics io.Writer, root, modDir, tags string, packages []string) (*depGraph, error) {
@@ -104,6 +105,7 @@ func listDepGraph(ctx context.Context, diagnostics io.Writer, root, modDir, tags
 		countList(ctx)
 		cmd := exec.CommandContext(ctx, "go", append(args, batch...)...)
 		cmd.Dir = modDir
+		workspace.From(ctx).Configure(cmd)
 		out, err := indexfmt.GoOutputTo(cmd, diagnostics)
 		if err != nil {
 			return nil, fmt.Errorf("go list -deps: %w", err)

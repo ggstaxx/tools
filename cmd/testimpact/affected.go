@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 type affectedCohort struct {
@@ -36,9 +37,15 @@ func runAffectedCmd(ctx context.Context, args []string) error {
 	file := fs.String("index", "", "coverage index")
 	filter := fs.String("pkg", "", "filter test package import paths by substring")
 	asJSON := fs.Bool("json", false, "write JSON")
+	scope := artifactFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	w, err := scope.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
 	if *file == "" || fs.NArg() == 0 {
 		return fmt.Errorf("affected requires -index and at least one query")
 	}
@@ -46,7 +53,10 @@ func runAffectedCmd(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	report := localAffected(ctx, idx, *file, fs.Args(), *filter)
+	if !w.Matches(idx.Scope, idx.WorkFileRel, idx.WorkspaceModules) {
+		return fmt.Errorf("index workspace scope mismatch")
+	}
+	report := localAffected(workspace.With(ctx, w), idx, *file, fs.Args(), *filter)
 	return report.write(os.Stdout, *asJSON)
 }
 
@@ -57,7 +67,7 @@ func localAffected(ctx context.Context, idx *Index, file string, queries []strin
 	head, gitErr := gitOutput(ctx, root, "rev-parse", "HEAD")
 	if err != nil || gitErr != nil || head != idx.BaseCommit || rel != idx.ModuleRel || requireCleanCheckout(ctx, root, file) != nil {
 		warning = "HEAD or worktree differs from the indexed checkout or could not be verified"
-	} else if ident, err := indexfmt.CurrentBuildIdentity(ctx, mod, idx.BuildIdentity.BuildTags); err != nil {
+	} else if ident, err := indexfmt.CurrentBuildIdentity(ctx, mod, idx.BuildIdentity.BuildTags, workspace.From(ctx).Env(nil)); err != nil {
 		warning = fmt.Sprintf("reverse dependency graph omitted: cannot verify local build identity: %v", err)
 	} else if ident != idx.BuildIdentity {
 		warning = "reverse dependency graph omitted: build identity mismatch between local checkout and index"
@@ -81,6 +91,13 @@ func queryAffected(idx *Index, g *depGraph, queries []string, filter string) aff
 		return affectedCohort{idx.Packages[c.PkgID], c.Name, c.Tests, c.UncertainReason}
 	}
 	seeds := map[string]bool{}
+	w := &workspace.Workspace{Modules: idx.WorkspaceModules}
+	ownerFor := func(file string) string {
+		if idx.Scope == workspace.Multi {
+			return w.Import(path.Dir(file))
+		}
+		return importPathForFile(idx.ModulePath, file)
+	}
 	for _, q := range queries {
 		var pkg, file string
 		switch {
@@ -90,18 +107,21 @@ func queryAffected(idx *Index, g *depGraph, queries []string, filter string) aff
 			file = path.Clean(q)
 		case strings.HasPrefix(q, "./"):
 			pkg = path.Join(idx.ModulePath, q)
-		case strings.HasPrefix(q, idx.ModulePath):
+			if idx.Scope == workspace.Multi {
+				pkg = w.Import(path.Clean(q))
+			}
+		case idx.Scope == workspace.Multi && w.Dir(q) != "" || idx.ModulePath != "" && strings.HasPrefix(q, idx.ModulePath):
 			pkg = q
 		}
 		if pkg != "" {
 			seeds[pkg] = true
 		}
 		if file != "" {
-			seeds[importPathForFile(idx.ModulePath, file)] = true
+			seeds[ownerFor(file)] = true
 		}
 		for sym, ids := range idx.Symbols {
 			src, name, _ := strings.Cut(sym, "::")
-			owner := importPathForFile(idx.ModulePath, src)
+			owner := ownerFor(src)
 			switch {
 			case strings.Contains(q, "::"):
 				if sym != q {

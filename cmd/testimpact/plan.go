@@ -18,15 +18,16 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 const defaultMaxStaleCommits = 20
 
 type planOptions struct {
+	workspace               *bool
 	diagnostics             io.Writer
 	pinned                  *Index
 	result                  *planfmt.Plan
@@ -53,6 +54,7 @@ type planOptions struct {
 func runPlanCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	var o planOptions
+	workspace.Flag(fs, &o.workspace)
 	fs.BoolVar(&o.noBaseGraph, "no-base-graph", false, "use a BASE checkout instead of the index graph")
 	fs.StringVar(&o.indexPath, "index", "", "path to gzipped tia-index.json.gz")
 	fs.StringVar(&o.configPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
@@ -102,14 +104,14 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	if _, _, err := o.resolveMode(0, false); err != nil {
 		return err
 	}
-	repoRoot, modRoot, modRel, err := resolveModuleLayout(ctx)
+	layout, err := openLayout(ctx, o.configPath, o.noConfig, o.workspace)
 	if err != nil {
 		return err
 	}
-	listDir, err := os.Getwd()
-	if err != nil {
-		listDir = modRoot
-	}
+	defer layout.work.Close()
+	ctx = workspace.With(ctx, layout.work)
+	repoRoot, modRoot, modRel, cfg := layout.root, layout.mod, layout.rel, layout.cfg
+	listDir, w := layout.listDir, layout.work
 	var targets map[string]listedPkg
 	if o.worktree {
 		for _, name := range repoRelFiles(repoRoot, o.outPath) {
@@ -119,8 +121,12 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		}
 	}
 	// Whatever goes wrong from here on, the answer is a plan that runs all.
-	plan := &planfmt.Plan{Scope: "single", SchemaVersion: planfmt.SchemaVersion, Mode: o.mode}
+	plan := &planfmt.Plan{SchemaVersion: planfmt.SchemaVersion, Mode: o.mode}
+	plan.Bind(w)
 	fallback := func(reason string) error {
+		if w != nil && targets == nil {
+			return fmt.Errorf("cannot enumerate workspace targets: %s", reason)
+		}
 		plan.Mode = "full"
 		plan.FallbackReason = reason
 		plan.Packages = make(map[string]planfmt.PackagePlan, len(targets))
@@ -149,7 +155,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		return nil
 	}
 
-	ident, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags)
+	ident, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags, w.Env(nil))
 	if err != nil {
 		return fallback(err.Error())
 	}
@@ -162,10 +168,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		return fallback(err.Error())
 	}
 	plan.ModulePath = modPath
-	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig, modRoot)
-	if err != nil {
-		return fallback(err.Error())
-	}
+
 	mode, percent, err := o.resolveMode(cfg.SpotPercent())
 	if err != nil {
 		return err
@@ -213,6 +216,9 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		}
 	}
 	lookup := newIndexLookup(idx)
+	if !w.Matches(idx.Scope, idx.WorkFileRel, idx.WorkspaceModules) {
+		return fallback("index workspace scope mismatch")
+	}
 	if idx.ModulePath != modPath || idx.ModuleRel != modRel {
 		return fallback("index module mismatch")
 	}
@@ -279,7 +285,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 				headListDir = filepath.Join(c.head.modDir, rel)
 			}
 		}
-		if targets, err = listTargets(ctx, o.diagnostics, headListDir, o.tags, patterns); err != nil {
+		if targets, err = listTargets(workspace.With(ctx, c.head.work), o.diagnostics, headListDir, o.tags, patterns); err != nil {
 			return fallback(fmt.Sprintf("list packages at head: %v", err))
 		}
 	}
@@ -734,6 +740,9 @@ func checkoutWorktree(ctx context.Context, repoRoot, sha, prefix string) (string
 
 func loadHeadTestSources(ctx context.Context, c *comparison, lp listedPkg) (map[string][]byte, error) {
 	pkgRel := strings.TrimPrefix(strings.TrimPrefix(lp.ImportPath, c.modPath), "/")
+	if w := workspace.From(ctx); w != nil {
+		pkgRel = w.Dir(lp.ImportPath)
+	}
 	out := make(map[string][]byte, len(lp.TestGoFiles)+len(lp.XTestGoFiles))
 	for _, name := range slices.Concat(lp.TestGoFiles, lp.XTestGoFiles) {
 		modFileRel := path.Join(pkgRel, name)

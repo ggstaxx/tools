@@ -6,6 +6,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "workspace": { "type": "boolean", "default": false },
     "version": {
       "type": "integer",
       "const": 1,

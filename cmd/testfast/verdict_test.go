@@ -45,7 +45,7 @@ func TestVerdictCLI(t *testing.T) {
 		"p_test.go": "package p\nimport \"testing\"\nfunc TestT(t *testing.T){if F()!=1{t.Fatal(\"broken\")}}\n",
 	})
 	base := commitFixture(t, dir)
-	id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "")
+	id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 const (
@@ -175,6 +176,7 @@ func list(ctx context.Context, root, tags string, packages []string, deps bool) 
 	args = append(args, "--")
 	cmd := exec.CommandContext(ctx, "go", append(args, packages...)...)
 	cmd.Dir = root
+	workspace.From(ctx).Configure(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("list verdict inputs: %w", err)

@@ -23,6 +23,7 @@ import (
 	"github.com/ggstaxx/tools/internal/planfmt"
 	"github.com/ggstaxx/tools/internal/runner"
 	"github.com/ggstaxx/tools/internal/verdict"
+	"github.com/ggstaxx/tools/internal/workspace"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
 
@@ -98,6 +99,7 @@ func (s *runSummary) execute(ctx context.Context, args []string, stdout, stderr 
 	fs.SetOutput(stderr)
 	p := planOptions{diagnostics: stderr}
 	o := runner.Options{Stdout: stdout, Stderr: stderr}
+	workspace.Flag(fs, &o.Workspace)
 	fs.StringVar(&p.indexPath, "index", "", "read-only index override unless -refresh")
 	refresh := fs.Bool("refresh", false, "authorize refreshing a missing or stale index override")
 	fs.StringVar(&p.baseRef, "base", "", "base revision (default HEAD for worktree, HEAD^1 otherwise)")
@@ -126,6 +128,10 @@ func (s *runSummary) execute(ctx context.Context, args []string, stdout, stderr 
 	v.Dir = os.Getenv("GGSTAXX_VERDICT_DIR")
 	v.Percent = 5
 	fs.BoolVar(&v.Enabled, "verdict-cache", false, "enable verdict cache")
+	fs.BoolVar(&v.Disable, "no-verdict-cache", false, "only revoke failed verdicts")
+	fs.StringVar(&v.Dir, "verdict-dir", v.Dir, "verdict store directory")
+	fs.StringVar(&v.In, "verdicts-in", "", "import a trusted verdict bundle")
+	fs.StringVar(&v.Out, "verdicts-out", "", "export executed clean passes")
 	fs.StringVar(&v.Check, "verdict-check", "shadow", "shadow, spot or trust")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -138,6 +144,7 @@ func (s *runSummary) execute(ctx context.Context, args []string, stdout, stderr 
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	p.modeSet, p.spotPercentSet = set["mode"], set["spot-percent"]
 	o.PartSet, o.RetrySet, v.Explicit = set["part"], set["retry"], set["verdict-cache"]
+	p.workspace = o.Workspace
 	p.tags, p.configPath, p.noConfig = o.Tags, o.ConfigPath, o.NoConfig
 	s.RequestedMode = p.mode
 	if o.MaxDepth < -1 {
@@ -184,11 +191,14 @@ func (s *runSummary) execute(ctx context.Context, args []string, stdout, stderr 
 	if o.Race || o.Short || o.Count != 1 {
 		return s.full(ctx, o, patterns, "selective execution requires -count=1 without -race or -short")
 	}
-	root, mod, rel, err := resolveModuleLayout(ctx)
+	layout, err := openLayout(ctx, o.ConfigPath, o.NoConfig, o.Workspace)
 	if err != nil {
 		return s.full(ctx, o, patterns, err.Error())
 	}
-	id, err := indexfmt.CurrentBuildIdentity(ctx, mod, o.Tags)
+	defer layout.work.Close()
+	ctx = workspace.With(ctx, layout.work)
+	root, mod, rel, cfg, w := layout.root, layout.mod, layout.rel, layout.cfg, layout.work
+	id, err := indexfmt.CurrentBuildIdentity(ctx, mod, o.Tags, w.Env(nil))
 	if err != nil {
 		return s.full(ctx, o, patterns, err.Error())
 	}
@@ -213,10 +223,7 @@ func (s *runSummary) execute(ctx context.Context, args []string, stdout, stderr 
 	if err != nil {
 		return s.full(ctx, o, patterns, err.Error())
 	}
-	cfg, err := config.Load(o.ConfigPath, root, o.NoConfig, mod)
-	if err != nil {
-		return err
-	}
+
 	p.maxStaleCommits = defaultMaxStaleCommits
 	if n, ok := cfg.MaxStaleCommits(); ok {
 		p.maxStaleCommits = max(n, 0)
@@ -228,7 +235,7 @@ func (s *runSummary) execute(ctx context.Context, args []string, stdout, stderr 
 	if !p.modeSet {
 		s.RequestedMode = mode
 	}
-	repo := runCheckout{root: root, mod: mod, rel: rel, path: path, id: id, cfg: cfg}
+	repo := runCheckout{work: w, root: root, mod: mod, rel: rel, path: path, id: id, cfg: cfg}
 	p.pinned, s.IndexAction, err = repo.index(ctx, p, o, *refresh)
 	if err != nil {
 		return s.full(ctx, o, patterns, err.Error())
@@ -290,6 +297,7 @@ func (s *runSummary) run(ctx context.Context, o runner.Options, patterns []strin
 }
 
 type runCheckout struct {
+	work                 *workspace.Workspace
 	root, mod, rel, path string
 	cfg                  *config.Config
 	id                   indexfmt.BuildIdentity
@@ -301,9 +309,13 @@ func (r runCheckout) cachePath() (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	for _, field := range []string{"testimpact-run-v1", "single", r.root, r.path, r.rel, r.id.Digest(), r.cfg.IndexDigest(r.path), "./...", "count",
+	symbol := indexfmt.CurrentSymbolKeyVersion
+	if r.work != nil {
+		symbol = workspace.SymbolVersion
+	}
+	for _, field := range []string{"testimpact-run-v1", r.work.Scope(), r.work.Key(), r.root, r.path, r.rel, r.id.Digest(), r.cfg.IndexDigest(r.path), r.work.CoverPkg(), "count",
 		strconv.Itoa(defaultMaxCohortTests), strconv.Itoa(indexfmt.SchemaVersion),
-		strconv.Itoa(indexfmt.CurrentSymbolKeyVersion), strconv.Itoa(indexfmt.CurrentAnalysisVersion),
+		strconv.Itoa(symbol), strconv.Itoa(indexfmt.CurrentAnalysisVersion),
 		strconv.Itoa(indexfmt.CurrentCapabilityRulesVersion), strconv.Itoa(indexfmt.CurrentGraphSnapshotVersion),
 	} {
 		fmt.Fprintf(h, "%d:%s", len(field), field)
@@ -312,7 +324,7 @@ func (r runCheckout) cachePath() (string, error) {
 }
 
 func (r runCheckout) matches(idx *Index) bool {
-	return idx != nil && idx.Scope == "single" && idx.ModulePath == r.path && idx.ModuleRel == r.rel && idx.BuildIdentity == r.id && idx.ConfigDigest == r.cfg.IndexDigest(r.path)
+	return idx != nil && r.work.Matches(idx.Scope, idx.WorkFileRel, idx.WorkspaceModules) && idx.ModulePath == r.path && idx.ModuleRel == r.rel && idx.BuildIdentity == r.id && idx.ConfigDigest == r.cfg.IndexDigest(r.path)
 }
 
 func (r runCheckout) index(ctx context.Context, p planOptions, o runner.Options, refresh bool) (*Index, string, error) {
@@ -397,7 +409,12 @@ func (r runCheckout) index(ctx context.Context, p planOptions, o runner.Options,
 		mod := joinModDir(dir, r.rel)
 		idx = new(Index)
 		fmt.Fprintf(o.Stderr, "testimpact run: collecting coverage at %s\n", shortSHA(p.headRef))
-		if err := buildIndexAt(ctx, opts, []string{"./..."}, dir, mod, r.rel, mod, r.cfg, idx); err != nil {
+		base, err := r.work.Rebase(ctx, dir)
+		if err != nil {
+			return err
+		}
+		defer base.Close()
+		if err := buildIndexAt(workspace.With(ctx, base), opts, []string{"./..."}, dir, mod, r.rel, mod, r.cfg, idx); err != nil {
 			return err
 		}
 		if err := checkRunInventory(idx); err != nil {

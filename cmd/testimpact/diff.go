@@ -25,6 +25,7 @@ import (
 
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
 
@@ -770,6 +771,7 @@ type pkgGraphNode struct {
 }
 
 type pkgGraph struct {
+	work       *workspace.Workspace
 	modPath    string
 	modRel     string
 	nodes      map[string]*pkgGraphNode
@@ -788,6 +790,12 @@ func loadPkgGraph(ctx context.Context, diagnostics io.Writer, modDir, modPath, m
 	for _, bc := range cfg.BinaryConsumers() {
 		bin := config.ResolvePkgSpec(modPath, bc.Binary)
 		rel := strings.TrimPrefix(strings.TrimPrefix(bin, modPath), "/")
+		if w := workspace.From(ctx); w != nil {
+			rel = w.Dir(bin)
+			if rel == "" {
+				return nil, fmt.Errorf("binary %q outside workspace", bin)
+			}
+		}
 		fi, err := os.Stat(filepath.Join(modDir, filepath.FromSlash(rel)))
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
@@ -809,10 +817,13 @@ func listPkgGraph(ctx context.Context, diagnostics io.Writer, root, modDir, modP
 		args = append(args, "-tags", tags)
 	}
 	var nodes []pkgGraphNode
-	for _, batch := range indexfmt.GoListBatches(append([]string{"./..."}, bins...)) {
+	w := workspace.From(ctx)
+	seen := map[string]bool{}
+	for _, batch := range indexfmt.GoListBatches(append(w.Patterns([]string{"./..."}), bins...)) {
 		countList(ctx)
 		cmd := exec.CommandContext(ctx, "go", append(args, batch...)...)
 		cmd.Dir = modDir
+		workspace.From(ctx).Configure(cmd)
 		out, err := indexfmt.GoOutputTo(cmd, diagnostics)
 		if err != nil {
 			return nil, fmt.Errorf("go list -test package graph: %w", err)
@@ -828,16 +839,28 @@ func listPkgGraph(ctx context.Context, diagnostics io.Writer, root, modDir, modP
 			n.RelDir = worktree.ResolvedRel(root, n.Dir)
 			// A real command can itself have a path ending in ".test".
 			// Only the synthetic main's ID differs from its source directory.
-			if n.Name == "main" && strings.HasSuffix(n.ImportPath, ".test") && n.RelDir != path.Join(".", modRel, strings.TrimPrefix(n.ImportPath, modPath)) {
+			expected := path.Join(".", modRel, strings.TrimPrefix(n.ImportPath, modPath))
+			if w != nil {
+				expected = w.Dir(n.ImportPath)
+			}
+			if n.Name == "main" && strings.HasSuffix(n.ImportPath, ".test") && n.RelDir != expected {
 				continue
 			}
 			if n.RelDir == "" {
 				return nil, fmt.Errorf("package %s outside checkout", n.ImportPath)
 			}
-			nodes = append(nodes, n)
+			if err := w.CheckPackage(n.ImportPath, n.Dir); err != nil {
+				return nil, err
+			}
+			if !seen[n.ImportPath] {
+				nodes = append(nodes, n)
+				seen[n.ImportPath] = true
+			}
 		}
 	}
-	return buildPkgGraphWithModRel(modPath, modRel, nodes), nil
+	g := buildPkgGraphWithModRel(modPath, modRel, nodes)
+	g.work = w
+	return g, nil
 }
 
 func (g *pkgGraph) knownPackages() []string {

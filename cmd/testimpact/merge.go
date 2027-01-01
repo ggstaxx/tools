@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"reflect"
@@ -16,9 +17,15 @@ func runMergeCmd(args []string) error {
 	fs := flag.NewFlagSet("merge", flag.ContinueOnError)
 	outPath := fs.String("out", "tia-index.json.gz", "output path for merged gzipped index")
 	expect := fs.String("expect-shards", "", "comma-separated shard names that must all be present")
+	scope := artifactFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	w, err := scope.open(context.Background())
+	if err != nil {
+		return err
+	}
+	defer w.Close()
 	inputs := fs.Args()
 	if len(inputs) == 0 {
 		return fmt.Errorf("merge requires at least one shard index path")
@@ -29,6 +36,9 @@ func runMergeCmd(args []string) error {
 		idx, err := indexfmt.ReadIndex(path)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", path, err)
+		}
+		if !w.Matches(idx.Scope, idx.WorkFileRel, idx.WorkspaceModules) {
+			return fmt.Errorf("shard workspace scope mismatch")
 		}
 		shards = append(shards, idx)
 	}
@@ -103,6 +113,9 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 			if !slices.Equal(graph.Binaries, in.BaseGraph.Binaries) || !reflect.DeepEqual(a.nodes, b.nodes) || !reflect.DeepEqual(ad.raw, bd.raw) {
 				return nil, fmt.Errorf("shard %d base graph mismatch", si)
 			}
+		}
+		if in.Scope != ref.Scope || in.WorkFileRel != ref.WorkFileRel || !slices.Equal(in.WorkspaceModules, ref.WorkspaceModules) {
+			return nil, fmt.Errorf("shard %d workspace scope mismatch", si)
 		}
 		if in.ModulePath != ref.ModulePath || in.ModuleRel != ref.ModuleRel {
 			return nil, fmt.Errorf("shard %d module mismatch", si)

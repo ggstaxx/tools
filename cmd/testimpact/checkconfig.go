@@ -12,6 +12,7 @@ import (
 	"github.com/ggstaxx/tools/internal/capability"
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/workspace"
 )
 
 func runCheckConfigCmd(ctx context.Context, args []string) error {
@@ -32,20 +33,21 @@ func checkConfigWithWriters(ctx context.Context, args []string, out, diagnostics
 	cfgPath := fs.String("config", "", "path to repository config (.yaml, .yml, or .json)")
 	noConfig := fs.Bool("no-config", false, "ignore auto-discovered config files and check built-in defaults")
 	tags := fs.String("tags", "", "build tags used when listing module packages")
+	var override *bool
+	workspace.Flag(fs, &override)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if !*audit && (*suggest || *strict || *indexPath != "") {
 		return fmt.Errorf("-suggest, -strict and -index require -audit")
 	}
-	repoRoot, modRoot, modRel, err := resolveModuleLayout(ctx)
+	layout, err := openLayout(ctx, *cfgPath, *noConfig, override)
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load(*cfgPath, repoRoot, *noConfig, modRoot)
-	if err != nil {
-		return err
-	}
+	defer layout.work.Close()
+	ctx = workspace.With(ctx, layout.work)
+	repoRoot, modRoot, modRel, cfg := layout.root, layout.mod, layout.rel, layout.cfg
 	modPath, err := modulePath(ctx, modRoot)
 	if err != nil {
 		return err
@@ -100,7 +102,7 @@ func collectAudit(ctx context.Context, graph *pkgGraph, cfg *config.Config, root
 		if err != nil {
 			return auditReport{}, err
 		}
-		if idx.ModulePath != graph.modPath || idx.ModuleRel != graph.modRel {
+		if !workspace.From(ctx).Matches(idx.Scope, idx.WorkFileRel, idx.WorkspaceModules) || idx.ModulePath != graph.modPath || idx.ModuleRel != graph.modRel {
 			return auditReport{}, fmt.Errorf("audit index module mismatch")
 		}
 		for i, hits := range coveredSymbols(idx) {

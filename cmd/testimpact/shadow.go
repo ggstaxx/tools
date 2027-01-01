@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -34,9 +35,15 @@ func runShadowCmd(args []string) error {
 	eventsPath := fs.String("events", "", "path to testfast -events JSONL")
 	summaryPath := fs.String("summary", "", "optional Markdown summary path (e.g. $GITHUB_STEP_SUMMARY)")
 	failOnMiss := fs.Bool("fail-on-miss", false, "exit non-zero if any failure was missed by the plan")
+	scope := artifactFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	w, err := scope.open(context.Background())
+	if err != nil {
+		return err
+	}
+	defer w.Close()
 	if *planPath == "" || *eventsPath == "" {
 		return fmt.Errorf("shadow requires -plan and -events")
 	}
@@ -44,6 +51,9 @@ func runShadowCmd(args []string) error {
 	plan, err := planfmt.ReadPlan(*planPath)
 	if err != nil {
 		return fmt.Errorf("read plan: %w", err)
+	}
+	if !w.Matches(plan.Scope, plan.WorkFileRel, plan.WorkspaceModules) {
+		return fmt.Errorf("plan workspace scope mismatch")
 	}
 	events, manifest, err := planfmt.ReadEventsAndManifest(*eventsPath)
 	rep := evaluateShadow(plan, events)
@@ -74,7 +84,7 @@ func validateShadowRun(plan *planfmt.Plan, events []planfmt.TestEvent, m *planfm
 	switch {
 	case m == nil:
 		return fmt.Errorf("missing final run_manifest")
-	case cmp.Or(plan.Scope, "single") != "single" || cmp.Or(m.Scope, "single") != "single":
+	case plan.Scope != m.Scope || plan.WorkspaceVersion != m.WorkspaceVersion || plan.SymbolKeyVersion != m.SymbolKeyVersion || plan.WorkFileRel != m.WorkFileRel || !slices.Equal(plan.WorkspaceModules, m.WorkspaceModules):
 		return fmt.Errorf("unsupported plan or manifest scope")
 	case m.SchemaVersion != planfmt.SchemaVersion:
 		return fmt.Errorf("unsupported manifest schema %d", m.SchemaVersion)

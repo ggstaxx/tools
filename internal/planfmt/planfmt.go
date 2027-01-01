@@ -14,7 +14,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ggstaxx/tools/internal/workspace"
 )
+
+type WorkspaceModule = workspace.Module
 
 const (
 	// SchemaVersion is the on-disk schema version for plans and run manifests.
@@ -30,6 +34,11 @@ const (
 
 // Plan describes how testfast should compile or execute each package.
 type Plan struct {
+	WorkspaceVersion int               `json:"workspace_version"`
+	WorkFileRel      string            `json:"work_file_rel,omitempty"`
+	WorkspaceModules []WorkspaceModule `json:"workspace_modules,omitempty"`
+	SymbolKeyVersion int               `json:"symbol_key_version"`
+
 	Scope                   string                 `json:"scope,omitempty"`
 	SchemaVersion           int                    `json:"schema_version"`
 	Mode                    string                 `json:"mode"` // "spot" | "impact" | "full" | "shadow"
@@ -100,6 +109,11 @@ type TestEvent struct {
 
 // RunManifest is the final events.jsonl record (status "run_manifest").
 type RunManifest struct {
+	WorkspaceVersion int               `json:"workspace_version"`
+	WorkFileRel      string            `json:"work_file_rel,omitempty"`
+	WorkspaceModules []WorkspaceModule `json:"workspace_modules,omitempty"`
+	SymbolKeyVersion int               `json:"symbol_key_version"`
+
 	Preflight           bool                `json:"preflight,omitempty"`
 	OmittedPackages     []string            `json:"omitted_packages,omitempty"`
 	OmissionReasons     map[string]string   `json:"omission_reasons,omitempty"`
@@ -125,9 +139,7 @@ func (p *Plan) Selective() bool { return p != nil && (p.Mode == "impact" || p.Mo
 func ComputePlanDigest(p *Plan) string {
 	copyPlan := *p
 	copyPlan.PlanDigest = ""
-	if copyPlan.Scope == "" {
-		copyPlan.Scope = "single"
-	}
+	copyPlan.normalizeSingle()
 	data, _ := json.Marshal(copyPlan)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
@@ -162,9 +174,6 @@ func readPlanFile(path string) (*Plan, error) {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, fmt.Errorf("decode plan: %w", err)
 	}
-	if p.Scope == "" {
-		p.Scope = "single"
-	}
 	return &p, nil
 }
 
@@ -173,8 +182,22 @@ func ValidatePlan(p *Plan) error {
 	if p == nil {
 		return fmt.Errorf("missing plan")
 	}
-	if p.Scope != "" && p.Scope != "single" {
-		return fmt.Errorf("unsupported plan scope %q", p.Scope)
+	if err := workspace.Validate(p.Scope, p.WorkFileRel, p.WorkspaceModules, p.WorkspaceVersion, p.SymbolKeyVersion); err != nil {
+		return err
+	}
+	if p.Scope == workspace.Multi {
+		if p.PlanDigest != "" && p.PlanDigest != ComputePlanDigest(p) || p.Selective() && p.PlanDigest == "" {
+			return fmt.Errorf("missing or mismatched workspace plan digest")
+		}
+		w := &workspace.Workspace{Modules: p.WorkspaceModules}
+		if p.ModulePath != "" {
+			return fmt.Errorf("unexpected module path on workspace plan")
+		}
+		for pkg := range p.Packages {
+			if w.Dir(pkg) == "" {
+				return fmt.Errorf("package outside workspace: %s", pkg)
+			}
+		}
 	}
 	if p.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("unsupported plan schema_version %d (want %d)", p.SchemaVersion, SchemaVersion)
@@ -238,9 +261,7 @@ func WritePlan(path string, p *Plan) error {
 		return err
 	}
 	copyPlan := *p
-	if copyPlan.Scope == "" {
-		copyPlan.Scope = "single"
-	}
+	copyPlan.normalizeSingle()
 	data, err := json.MarshalIndent(copyPlan, "", "  ")
 	if err != nil {
 		return err
@@ -327,8 +348,11 @@ func WriteEventsJSONLWithManifest(path string, events []TestEvent, m RunManifest
 	if m.Scope == "" {
 		m.Scope = "single"
 	}
-	if m.Scope != "single" {
-		return fmt.Errorf("unsupported manifest scope %q", m.Scope)
+	if m.Scope == "single" && m.SymbolKeyVersion == 0 {
+		m.SymbolKeyVersion = 2
+	}
+	if err := workspace.Validate(m.Scope, m.WorkFileRel, m.WorkspaceModules, m.WorkspaceVersion, m.SymbolKeyVersion); err != nil {
+		return err
 	}
 	m.SchemaVersion = SchemaVersion
 	m.EventCount = len(events)
@@ -411,11 +435,8 @@ func ReadEventsAndManifest(path string) ([]TestEvent, *RunManifest, error) {
 			if err := json.Unmarshal(raw, &manifest); err != nil {
 				return nil, nil, err
 			}
-			if manifest.Scope == "" {
-				manifest.Scope = "single"
-			}
-			if manifest.Scope != "single" {
-				return nil, nil, fmt.Errorf("unsupported manifest scope %q", manifest.Scope)
+			if err := workspace.Validate(manifest.Scope, manifest.WorkFileRel, manifest.WorkspaceModules, manifest.WorkspaceVersion, manifest.SymbolKeyVersion); err != nil {
+				return nil, nil, err
 			}
 			continue
 		}
@@ -599,4 +620,28 @@ func WriteJUnitXML(path string, events []TestEvent) error {
 		return err
 	}
 	return nil
+}
+
+func (p *Plan) normalizeSingle() {
+	if p.Scope == "" {
+		p.Scope = workspace.Single
+	}
+	if p.Scope == workspace.Single && p.SymbolKeyVersion == 0 {
+		p.SymbolKeyVersion = 2
+	}
+}
+
+func (p *Plan) Bind(w *workspace.Workspace) {
+	p.Scope = w.Scope()
+	p.SymbolKeyVersion = 2
+	if w != nil {
+		p.WorkFileRel, p.WorkspaceModules, p.WorkspaceVersion, p.SymbolKeyVersion = w.WorkFileRel, w.Modules, workspace.Version, workspace.SymbolVersion
+	}
+}
+func (m *RunManifest) Bind(w *workspace.Workspace) {
+	m.Scope = w.Scope()
+	m.SymbolKeyVersion = 2
+	if w != nil {
+		m.WorkFileRel, m.WorkspaceModules, m.WorkspaceVersion, m.SymbolKeyVersion = w.WorkFileRel, w.Modules, workspace.Version, workspace.SymbolVersion
+	}
 }
