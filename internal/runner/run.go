@@ -114,8 +114,6 @@ func (o Options) command(ctx context.Context, name string, args ...string) *exec
 			cmd.Dir = o.work.Root
 		}
 		o.work.Configure(cmd)
-	} else if name != "git" {
-		cmd.Env = o.work.Env(o.Env)
 	}
 	return cmd
 }
@@ -229,7 +227,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	}
 	o.filterHasTail = filter.hasTail
 	repoRoot, modRoot := o.discoverRoots(ctx)
-	cfg, err := config.Load(o.ConfigPath, repoRoot, o.NoConfig, modRoot)
+	cfg, err := config.LoadForScope(o.ConfigPath, repoRoot, o.NoConfig, o.Workspace, modRoot)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -239,7 +237,30 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	}
 	defer o.work.Close()
 	ctx = workspace.With(ctx, o.work)
+	plan := o.Plan
+	var fallback string
+	if o.HasPlan {
+		if o.PlanLoadErr == nil {
+			o.PlanLoadErr = planfmt.ValidatePlan(plan)
+			if o.PlanLoadErr == nil && o.work == nil && plan.Scope == workspace.Multi {
+				return RunResult{}, errors.New("workspace plan requires -workspace")
+			}
+			if o.PlanLoadErr == nil && !o.work.Matches(plan.Scope, plan.WorkFileRel, plan.WorkspaceModules) {
+				o.PlanLoadErr = errors.New("workspace scope mismatch")
+			}
+		}
+		if o.PlanLoadErr != nil {
+			fallback = o.PlanLoadErr.Error()
+			fmt.Fprintf(o.Stderr, "testfast: invalid plan %s (%v); failing open to full run\n", o.PlanPath, o.PlanLoadErr)
+			plan = nil
+		}
+	}
 	if o.work != nil {
+		if o.Env != nil {
+			if err := o.work.CheckGoFlags(ctx, o.Env); err != nil {
+				return RunResult{}, err
+			}
+		}
 		modRoot = o.work.Root
 		v := o.Verdicts
 		enabled, _ := cfg.VerdictCache()
@@ -310,21 +331,6 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 		p.bin = filepath.Join(dir, fmt.Sprintf("pkg_%04d%s", i, binExt))
 	}
 
-	plan := o.Plan
-	var fallback string
-	if o.HasPlan {
-		if o.PlanLoadErr == nil {
-			o.PlanLoadErr = planfmt.ValidatePlan(plan)
-			if o.PlanLoadErr == nil && !o.work.Matches(plan.Scope, plan.WorkFileRel, plan.WorkspaceModules) {
-				o.PlanLoadErr = errors.New("workspace scope mismatch")
-			}
-		}
-		if o.PlanLoadErr != nil {
-			fallback = o.PlanLoadErr.Error()
-			fmt.Fprintf(o.Stderr, "testfast: invalid plan %s (%v); failing open to full run\n", o.PlanPath, o.PlanLoadErr)
-			plan = nil
-		}
-	}
 	if vr != nil || plan.Selective() || !o.NoCache || o.EventsPath != "" {
 		o.identity, err = o.buildIdentity(ctx, modRoot)
 		if err != nil {

@@ -53,7 +53,7 @@ func openLayout(ctx context.Context, configPath string, noConfig bool, override 
 	if err != nil {
 		return l, err
 	}
-	l.cfg, err = config.Load(configPath, l.root, noConfig, l.mod)
+	l.cfg, err = config.LoadForScope(configPath, l.root, noConfig, override, l.mod)
 	if err != nil {
 		return l, err
 	}

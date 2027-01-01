@@ -4,7 +4,7 @@ Lightweight Go developer & CI acceleration tools for large multi-package Go repo
 
 ## Workspace migration (v0.7 development)
 
-Both tools set `GOWORK=off` by default. Repositories that rely on an ambient `go.work` should opt in with `-workspace` on both tools or add `workspace: true` to the repository’s `.github/testtools.yaml`. An explicit `-workspace=false` overrides that setting. Unset a conflicting `GOWORK` before opting in.
+Both tools set `GOWORK=off` on their own Go commands by default. Compiled tests inherit the caller’s environment, except that isolated checkouts drop an absolute `GOWORK` pointing back to the original checkout. Repositories that rely on an ambient `go.work` should opt in with `-workspace` on both tools or add `workspace: true` to the repository’s `.github/testtools.yaml`. An explicit `-workspace=false` overrides that setting. Unset a conflicting `GOWORK` before opting in.
 
 ```sh
 testimpact check-config -workspace
@@ -14,7 +14,9 @@ testimpact plan -workspace -index ../base.gz -out ../plan.json
 testfast -workspace -plan ../plan.json
 ```
 
-The checkout must contain the workfile, all member modules and all local replacements. Use portable relative paths and prepare dependency checksums before running the tools. Workspace builds refuse updates to `go.work.sum`. A root `go.mod` is optional. The default `./...` includes every member. In config, use full import paths or repository-relative package selectors such as `./services/api/...`.
+The checkout must contain the workfile, all member modules and all local replacements. Use portable relative paths and prepare dependency checksums before running the tools. Workspace builds follow Go’s vendor selection and use an overlay to prevent updates to `go.work.sum`. Remove any `-overlay` from `GOFLAGS` before enabling workspace mode. A root `go.mod` is optional. The default `./...` includes every member. In config, use full import paths or repository-relative package selectors such as `./services/api/...`.
+
+Workspace mode discovers configuration only at the repository root. A workspace plan requires workspace mode in `testfast`, even when invoked from a member.
 
 Regenerate indexes and plans for schema 5. Workspace symbols use repository-relative paths. Changes to workspace or module metadata trigger a full run. Verdict caching and trace recording are disabled for every workspace, including a workspace with one member.
 

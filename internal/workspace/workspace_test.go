@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-
+	"strings"
 	"testing"
 )
 
@@ -47,6 +47,15 @@ func TestDiscoverAndRebase(t *testing.T) {
 	defer b.Close()
 	if !slices.Equal(w.Modules, []Module{{"ex.test/root", "."}, {"ex.test/root/sub", "members/x"}}) || w.Key() != b.Key() {
 		t.Fatalf("unexpected manifest: %+v", w)
+	}
+	if got := w.Patterns([]string{"./...", "./members/...", "./members/x/..."}); !slices.Equal(got, []string{"./...", "./members/...", "./members/x/..."}) {
+		t.Fatalf("directory patterns: %v", got)
+	}
+	if got := w.Patterns([]string{"ex.test/root/..."}); !slices.Equal(got, []string{"./...", "./members/x/..."}) {
+		t.Fatalf("import prefix: %v", got)
+	}
+	if !slices.Contains(w.TestEnv(), "GOWORK="+filepath.Join(head, "go.work")) || slices.ContainsFunc(b.TestEnv(), func(v string) bool { return strings.HasPrefix(v, "GOWORK=") }) {
+		t.Fatal("test binaries should only inherit an absolute GOWORK in the original checkout")
 	}
 	if w.CoverPkg() != "ex.test/root/...,ex.test/root/sub/..." {
 		t.Fatal(w.CoverPkg())

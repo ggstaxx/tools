@@ -139,36 +139,55 @@ func Discover(rootDir string) string {
 	return ""
 }
 
-// Load reads and validates a config file. If path is empty and !noConfig, it
-// auto-discovers a default config under searchDirs (checked in order; duplicates
-// skipped). repoRoot is used to compute ConfigRelPath for global invalidation.
+// Load reads an explicit config or discovers one with the default scope.
 func Load(path, repoRoot string, noConfig bool, extraSearchDirs ...string) (*Config, error) {
+	return LoadForScope(path, repoRoot, noConfig, nil, extraSearchDirs...)
+}
+
+// LoadForScope determines workspace mode from the repository before looking
+// at module-local settings. Explicit -config and -no-config bypass discovery.
+func LoadForScope(path, repoRoot string, noConfig bool, override *bool, extraSearchDirs ...string) (*Config, error) {
 	if noConfig {
 		return Default(), nil
 	}
-	if path == "" {
-		dirs := make([]string, 0, 1+len(extraSearchDirs))
-		dirs = append(dirs, extraSearchDirs...)
-		dirs = append(dirs, repoRoot)
-		seen := make(map[string]struct{}, len(dirs))
-		for _, d := range dirs {
-			if d == "" {
-				continue
-			}
-			clean := filepath.Clean(d)
-			if _, ok := seen[clean]; ok {
-				continue
-			}
-			seen[clean] = struct{}{}
-			if found := Discover(clean); found != "" {
-				path = found
-				break
-			}
+	if path != "" {
+		return loadFile(path, repoRoot)
+	}
+	var root *Config
+	if file := Discover(repoRoot); file != "" {
+		var err error
+		root, err = loadFile(file, repoRoot)
+		if err != nil {
+			return nil, err
 		}
-		if path == "" {
-			return Default(), nil
+	} else {
+		root = Default()
+	}
+	mode := root.Workspace
+	if override != nil {
+		mode = override
+	}
+	if mode != nil && *mode {
+		return root, nil
+	}
+	for _, dir := range extraSearchDirs {
+		if dir == "" || filepath.Clean(dir) == filepath.Clean(repoRoot) {
+			continue
+		}
+		if file := Discover(dir); file != "" {
+			cfg, err := loadFile(file, repoRoot)
+			if err != nil {
+				return nil, err
+			}
+			// A member config cannot enable workspace mode for the checkout.
+			cfg.Workspace = mode
+			return cfg, nil
 		}
 	}
+	return root, nil
+}
+
+func loadFile(path, repoRoot string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)

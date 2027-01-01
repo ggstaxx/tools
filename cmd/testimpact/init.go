@@ -63,7 +63,7 @@ func initConfig(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load("", root, false, dir)
+	cfg, err := config.LoadForScope("", root, false, override, dir)
 	if err != nil {
 		cfg = config.Default()
 	}

@@ -73,7 +73,10 @@ func TestUnrelated(t *testing.T){}
 func TestWorkspaceSoundnessMutant(t *testing.T) {
 	fast := workspaceCLI(t)
 	t.Setenv("GOWORK", "")
+	t.Setenv("GOPROXY", "off")
 	files := workspaceFiles()
+	// A normal member requirement is satisfied by go.work without a replace.
+	files["modB/go.mod"] += "require ex.test/a v0.0.0\n"
 	r := newDemoRepo(t, files)
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -203,7 +206,12 @@ func TestWorkspaceChanges(t *testing.T) {
 
 func TestWorkspaceVerdictIsolation(t *testing.T) {
 	fast := workspaceCLI(t)
-	r := runRepo(t, map[string]string{"go.work": "go 1.27\nuse .\n", ".github/testtools.yaml": "workspace: true\ntests: {verdict_cache: true}\n"})
+	r := runRepo(t, map[string]string{
+		"go.work":                "go 1.27\nuse (\n .\n ./modB\n)\n",
+		".github/testtools.yaml": "tests: {verdict_cache: true}\n",
+		"modB/go.mod":            "module ex.test/b\ngo 1.27\n",
+		"modB/b_test.go":         "package b\nimport \"testing\"\nfunc TestB(t *testing.T){}\n",
+	})
 	t.Setenv("GOWORK", "")
 	dir := t.TempDir()
 	store := filepath.Join(dir, "verdict")
@@ -213,14 +221,14 @@ func TestWorkspaceVerdictIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	idx := readGraphIndex(t, r.index)
-	if len(idx.WorkspaceModules) != 1 || len(idx.Cohorts) != 1 || idx.Cohorts[0].CacheEligible {
+	if len(idx.WorkspaceModules) != 2 || len(idx.Cohorts) != 2 || idx.Cohorts[0].CacheEligible || idx.Cohorts[1].CacheEligible {
 		t.Fatal(idx.Cohorts)
 	}
 	out := fast(true, "-workspace", "-verdict-cache", "-verdict-check=trust", "-verdicts-in", filepath.Join(dir, "missing"), "-verdicts-out", filepath.Join(dir, "out"))
 	if !strings.Contains(out, "disabled in workspace") || strings.Contains(out, "cohort hits") {
 		t.Fatal(out)
 	}
-	fast(true, "-no-verdict-cache")
+	fast(true, "-workspace", "-no-verdict-cache")
 	s, d := runJSON(t, true, "-workspace", "-verdict-cache", "-verdict-check=trust", "-verdicts-in", filepath.Join(dir, "missing"), "-verdicts-out", filepath.Join(dir, "out"))
 	if s.IndexAction != "refreshed" || s.Cached != 0 || s.EffectiveMode != "impact" {
 		t.Fatalf("%+v %s", s, d)
@@ -234,9 +242,16 @@ func TestWorkspaceVerdictIsolation(t *testing.T) {
 		t.Fatalf("mixed cache %+v %s", s, d)
 	}
 	o := graphPlanOptions(r)
-	o.baseRef = "HEAD"
+	o.baseRef, o.workspace = r.git("rev-parse", "HEAD"), new(true)
+	r.write(map[string]string{"modB/b_test.go": "package b\nimport \"testing\"\nfunc TestB(t *testing.T){ t.Fatal(\"modB failed\") }\n"})
+	r.commit()
 	assertPlanParity(t, o, 0)
-	if out := fast(true, "-workspace=false", "-plan", o.outPath); !strings.Contains(out, "scope mismatch") {
+	for _, args := range [][]string{{"-plan", o.outPath}, {"-workspace=false", "-plan", o.outPath}} {
+		if out := fast(false, args...); !strings.Contains(out, "requires -workspace") || strings.Contains(out, "failing open") {
+			t.Fatal(out)
+		}
+	}
+	if out := fast(false, "-workspace", "-plan", o.outPath); !strings.Contains(out, "modB failed") {
 		t.Fatal(out)
 	}
 	o.workspace = new(bool)
@@ -301,4 +316,128 @@ func TestWorkspaceScopeValidation(t *testing.T) {
 		t.Fatalf("lost coverage: %v %v", reasons, err)
 	}
 
+}
+
+func TestWorkspaceNestedMembers(t *testing.T) {
+	fast := workspaceCLI(t)
+	t.Setenv("GOWORK", "")
+	t.Setenv("GOPROXY", "off")
+	r := newDemoRepo(t, map[string]string{
+		"go.work":                "go 1.27\nuse (\n .\n ./nested\n)\n",
+		".github/testtools.yaml": "workspace: true\n",
+		"go.mod":                 "module ex.test/root\ngo 1.27\nrequire ex.test/root/sub v0.0.0\nreplace ex.test/root/sub => ./sub\n",
+		"root_test.go":           "package root\nimport (\"testing\"; _ \"ex.test/root/sub\")\nfunc TestRoot(t *testing.T){}\n",
+		"nested/go.mod":          "module ex.test/member\ngo 1.27\n",
+		"nested/n_test.go":       "package nested\nimport \"testing\"\nfunc TestNested(t *testing.T){}\n",
+		"sub/go.mod":             "module ex.test/root/sub\ngo 1.27\n",
+		"sub/s.go":               "package sub\n",
+		"sub/s_test.go":          "package sub\nimport \"testing\"\nfunc TestNonMember(t *testing.T){ t.Fatal() }\n",
+	})
+	if got := readGraphIndex(t, r.index).Packages; !slices.Equal(got, []string{"ex.test/member", "ex.test/root"}) {
+		t.Fatal(got)
+	}
+	if out := fast(true, "-workspace", "./...", "./nested/..."); !strings.Contains(out, "2 packages") {
+		t.Fatal(out)
+	}
+}
+
+func TestWorkspaceVendor(t *testing.T) {
+	fast := workspaceCLI(t)
+	r := runRepo(t, map[string]string{
+		"go.work":    "go 1.27\nuse .\n",
+		"go.mod":     "module ex.test/m\ngo 1.27\nrequire ex.test/dep v0.0.0\nreplace ex.test/dep => ./dep\n",
+		"p.go":       "package p\nimport _ \"ex.test/dep\"\nfunc Value()int{return 1}\n",
+		"dep/go.mod": "module ex.test/dep\ngo 1.27\n",
+		"dep/dep.go": "package dep\n",
+	})
+	t.Setenv("GOWORK", "")
+	t.Setenv("GOFLAGS", "")
+	if out, err := exec.CommandContext(t.Context(), "go", "work", "vendor").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	r.write(map[string]string{"vendor/ex.test/dep/dep.go": "package dep\nfunc init(){ panic(\"vendored dependency\") }\n"})
+	r.commit()
+	for _, flags := range []string{"", "-mod=vendor"} {
+		t.Setenv("GOFLAGS", flags)
+		if out := fast(false, "-workspace"); !strings.Contains(out, "listing the tests") {
+			t.Fatalf("GOFLAGS=%q: %s", flags, out)
+		}
+		if err := runIndexCmd(t.Context(), []string{"-workspace", "-out", r.index}); err == nil || !strings.Contains(err.Error(), "list tests in ex.test/m") {
+			t.Fatalf("GOFLAGS=%q: %v", flags, err)
+		}
+	}
+}
+
+func TestWorkspaceOverlayConflict(t *testing.T) {
+	fast := workspaceCLI(t)
+	r := runRepo(t, map[string]string{"go.work": "go 1.27\nuse .\n", "ov.json": "{}"})
+	t.Setenv("GOWORK", "")
+	for _, flags := range []string{"-overlay=ov.json", "--overlay=ov.json", ""} {
+		t.Setenv("GOFLAGS", flags)
+		if flags == "" {
+			file := filepath.Join(t.TempDir(), "goenv")
+			writeFile(t, file, "GOFLAGS='-trimpath'\"--overlay=ov.json\"\n")
+			t.Setenv("GOENV", file)
+		}
+		if out := fast(false, "-workspace"); !strings.Contains(out, "GOFLAGS") || !strings.Contains(out, "-overlay") || strings.Contains(out, "ov.json") {
+			t.Fatal(out)
+		}
+		if err := runIndexCmd(t.Context(), []string{"-workspace", "-out", r.index}); err == nil || !strings.Contains(err.Error(), "-overlay") {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestWorkspaceMemberConfig(t *testing.T) {
+	fast := workspaceCLI(t)
+	t.Setenv("GOWORK", "")
+	files := workspaceFiles()
+	files["modB/.github/testtools.yaml"] = "workspace: false\ntests: {always_all: [ex.test/b]}\n"
+	r := newDemoRepo(t, files)
+	t.Chdir(filepath.Join(r.dir, "modB"))
+	for _, flags := range [][]string{nil, {"-workspace"}} {
+		if err := runIndexCmd(t.Context(), append([]string{"-out", r.index}, flags...)); err != nil {
+			t.Fatal(err)
+		}
+		idx := readGraphIndex(t, r.index)
+		if idx.Scope != "workspace" || !slices.Equal(idx.UnindexedPackages, []string{"ex.test/b/e2e"}) {
+			t.Fatalf("scope=%s unindexed=%v", idx.Scope, idx.UnindexedPackages)
+		}
+		if out := fast(true, flags...); !strings.Contains(out, "4 packages") {
+			t.Fatal(out)
+		}
+	}
+}
+
+func TestWorkspaceTestBinaryEnv(t *testing.T) {
+	fast := workspaceCLI(t)
+	r := runRepo(t, map[string]string{
+		"go.work": "go 1.27\nuse .\n",
+		"p_test.go": `package p
+import ("os"; "os/exec"; "path/filepath"; "testing")
+func TestMain(m *testing.M) {
+	if os.Getenv("GOWORK") != "" { panic("injected GOWORK") }
+	os.Exit(m.Run())
+}
+func TestBuild(t *testing.T) {
+	dir := t.TempDir()
+	for file, src := range map[string]string{"go.mod": "module ex.test/temp\ngo 1.27\n", "temp.go": "package temp\n"} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(src), 0600); err != nil { t.Fatal(err) }
+	}
+	cmd := exec.Command("go", "build", "./...")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil { t.Fatalf("%v: %s", err, out) }
+}
+`,
+	})
+	t.Setenv("GOWORK", "")
+	fast(true, "-workspace")
+	if err := runIndexCmd(t.Context(), []string{"-workspace", "-out", r.index}); err != nil {
+		t.Fatal(err)
+	}
+	// An isolated index build must not inherit HEAD's absolute workfile.
+	t.Setenv("GOWORK", filepath.Join(r.dir, "go.work"))
+	if s, diag := runJSON(t, true, "-workspace"); s.IndexAction != "refreshed" {
+		t.Fatalf("%+v %s", s, diag)
+	}
 }

@@ -317,3 +317,25 @@ func TestVerdictCache(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceConfigDiscovery(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	member := filepath.Join(root, "modB")
+	memberFile := filepath.Join(member, ".testtools.yaml")
+	writeConfigFile(t, memberFile, "tests: {always_all: [ex.test/b]}\n")
+	cfg, err := LoadForScope("", root, false, new(true), member)
+	if err != nil || cfg.SourcePath() != "" {
+		t.Fatalf("unexpected member fallback with -workspace: %s, %v", cfg.SourcePath(), err)
+	}
+	rootFile := filepath.Join(root, ".testtools.yaml")
+	writeConfigFile(t, rootFile, "workspace: true\ntests: {always_all: [ex.test/a]}\n")
+	cfg, err = Load("", root, false, member)
+	if err != nil || cfg.SourcePath() != rootFile || !cfg.IsAlwaysAllPackage("ex.test/a", "") {
+		t.Fatalf("missing root settings: %s, %v", cfg.SourcePath(), err)
+	}
+	cfg, err = LoadForScope("", root, false, new(false), member)
+	if err != nil || cfg.SourcePath() != memberFile {
+		t.Fatalf("missing single-module settings: %s, %v", cfg.SourcePath(), err)
+	}
+}

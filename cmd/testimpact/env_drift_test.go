@@ -123,7 +123,7 @@ func envArgs(e ast.Expr, depth int) []string {
 			}
 			return args
 		}
-		if sel, ok := x.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Environ" || identName(sel.X) == "workspace" && sel.Sel.Name == "SingleModeEnv" || sel.Sel.Name == "Env" && identName(sel.X) == "w") {
+		if sel, ok := x.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Environ" || identName(sel.X) == "workspace" && sel.Sel.Name == "SingleModeEnv" || (sel.Sel.Name == "Env" || sel.Sel.Name == "TestEnv") && identName(sel.X) == "w") {
 			return nil
 		}
 	}

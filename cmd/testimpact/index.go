@@ -579,9 +579,10 @@ func buildCoveredBinary(ctx context.Context, modRoot string, o indexOptions, bp 
 	args = append(args, bp.info.ImportPath)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = modRoot
-	workspace.From(ctx).Configure(cmd)
+	w := workspace.From(ctx)
+	w.Configure(cmd)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		if workspace.From(ctx) == nil {
+		if w == nil {
 			err = workspace.Hint(modRoot, err)
 		}
 		return fmt.Errorf("build covered test binary %s: %w\n%s", bp.info.ImportPath, err, indexfmt.RedactGoFlags(string(out)))
@@ -589,7 +590,7 @@ func buildCoveredBinary(ctx context.Context, modRoot string, o indexOptions, bp 
 
 	listCmd := exec.CommandContext(ctx, bp.bin, "-test.list", ".")
 	listCmd.Dir = bp.info.Dir
-	workspace.From(ctx).Configure(listCmd)
+	listCmd.Env = w.TestEnv()
 	listOut, err := listCmd.Output()
 	if err != nil {
 		return fmt.Errorf("list tests in %s: %w", bp.info.ImportPath, err)
@@ -629,7 +630,7 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 	cmd := exec.CommandContext(ctx, job.pkg.bin, args...)
 	cmd.Dir = job.pkg.info.Dir
 	w := workspace.From(ctx)
-	cmd.Env = setEnvVar(w.Env(nil), "GOCOVERDIR", childCovDir)
+	cmd.Env = setEnvVar(w.TestEnv(), "GOCOVERDIR", childCovDir)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	cmd.WaitDelay = 10 * time.Second
@@ -673,7 +674,6 @@ func executeAndDecodeCohort(ctx context.Context, workDir, modPath, covdataBin st
 	var syms, uncertainReasons []string
 	if w != nil && len(job.pkg.linkedMain) > 0 {
 		verify := exec.CommandContext(ctx, covdataBin, "pkglist", "-i="+covDir)
-		w.Configure(verify)
 		out, err := verify.Output()
 		if err != nil {
 			return cohortResult{err: fmt.Errorf("check workspace instrumentation: %w", err)}
@@ -829,7 +829,6 @@ func resolveCovdataBin(ctx context.Context, dir string) (string, error) {
 func decodeCoverDir(ctx context.Context, covdataBin, dir, modPath string, spans *astSpanIndex) (syms, uncertainReasons []string, err error) {
 	profPath := filepath.Join(dir, "profile.txt")
 	cmd := exec.CommandContext(ctx, covdataBin, "textfmt", "-i="+dir, "-o="+profPath)
-	workspace.From(ctx).Configure(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

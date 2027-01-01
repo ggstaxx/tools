@@ -47,6 +47,7 @@ type Workspace struct {
 	WorkFileRel string
 	Modules     []Module
 	temp        string
+	rebased     bool
 }
 
 type contextKey struct{}
@@ -170,31 +171,45 @@ func (w *Workspace) CheckPackage(pkg, dir string) error {
 	return nil
 }
 
-// Patterns expands ./... across every Use root, even without a root module.
-// Dot-prefixed selectors are repository-relative. Import paths stay literal.
+// Patterns lists directories relative to Root. Import wildcards can force
+// version lookups and include unrelated dependencies sharing a path prefix.
 func (w *Workspace) Patterns(patterns []string) []string {
 	if w == nil {
 		return patterns
 	}
 	var result []string
 	for _, p := range patterns {
-		if p == "..." || p == "./..." {
+		if p == "..." {
+			p = "./..."
+		}
+		prefix, recursive := strings.CutSuffix(p, "/...")
+		if !recursive {
+			result = append(result, p)
+			continue
+		}
+		if !strings.HasPrefix(p, "./") {
+			before := len(result)
 			for _, m := range w.Modules {
-				result = append(result, m.ModulePath+"/...")
+				if under(m.ModulePath, prefix) {
+					result = append(result, directoryPattern(m.ModuleRel))
+				}
+			}
+			if dir := w.Dir(prefix); dir != "" {
+				result = append(result, directoryPattern(dir))
+			} else if len(result) == before {
+				result = append(result, p)
 			}
 			continue
 		}
-		if strings.HasPrefix(p, "./") && strings.HasSuffix(p, "/...") {
-			dir := path.Clean(strings.TrimSuffix(p, "/..."))
-			before := len(result)
-			for _, m := range w.Modules {
-				if under(m.ModuleRel, dir) {
-					result = append(result, m.ModulePath+"/...")
-				}
+		dir := path.Clean(prefix)
+		before := len(result)
+		for _, m := range w.Modules {
+			if dir == "." || under(m.ModuleRel, dir) {
+				result = append(result, directoryPattern(m.ModuleRel))
 			}
-			if len(result) > before && w.Import(dir) == "" {
-				continue
-			}
+		}
+		if len(result) > before && (dir == "." || w.Import(dir) == "") {
+			continue
 		}
 		result = append(result, p)
 	}
@@ -202,7 +217,27 @@ func (w *Workspace) Patterns(patterns []string) []string {
 	return slices.Compact(result)
 }
 
-func (w *Workspace) CoverPkg() string { return strings.Join(w.Patterns([]string{"./..."}), ",") }
+func directoryPattern(dir string) string {
+	if dir == "." {
+		return "./..."
+	}
+	return "./" + dir + "/..."
+}
+
+// CoverPatterns selects linked imports, including those in other members.
+func (w *Workspace) CoverPatterns() []string {
+	if w == nil {
+		return []string{"./..."}
+	}
+	patterns := make([]string, len(w.Modules))
+	for i, m := range w.Modules {
+		patterns[i] = m.ModulePath + "/..."
+	}
+	slices.Sort(patterns)
+	return patterns
+}
+
+func (w *Workspace) CoverPkg() string { return strings.Join(w.CoverPatterns(), ",") }
 
 func SingleModeEnv() []string                  { return pinned(nil, "off") }
 func WorkspaceEnv(workFileAbs string) []string { return pinned(nil, workFileAbs) }
@@ -216,6 +251,9 @@ func pinned(env []string, file string) []string {
 		if !strings.EqualFold(k, "GOWORK") {
 			out = append(out, v)
 		}
+	}
+	if file == "" {
+		return out
 	}
 	return append(out, "GOWORK="+file)
 }
@@ -231,20 +269,62 @@ func (w *Workspace) Env(env []string) []string {
 	return pinned(env, file)
 }
 
-// Readonly alone still permits writes to go.work.sum. An overlay of only
-// that file makes Go refuse missing sums without editing the checkout.
+// TestEnv preserves the caller's environment for compiled tests. A checkout
+// created by Rebase must not use the caller's absolute path back to HEAD.
+func (w *Workspace) TestEnv() []string {
+	if w != nil && w.rebased && filepath.IsAbs(os.Getenv("GOWORK")) {
+		return pinned(nil, "")
+	}
+	return os.Environ()
+}
+
+// CheckGoFlags includes settings persisted with go env -w. Go accepts only
+// one overlay, which we need to prevent writes to go.work.sum.
+func (w *Workspace) CheckGoFlags(ctx context.Context, env []string) error {
+	cmd := exec.CommandContext(ctx, "go", "env", "GOFLAGS")
+	cmd.Dir = w.Root
+	cmd.Env = w.Env(env)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("go env GOFLAGS: %w", err)
+	}
+	// GOFLAGS permits single or double quotes around entire flags. Keep
+	// embedded spaces in values such as -ldflags together.
+	const space = " \t\r\n"
+	for rest := strings.TrimLeft(string(out), space); rest != ""; rest = strings.TrimLeft(rest, space) {
+		var field string
+		if rest[0] == '\'' || rest[0] == '"' {
+			field, rest, _ = strings.Cut(rest[1:], rest[:1])
+		} else if i := strings.IndexAny(rest, space); i >= 0 {
+			field, rest = rest[:i], rest[i:]
+		} else {
+			field, rest = rest, ""
+		}
+		name, _, _ := strings.Cut(field, "=")
+		if name == "-overlay" || name == "--overlay" {
+			return errors.New("-workspace conflicts with -overlay in GOFLAGS")
+		}
+	}
+	return nil
+}
+
+// Go selects readonly or vendor in workspace mode, including explicit
+// GOFLAGS. The overlay prevents even readonly builds from updating sums.
 func (w *Workspace) BuildFlags() []string {
 	if w == nil {
 		return nil
 	}
-	return []string{"-mod=readonly", "-overlay=" + filepath.Join(w.temp, "overlay.json")}
+	return []string{"-overlay=" + filepath.Join(w.temp, "overlay.json")}
 }
 
 func (w *Workspace) Configure(cmd *exec.Cmd) {
-	cmd.Env = w.Env(cmd.Environ())
 	if w != nil && len(cmd.Args) > 1 && (cmd.Args[1] == "list" || cmd.Args[1] == "test") {
+		// Relative patterns and GOWORK must agree even for symlinked
+		// temporary roots (e.g. /var and /private/var on macOS).
+		cmd.Dir = w.Root
 		cmd.Args = slices.Insert(cmd.Args, 2, w.BuildFlags()...)
 	}
+	cmd.Env = w.Env(cmd.Environ())
 }
 
 func (w *Workspace) Close() {
@@ -342,6 +422,7 @@ func (w *Workspace) Rebase(ctx context.Context, root string) (*Workspace, error)
 		base.Close()
 		return nil, errors.New("workspace membership changed")
 	}
+	base.rebased = real != w.Root
 	return base, nil
 }
 
@@ -434,6 +515,9 @@ func load(ctx context.Context, root, rel string) (*Workspace, error) {
 	}
 	slices.SortFunc(w.Modules, func(a, b Module) int { return strings.Compare(a.ModulePath, b.ModulePath) })
 	if err = Validate(Multi, rel, w.Modules, Version, SymbolVersion); err != nil {
+		return nil, err
+	}
+	if err := w.CheckGoFlags(ctx, nil); err != nil {
 		return nil, err
 	}
 	sum := file + ".sum"
