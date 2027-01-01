@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -11,11 +12,18 @@ import (
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
-// ShadowReport summarizes miss detection between actual full test results and a TIA plan.
+// ShadowReport compares observed failures to the baseline impact selection.
 type ShadowReport struct {
-	TotalFailures  int                 `json:"total_failures"`
-	CaughtFailures int                 `json:"caught_failures"`
-	MissedFailures []planfmt.TestEvent `json:"missed_failures,omitempty"`
+	SampleOnly         bool                `json:"sample_only,omitempty"`
+	Incomplete         bool                `json:"incomplete"`
+	IncompleteReason   string              `json:"incomplete_reason,omitempty"`
+	FlakyTests         []planfmt.TestEvent `json:"flaky_tests,omitempty"`
+	SpotObservations   []planfmt.TestEvent `json:"spot_observations,omitempty"`
+	SpotContradictions []planfmt.TestEvent `json:"spot_contradictions,omitempty"`
+	SpotVerified       int                 `json:"spot_verified"`
+	TotalFailures      int                 `json:"total_failures"`
+	CaughtFailures     int                 `json:"caught_failures"`
+	MissedFailures     []planfmt.TestEvent `json:"missed_failures,omitempty"`
 }
 
 func runShadowCmd(args []string) error {
@@ -35,11 +43,15 @@ func runShadowCmd(args []string) error {
 	if err != nil {
 		return fmt.Errorf("read plan: %w", err)
 	}
-	events, err := planfmt.ReadEventsJSONL(*eventsPath)
-	if err != nil {
-		return fmt.Errorf("read events: %w", err)
-	}
+	events, manifest, err := planfmt.ReadEventsAndManifest(*eventsPath)
 	rep := evaluateShadow(plan, events)
+	if err == nil {
+		err = validateShadowRun(plan, events, manifest)
+	}
+	if err != nil {
+		rep.Incomplete = true
+		rep.IncompleteReason = err.Error()
+	}
 	out, _ := json.MarshalIndent(rep, "", "  ")
 	fmt.Println(string(out))
 	if *summaryPath != "" {
@@ -47,21 +59,102 @@ func runShadowCmd(args []string) error {
 			fmt.Fprintln(os.Stderr, "testimpact shadow: write summary:", err)
 		}
 	}
+	if rep.Incomplete {
+		return fmt.Errorf("incomplete shadow run: %s", rep.IncompleteReason)
+	}
 	if *failOnMiss && len(rep.MissedFailures) > 0 {
 		return fmt.Errorf("shadow evaluation detected %d missed failure(s)", len(rep.MissedFailures))
 	}
 	return nil
 }
 
-func evaluateShadow(plan *planfmt.Plan, events []planfmt.TestEvent) ShadowReport {
-	var rep ShadowReport
+func validateShadowRun(plan *planfmt.Plan, events []planfmt.TestEvent, m *planfmt.RunManifest) error {
+	switch {
+	case m == nil:
+		return fmt.Errorf("missing final run_manifest")
+	case m.SchemaVersion != planfmt.SchemaVersion:
+		return fmt.Errorf("unsupported manifest schema %d", m.SchemaVersion)
+	case plan.PlanDigest != "" && m.PlanDigest != plan.PlanDigest:
+		return fmt.Errorf("plan digest mismatch")
+	case m.PlanMode != "" && m.PlanMode != plan.Mode:
+		return fmt.Errorf("plan mode mismatch")
+	case !m.Completed:
+		return fmt.Errorf("run did not complete")
+	case m.Filtered:
+		return fmt.Errorf("filtered run")
+	case m.CachedCount != 0:
+		return fmt.Errorf("cached results")
+	case len(events) == 0 || m.EventCount != len(events):
+		return fmt.Errorf("empty or inconsistent event count")
+	case m.Count < 0:
+		return fmt.Errorf("invalid run count")
+	}
+	type key struct{ pkg, test string }
+	results := make(map[key]int)
+	failed := map[string]bool{}
 	for _, ev := range events {
+		if ev.Cached {
+			return fmt.Errorf("cached result for %s", ev.Package)
+		}
 		switch ev.Status {
-		case "fail", "build_fail", "panic", "timeout", "no_event":
+		case "build_fail", "panic", "timeout", "no_event":
+			if ev.Test == "" && ev.Parent == "" {
+				failed[ev.Package] = true
+			}
+		case "pass", "fail", "skip", "flaky":
 		default:
+			return fmt.Errorf("unknown event status %q", ev.Status)
+		}
+		if ev.Test != "" && (ev.Parent == "" || ev.Test == ev.Parent) {
+			results[key{ev.Package, ev.Test}]++
+		}
+	}
+	for pkg := range plan.Packages {
+		if _, ok := m.DiscoveredInventory[pkg]; !ok {
+			return fmt.Errorf("missing package %s", pkg)
+		}
+	}
+	for _, pkg := range slices.Sorted(maps.Keys(m.DiscoveredInventory)) {
+		if failed[pkg] {
 			continue
 		}
-		if ev.Status == "fail" && ev.Test != "" && ev.Parent != "" && ev.Test != ev.Parent {
+		expected := m.DiscoveredInventory[pkg]
+		// A spot run intentionally leaves part of the discovered inventory unexecuted.
+		if pp, ok := plan.Packages[pkg]; ok && plan.Mode == "spot" && pp.Mode != "all" {
+			expected = slices.Concat(pp.Tests, pp.SpotTests)
+		}
+		for _, test := range expected {
+			if results[key{pkg, test}] < max(1, m.Count) {
+				return fmt.Errorf("missing terminal result for %s %s", pkg, test)
+			}
+		}
+	}
+	return nil
+}
+
+func evaluateShadow(plan *planfmt.Plan, events []planfmt.TestEvent) ShadowReport {
+	rep := ShadowReport{SampleOnly: plan != nil && plan.Mode == "spot"}
+	for _, ev := range events {
+		if ev.Status == "flaky" {
+			rep.FlakyTests = append(rep.FlakyTests, ev)
+		}
+		if ev.Test != "" && ev.Parent != "" && ev.Test != ev.Parent {
+			continue
+		}
+		spot := rep.SampleOnly && (ev.SpotCheck || ev.Contradiction || slices.Contains(plan.Packages[ev.Package].SpotTests, ev.Test))
+		if spot {
+			rep.SpotObservations = append(rep.SpotObservations, ev)
+			if ev.Status == "pass" && !ev.FirstAttemptFailed && !ev.Cached {
+				rep.SpotVerified++
+			}
+		}
+		switch ev.Status {
+		case "fail", "panic", "timeout", "no_event":
+			if spot {
+				rep.SpotContradictions = append(rep.SpotContradictions, ev)
+			}
+		case "build_fail":
+		default:
 			continue
 		}
 		rep.TotalFailures++
@@ -95,7 +188,7 @@ func isFailureCoveredByPlan(plan *planfmt.Plan, ev planfmt.TestEvent) bool {
 		if ev.Parent != "" {
 			return slices.Contains(pp.Tests, ev.Parent)
 		}
-		return false
+		return slices.Contains(pp.Tests, ev.Test)
 	default:
 		return true
 	}
@@ -107,11 +200,33 @@ func formatShadowSummaryMarkdown(plan *planfmt.Plan, rep ShadowReport) string {
 	if len(rep.MissedFailures) > 0 {
 		verdict = fmt.Sprintf("MISS (%d missed)", len(rep.MissedFailures))
 	}
+	if len(rep.FlakyTests) > 0 && len(rep.MissedFailures) == 0 {
+		verdict = "FLAKY"
+	}
+	if plan != nil && plan.Mode == "spot" {
+		verdict = "SPOT (sample only)"
+	}
+	if rep.Incomplete {
+		verdict = "INCOMPLETE"
+	}
 	fmt.Fprintf(&b, "### Test Impact Shadow Evaluation — `%s`\n\n", verdict)
+	if rep.Incomplete {
+		fmt.Fprintf(&b, "- Incomplete run: %s\n", rep.IncompleteReason)
+	}
+	if plan != nil && plan.Mode == "spot" {
+		fmt.Fprintf(&b, "- Spot observations: %d, clean passes: %d, contradictions: %d\n", len(rep.SpotObservations), rep.SpotVerified, len(rep.SpotContradictions))
+		for _, ev := range rep.SpotContradictions {
+			fmt.Fprintf(&b, "  - Spot contradiction: %s %s (%s)\n", ev.Package, ev.Test, ev.Status)
+		}
+		b.WriteString("\nBaseline TIA (excluding spot selection)\n\n")
+	}
+	for _, ev := range rep.FlakyTests {
+		fmt.Fprintf(&b, "- Flaky: %s %s\n", ev.Package, ev.Test)
+	}
 	fmt.Fprintf(&b, "- Failures observed: **%d** (**%d** caught, **%d** missed)\n",
 		rep.TotalFailures, rep.CaughtFailures, len(rep.MissedFailures))
 	if plan != nil && plan.IndexedTotalTests > 0 {
-		skipped := max(plan.IndexedTotalTests-plan.SelectedTotalTests, 0)
+		skipped := indexedSkipped(plan)
 		pct := 100.0 * float64(skipped) / float64(plan.IndexedTotalTests)
 		fmt.Fprintf(&b, "- Shadow plan indexed test reduction: **%.1f%%** (%d/%d tests skipped)\n",
 			pct, skipped, plan.IndexedTotalTests)

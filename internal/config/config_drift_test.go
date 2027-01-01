@@ -32,6 +32,7 @@ func TestConfigFieldsDrift(t *testing.T) {
 		"tests.always_all":        {index, "tests: {always_all: [./pkg]}"},
 		"tests.uncertain":         {index, "tests: {uncertain: [Drift]}"},
 		"tests.default_uncertain": {index, "tests: {default_uncertain: false}"},
+		"tests.spot_percent":      {plan, "tests: {spot_percent: 7}"},
 		"tests.max_stale_commits": {plan, "tests: {max_stale_commits: 3}"},
 		"tests.no_split":          {execOnly, "tests: {no_split: [./pkg]}"},
 		"tests.retry":             {execOnly, "tests: {retry: 1}"},
@@ -113,6 +114,9 @@ func TestConfigFieldsDrift(t *testing.T) {
 				node["const"] = CurrentVersion
 			} else {
 				node["minimum"], node["default"] = 0, 0
+				if path == "tests.spot_percent" {
+					node["maximum"] = 100
+				}
 				if path == "tests.max_stale_commits" {
 					node["default"] = 20
 				}

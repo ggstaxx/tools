@@ -28,6 +28,10 @@ func runExplainCmd(args []string) error {
 	return writeExplain(os.Stdout, plan, *pkgFilter)
 }
 
+func indexedSkipped(p *planfmt.Plan) int {
+	return max(p.IndexedTotalTests-p.SelectedTotalTests+p.AddedTotalTests-p.SpotTotalTests, 0)
+}
+
 func writeExplain(w io.Writer, p *planfmt.Plan, pkgFilter string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Plan mode: %s (base=%s head=%s)\n", p.Mode, shortSHA(p.BaseCommit), shortSHA(p.HeadCommit))
@@ -56,11 +60,27 @@ func writeExplain(w io.Writer, p *planfmt.Plan, pkgFilter string) error {
 
 	fmt.Fprintf(&b, "Summary: %d packages (%d all, %d select [%d tests], %d build_only)\n",
 		len(p.Packages), nAll, nSel, nSelTests, nBuild)
+	if p.Mode == "spot" {
+		fmt.Fprintf(&b, "Spot: %d%% (seed=%s, %d tests)\n", p.SpotPercent, p.SpotSeed, p.SpotTotalTests)
+	}
 	if p.IndexedTotalTests > 0 {
-		skipped := max(p.IndexedTotalTests-p.SelectedTotalTests, 0)
+		fmt.Fprintf(&b, "Indexed tests: %d impacted, %d spot, %d widened, %d skipped (of %d)\n", nSelTests-p.AddedTotalTests, p.SpotTotalTests, p.SelectedTotalTests-nSelTests, indexedSkipped(p), p.IndexedTotalTests)
+		skipped := indexedSkipped(p)
 		pct := 100.0 * float64(skipped) / float64(p.IndexedTotalTests)
 		fmt.Fprintf(&b, "Estimated indexed test reduction: %.1f%% (%d/%d tests skipped)\n",
 			pct, skipped, p.IndexedTotalTests)
+	}
+	if len(p.UncoveredChangedSymbols) > 0 {
+		fmt.Fprintf(&b, "\nUncovered changed symbols (%d total):\n", p.UncoveredChangedTotal)
+		for _, sym := range p.UncoveredChangedSymbols {
+			fmt.Fprintf(&b, "  - %s\n", sym)
+		}
+	}
+	if len(p.VacuousCohorts) > 0 {
+		b.WriteString("\nZero-coverage (vacuous) cohorts:\n")
+		for _, c := range p.VacuousCohorts {
+			fmt.Fprintf(&b, "  - %s\n", c)
+		}
 	}
 	if len(p.WideningCauses) > 0 {
 		b.WriteString("\nTop widening causes:\n")
@@ -81,14 +101,18 @@ func writeExplain(w io.Writer, p *planfmt.Plan, pkgFilter string) error {
 		if len(reasons) == 0 && pp.Reason != "" {
 			reasons = []string{pp.Reason}
 		}
+		spot := ""
+		if len(pp.SpotTests) > 0 {
+			spot = fmt.Sprintf(" [spot:%d]", len(pp.SpotTests))
+		}
 		switch pp.Mode {
 		case "select":
-			fmt.Fprintf(&b, "  [select:%d] %s\n", len(pp.Tests), name)
+			fmt.Fprintf(&b, "  [select:%d]%s %s\n", len(pp.Tests), spot, name)
 			if pkgFilter != "" {
 				fmt.Fprintf(&b, "    tests: %s\n", strings.Join(pp.Tests, ", "))
 			}
 		default:
-			fmt.Fprintf(&b, "  [%s] %s\n", pp.Mode, name)
+			fmt.Fprintf(&b, "  [%s]%s %s\n", pp.Mode, spot, name)
 		}
 		if len(pp.SpotTests) > 0 {
 			fmt.Fprintf(&b, "    spot tests: %s\n", strings.Join(pp.SpotTests, ", "))

@@ -23,19 +23,22 @@ import (
 const defaultMaxStaleCommits = 20
 
 type planOptions struct {
-	indexPath       string
-	configPath      string
-	noConfig        bool
-	baseRef         string
-	headRef         string
-	outPath         string
-	summaryPath     string
-	mode            string // "impact" | "shadow"
-	tags            string
-	baseDir         string
-	maxStaleCommits int
-	maxStaleSet     bool
-	worktree        bool
+	indexPath               string
+	configPath              string
+	noConfig                bool
+	baseRef                 string
+	headRef                 string
+	outPath                 string
+	summaryPath             string
+	mode                    string
+	modeSet, spotPercentSet bool
+	spotPercent             int
+	spotSeed                string
+	tags                    string
+	baseDir                 string
+	maxStaleCommits         int
+	maxStaleSet             bool
+	worktree                bool
 }
 
 func runPlanCmd(ctx context.Context, args []string) error {
@@ -48,7 +51,9 @@ func runPlanCmd(ctx context.Context, args []string) error {
 	fs.StringVar(&o.headRef, "head", "HEAD", "head git ref")
 	fs.StringVar(&o.outPath, "out", "plan.json", "output plan JSON path")
 	fs.StringVar(&o.summaryPath, "summary", "", "optional Markdown summary path (e.g. $GITHUB_STEP_SUMMARY)")
-	fs.StringVar(&o.mode, "mode", "impact", "plan mode: impact or shadow")
+	fs.StringVar(&o.mode, "mode", "impact", "plan mode: impact, spot or shadow")
+	fs.IntVar(&o.spotPercent, "spot-percent", 0, "percentage of skipped tests to sample (0..100)")
+	fs.StringVar(&o.spotSeed, "spot-seed", "", "sampling seed (default worktree tree or head commit)")
 	fs.StringVar(&o.tags, "tags", "", "build tags")
 	fs.StringVar(&o.baseDir, "base-dir", "", "optional checkout directory of base ref to union base package graph")
 	fs.BoolVar(&o.worktree, "worktree", false, "plan for the working tree, including uncommitted and untracked files (-base then defaults to HEAD)")
@@ -59,6 +64,10 @@ func runPlanCmd(ctx context.Context, args []string) error {
 	baseSet := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "mode":
+			o.modeSet = true
+		case "spot-percent":
+			o.spotPercentSet = true
 		case "max-stale-commits":
 			o.maxStaleSet = true
 		case "base":
@@ -76,6 +85,10 @@ func runPlanCmd(ctx context.Context, args []string) error {
 }
 
 func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
+	// Reject invalid flags before any operational fallback can mask them.
+	if _, _, err := o.resolveMode(0, false); err != nil {
+		return err
+	}
 	repoRoot, modRoot, modRel, err := resolveModuleLayout(ctx)
 	if err != nil {
 		return err
@@ -136,6 +149,11 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	if err != nil {
 		return fallback(err.Error())
 	}
+	mode, percent, err := o.resolveMode(cfg.SpotPercent())
+	if err != nil {
+		return err
+	}
+	plan.Mode = mode
 	plan.ConfigDigest = cfg.PlanDigest(modPath)
 	targets, err = listTargets(ctx, listDir, o.tags, patterns)
 	if err != nil {
@@ -151,9 +169,6 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		}
 	}
 	o.maxStaleCommits = max(o.maxStaleCommits, 0)
-	if o.mode != "impact" && o.mode != "shadow" {
-		return fallback(fmt.Sprintf("unknown plan mode %q", o.mode))
-	}
 
 	baseSHA, err := gitOutput(ctx, repoRoot, "rev-parse", "--verify", o.baseRef+"^{commit}")
 	if err != nil {
@@ -250,6 +265,8 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	}
 	stats := fillPlan(plan, sel, lookup, func(pkg string) bool { return cfg.IsAlwaysAllPackage(pkg, modPath) })
 
+	sampleSpot(plan, lookup, sel, percent, o.spotSeed)
+	fillDiagnostics(plan, lookup, sel)
 	plan.PlanDigest = planfmt.ComputePlanDigest(plan)
 	if err := planfmt.WritePlan(o.outPath, plan); err != nil {
 		return err
@@ -331,19 +348,19 @@ func repoRelFiles(repoRoot string, files ...string) []string {
 
 // indexLookup answers per-package questions about an index.
 type indexLookup struct {
-	idx       *Index
-	cohorts   map[string][]Cohort // package -> its cohorts
-	testCount map[string]int      // indexed package -> number of tests
+	idx     *Index
+	cohorts map[string][]Cohort // package -> its cohorts
+	tests   map[string][]string
 }
 
 func newIndexLookup(idx *Index) *indexLookup {
 	l := &indexLookup{
-		idx:       idx,
-		cohorts:   make(map[string][]Cohort, len(idx.Packages)),
-		testCount: make(map[string]int, len(idx.Packages)),
+		idx:     idx,
+		cohorts: make(map[string][]Cohort, len(idx.Packages)),
+		tests:   make(map[string][]string, len(idx.Packages)),
 	}
 	for pid, pkg := range idx.Packages {
-		l.testCount[pkg] = len(idx.PkgAllTests[strconv.Itoa(pid)])
+		l.tests[pkg] = idx.PkgAllTests[strconv.Itoa(pid)]
 	}
 	for _, c := range idx.Cohorts {
 		pkg := idx.Packages[c.PkgID]
@@ -354,22 +371,27 @@ func newIndexLookup(idx *Index) *indexLookup {
 
 // selection accumulates which tests of which packages must run, and why.
 type selection struct {
-	targets map[string]listedPkg
-	all     map[string][]string            // package -> reasons to run everything
-	tests   map[string]map[string]struct{} // package -> selected tests
-	reasons map[string][]string            // package -> reasons for the selected tests
-	causes  map[causeKey]map[string]struct{}
+	removed, added map[string]map[string]bool
+	uncovered      map[string]bool
+	targets        map[string]listedPkg
+	all            map[string][]string            // package -> reasons to run everything
+	tests          map[string]map[string]struct{} // package -> selected tests
+	reasons        map[string][]string            // package -> reasons for the selected tests
+	causes         map[causeKey]map[string]struct{}
 }
 
 type causeKey struct{ source, reason string }
 
 func newSelection(targets map[string]listedPkg) *selection {
 	return &selection{
-		targets: targets,
-		all:     make(map[string][]string),
-		tests:   make(map[string]map[string]struct{}),
-		reasons: make(map[string][]string),
-		causes:  make(map[causeKey]map[string]struct{}),
+		removed:   make(map[string]map[string]bool),
+		added:     make(map[string]map[string]bool),
+		uncovered: make(map[string]bool),
+		targets:   targets,
+		all:       make(map[string][]string),
+		tests:     make(map[string]map[string]struct{}),
+		reasons:   make(map[string][]string),
+		causes:    make(map[causeKey]map[string]struct{}),
 	}
 }
 
@@ -490,6 +512,7 @@ func selectImpacted(ctx context.Context, c *comparison, lookup *indexLookup, sel
 		for _, sym := range res.ChangedFuncs {
 			cohorts := lookup.idx.Symbols[sym]
 			if len(cohorts) == 0 {
+				sel.uncovered[sym] = true
 				addWide(e, "uncovered symbol changed: "+sym)
 			}
 			for _, cid := range cohorts {
@@ -542,6 +565,22 @@ func selectUncertain(sel *selection, lookup *indexLookup, pkg, reason string) {
 // selectEditedTests selects the cohorts of edited tests and any added tests.
 // Deleted tests need only the compile barrier of build_only.
 func selectEditedTests(ctx context.Context, c *comparison, lookup *indexLookup, sel *selection, e goFileEdit, res GoDiffResult) {
+	// Deleted files already force all. Isolated edits can remove individual tests.
+	if sel.removed[e.pkg] == nil {
+		sel.removed[e.pkg] = map[string]bool{}
+		sel.added[e.pkg] = map[string]bool{}
+	}
+	// An inactive platform file may declare the same name as an active test.
+	lp := sel.targets[e.pkg]
+	file := path.Base(e.modRelPath)
+	if slices.Contains(lp.TestGoFiles, file) || slices.Contains(lp.XTestGoFiles, file) {
+		for _, name := range res.RemovedTests {
+			sel.removed[e.pkg][name] = true
+		}
+	}
+	for _, name := range res.AddedTests {
+		sel.added[e.pkg][name] = true
+	}
 	if lp, ok := sel.targets[e.pkg]; ok && len(res.ChangedFuncs) > 0 {
 		sources, err := loadHeadTestSources(ctx, c, lp)
 		if err != nil {
@@ -579,7 +618,17 @@ func fillPlan(plan *planfmt.Plan, sel *selection, lookup *indexLookup, alwaysAll
 	plan.Packages = make(map[string]planfmt.PackagePlan, len(sel.targets))
 	plan.WideningCauses = sel.topCauses(10)
 	for pkg := range sel.targets {
-		count, indexed := lookup.testCount[pkg]
+		inventory, indexed := lookup.tests[pkg]
+		count := len(inventory)
+		// Keep moved tests, even when the deletion was visited after the addition.
+		for name := range sel.removed[pkg] {
+			if !sel.added[pkg][name] {
+				delete(sel.tests[pkg], name)
+				if slices.Contains(inventory, name) {
+					count--
+				}
+			}
+		}
 		plan.IndexedTotalTests += count
 		var pp planfmt.PackagePlan
 		switch {
@@ -604,6 +653,11 @@ func fillPlan(plan *planfmt.Plan, sel *selection, lookup *indexLookup, alwaysAll
 			stats.sel++
 			stats.selTests += len(pp.Tests)
 			plan.SelectedTotalTests += len(pp.Tests)
+			for name := range sel.added[pkg] {
+				if !slices.Contains(inventory, name) {
+					plan.AddedTotalTests++
+				}
+			}
 		case "build_only":
 			stats.buildOnly++
 		}
@@ -738,7 +792,7 @@ func formatPlanSummaryMarkdown(p *planfmt.Plan) string {
 	fmt.Fprintf(&b, "- Base `%s` → Head `%s`%s: **%d all**, **%d select** (%d tests), **%d build_only**\n",
 		shortSHA(p.BaseCommit), shortSHA(p.HeadCommit), stalePart, nAll, nSel, nSelTests, nBuild)
 	if p.IndexedTotalTests > 0 {
-		skipped := max(p.IndexedTotalTests-p.SelectedTotalTests, 0)
+		skipped := indexedSkipped(p)
 		pct := 100.0 * float64(skipped) / float64(p.IndexedTotalTests)
 		fmt.Fprintf(&b, "- Estimated indexed test reduction: **%.1f%%** (%d/%d tests skipped)\n",
 			pct, skipped, p.IndexedTotalTests)

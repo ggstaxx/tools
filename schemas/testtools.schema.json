@@ -92,6 +92,13 @@
           "default": true,
           "description": "Merge built-in uncertain test defaults (['Homun']) with tests.uncertain."
         },
+        "spot_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 0,
+          "description": "Percentage of skipped indexed tests to sample. Overridden by CLI -spot-percent."
+        },
         "max_stale_commits": {
           "type": "integer",
           "minimum": 0,

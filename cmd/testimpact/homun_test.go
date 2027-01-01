@@ -518,3 +518,40 @@ func TestHomunEvaluateShadowInvariants(t *testing.T) {
 		}
 	}, homun.WithChecks(200), homun.WithStrictCoverage())
 }
+
+func TestHomunSpotSampling(t *testing.T) {
+	t.Parallel()
+	homun.Check(t, func(t *homun.T) {
+		seed := t.Draw("seed", gen.StringFrom("abcdef0123456789", 1, 24))
+		p1 := t.Draw("low", gen.IntRange(0, 100))
+		p2 := t.Draw("high", gen.IntRange(p1, 100))
+		mode := t.Draw("mode", gen.OneOf("build_only", "select", "all"))
+		t.CoverOneOf("mode", 15, mode, "build_only", "select", "all")
+		names := []string{"TestA", "TestB", "TestC", "TestD"}
+		lookup := &indexLookup{tests: map[string][]string{"p": names}}
+		pp := planfmt.PackagePlan{Mode: mode}
+		want := names
+		switch mode {
+		case "select":
+			pp.Tests = names[:1]
+			want = names[1:]
+		case "all":
+			want = nil
+		}
+		sample := func(n int) []string {
+			plan := &planfmt.Plan{Mode: "spot", Packages: map[string]planfmt.PackagePlan{"p": pp}}
+			sampleSpot(plan, lookup, &selection{}, n, seed)
+			return plan.Packages["p"].SpotTests
+		}
+		low, high := sample(p1), sample(p2)
+		t.Always("zero", len(sample(0)) == 0, "nonempty zero")
+		t.Always("all eligible", slices.Equal(sample(100), want), "want %v", want)
+		t.Always("deterministic", slices.Equal(low, sample(p1)), "changed sample")
+		for _, name := range low {
+			t.Always("monotone", slices.Contains(high, name), "lost %s", name)
+		}
+		for _, name := range high {
+			t.Always("eligible", mode != "all" && !slices.Contains(pp.Tests, name) && slices.Contains(names, name), "ineligible %s", name)
+		}
+	}, homun.WithChecks(200), homun.WithStrictCoverage())
+}

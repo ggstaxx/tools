@@ -281,3 +281,27 @@ func writeConfigFile(t testing.TB, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestSpotPercent(t *testing.T) {
+	if _, ok := Default().SpotPercent(); ok {
+		t.Fatal("unexpected default")
+	}
+	for input, want := range map[string]int{"0": 0, "100": 100, "101": -1, "-1": -1} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.yaml")
+		writeConfigFile(t, path, "version: 1\ntests: {spot_percent: "+input+"}\n")
+		cfg, err := Load(path, dir, false)
+		if want < 0 {
+			if err == nil || !strings.Contains(err.Error(), "spot_percent") {
+				t.Errorf("%s: %v", input, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, ok := cfg.SpotPercent(); !ok || n != want {
+			t.Errorf("%s: %d, %t", input, n, ok)
+		}
+	}
+}

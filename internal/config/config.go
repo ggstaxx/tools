@@ -102,6 +102,7 @@ type TestsConfig struct {
 	AlwaysAll        []string `yaml:"always_all,omitempty" json:"always_all,omitempty"`
 	Uncertain        []string `yaml:"uncertain,omitempty" json:"uncertain,omitempty"`
 	DefaultUncertain *bool    `yaml:"default_uncertain,omitempty" json:"default_uncertain,omitempty"`
+	SpotPercent      *int     `yaml:"spot_percent,omitempty" json:"spot_percent,omitempty"`
 	MaxStaleCommits  *int     `yaml:"max_stale_commits,omitempty" json:"max_stale_commits,omitempty"`
 	NoSplit          []string `yaml:"no_split,omitempty" json:"no_split,omitempty"`
 	Part             string   `yaml:"part,omitempty" json:"part,omitempty"`
@@ -373,6 +374,9 @@ func (c *Config) compile() error {
 		c.hasPart = true
 	}
 
+	if n, ok := c.SpotPercent(); ok && (n < 0 || n > 100) {
+		return fmt.Errorf("tests.spot_percent must be 0..100, got %d", n)
+	}
 	if c.Tests.MaxStaleCommits != nil && *c.Tests.MaxStaleCommits < 0 {
 		return fmt.Errorf("tests.max_stale_commits must be >= 0, got %d", *c.Tests.MaxStaleCommits)
 	}
@@ -381,6 +385,14 @@ func (c *Config) compile() error {
 	}
 
 	return nil
+}
+
+// SpotPercent returns the configured sampling percentage, including explicit zero.
+func (c *Config) SpotPercent() (int, bool) {
+	if c == nil || c.Tests.SpotPercent == nil {
+		return 0, false
+	}
+	return *c.Tests.SpotPercent, true
 }
 
 // MaxStaleCommits returns the configured stale-index commit tolerance, if set.
@@ -666,7 +678,8 @@ func (c *Config) PlanDigest(modPath string) string {
 		Global, Ignore  []string
 		Deps            DepsConfig
 		MaxStaleCommits *int
-	}{Module: modPath, Index: c.IndexDigest(modPath), Deps: c.Deps, MaxStaleCommits: c.Tests.MaxStaleCommits}
+		SpotPercent     *int `json:",omitempty"`
+	}{Module: modPath, Index: c.IndexDigest(modPath), Deps: c.Deps, MaxStaleCommits: c.Tests.MaxStaleCommits, SpotPercent: c.Tests.SpotPercent}
 	for _, g := range c.globalGlobs {
 		payload.Global = append(payload.Global, g.raw)
 	}

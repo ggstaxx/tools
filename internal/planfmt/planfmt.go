@@ -40,6 +40,7 @@ type Plan struct {
 	StaleCommits            int                    `json:"stale_commits,omitempty"`
 	FallbackReason          string                 `json:"fallback_reason,omitempty"`
 	IndexedTotalTests       int                    `json:"indexed_total_tests,omitempty"`
+	AddedTotalTests         int                    `json:"added_total_tests,omitempty"` // selected tests outside the indexed denominator
 	SelectedTotalTests      int                    `json:"selected_total_tests,omitempty"`
 	WideningCauses          []WideningCause        `json:"widening_causes,omitempty"`
 	Packages                map[string]PackagePlan `json:"packages"`
