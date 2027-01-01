@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -296,28 +297,83 @@ func TestMergeGraphSnapshots(t *testing.T) {
 }
 
 func benchmarkGraph(b *testing.B, disable bool) {
+	// CLI summaries would split the benchmark name from its metrics on -count > 1.
+	sink, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sink.Close()
+	stdout := os.Stdout
+	os.Stdout = sink
+	defer func() { os.Stdout = stdout }()
+
+	// Pin both revisions across invocations and keep setup out of the cold cache.
+	b.Setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+	b.Setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+	b.Setenv("GOTOOLCHAIN", "local")
 	r := newDemoRepo(b, demoFiles())
+	idx := readGraphIndex(b, r.index)
+	// Measure the indexer's extra capture step on the warm BASE checkout.
+	start := time.Now()
+	graph, mutable, err := captureGraph(b.Context(), io.Discard, r.dir, r.dir, idx.ModulePath, idx.ModuleRel, r.base, "", nil, nil)
+	capture := time.Since(start)
+	if err != nil || mutable || graph == nil || !reflect.DeepEqual(graph, idx.BaseGraph) {
+		b.Fatalf("snapshot mismatch (mutable=%t): %v", mutable, err)
+	}
+	without := filepath.Join(b.TempDir(), "without.gz")
+	idx.BaseGraph, idx.GraphSnapshotVersion = nil, 0
+	if err := indexfmt.WriteIndex(without, idx); err != nil {
+		b.Fatal(err)
+	}
+	delta := len(readPlanBytes(b, r.index)) - len(readPlanBytes(b, without))
+
 	r.write(map[string]string{"lib/lib.go": strings.Replace(demoLib, "return 1", "return 2", 1), "lib/other.go": demoOther + "\nfunc Helper(){}\n", "nested/v/v.go": "package v\nfunc V() int{return 2}\n"})
 	r.commit()
 	o := graphPlanOptions(r)
 	want := assertPlanParity(b, o, 0)
-	if p, err := planfmt.ReadPlan(o.outPath); err != nil || p.Mode != "impact" {
+	if p, err := planfmt.ReadPlan(o.outPath); err != nil || p.Mode != "impact" || len(p.Packages) == 0 {
 		b.Fatal(p, err)
 	}
 	o.noBaseGraph = disable
-	for b.Loop() {
-		o.counts = &comparisonCounts{}
+	b.Setenv("GOCACHE", b.TempDir())
+	b.Setenv("GOMODCACHE", b.TempDir())
+	run := func() comparisonCounts {
+		var counts comparisonCounts
+		o.counts = &counts
 		if err := generatePlan(b.Context(), o, []string{"./..."}); err != nil {
 			b.Fatal(err)
 		}
-		if disable && (o.counts.checkouts < 1 || o.counts.lists < 2) || !disable && *o.counts != (comparisonCounts{}) {
-			b.Fatal(*o.counts)
+		if disable && (counts.checkouts < 1 || counts.lists < 2) || !disable && counts != (comparisonCounts{}) {
+			b.Fatal(counts)
 		}
+		return counts
+	}
+	check := func() {
 		if !bytes.Equal(want, readPlanBytes(b, o.outPath)) {
 			b.Fatal("plan differs")
 		}
 	}
+	start = time.Now()
+	run()
+	cold := time.Since(start)
+	check()
+	b.ReportAllocs()
+	var checkouts, lists int
+	for b.Loop() {
+		counts := run()
+		b.StopTimer()
+		check()
+		checkouts += counts.checkouts
+		lists += counts.lists
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(cold.Microseconds())/1000, "cold-ms")
+	b.ReportMetric(float64(capture.Microseconds())/1000, "capture-ms")
+	b.ReportMetric(float64(delta), "index-delta-B")
+	b.ReportMetric(float64(checkouts)/float64(b.N), "BASE-checkouts/op")
+	b.ReportMetric(float64(lists)/float64(b.N), "BASE-lists/op")
 }
+
 func BenchmarkPlanWithBaseGraph(b *testing.B)    { benchmarkGraph(b, false) }
 func BenchmarkPlanWithoutBaseGraph(b *testing.B) { benchmarkGraph(b, true) }
 

@@ -30,16 +30,44 @@ jobs:
         run: go test -race -count=1 ./...
       - name: Fuzz smoke
         run: |
-          go test -run '^$' -fuzz '^FuzzFailureStoreDecode$' -fuzztime=5s ./internal/runner
-          go test -run '^$' -fuzz '^FuzzSpecDiffSoundness$' -fuzztime=5s ./cmd/testimpact
-          go test -run '^$' -fuzz '^FuzzParseNameStatusZ$' -fuzztime=5s ./cmd/testimpact
-          go test -run '^$' -fuzz '^FuzzParseTextfmtProfile$' -fuzztime=5s ./cmd/testimpact
-          go test -run '^$' -fuzz '^FuzzDecodeConfig$' -fuzztime=5s ./internal/config
-          go test -run '^$' -fuzz '^FuzzCompileGlob$' -fuzztime=5s ./internal/config
-          go test -run '^$' -fuzz '^FuzzDecodeIndex$' -fuzztime=5s ./internal/indexfmt
-          go test -run '^$' -fuzz '^FuzzParseTestOutput$' -fuzztime=5s ./internal/planfmt
-          go test -run '^$' -fuzz '^FuzzReadPlan$' -fuzztime=5s ./internal/planfmt
-          go test -run '^$' -fuzz '^FuzzDecodePortableVerdicts$' -fuzztime=5s ./internal/verdict
+          set -eo pipefail
+          log=$(mktemp)
+          fuzz() {
+            go test -run '^$' -fuzz "$1" -fuzztime=5s "$2" 2>&1 | tee "$log"
+            if grep -Ei 'no fuzz tests to fuzz|matched no fuzz tests' "$log"; then
+              echo "Missing fuzz target $1 in $2" >&2
+              exit 1
+            fi
+          }
+          fuzz '^FuzzReadPlan$' ./internal/planfmt
+          fuzz '^FuzzParseTestOutput$' ./internal/planfmt
+          fuzz '^FuzzDecodeIndex$' ./internal/indexfmt
+          fuzz '^FuzzGraphSnapshotDecode$' ./internal/indexfmt
+          fuzz '^FuzzDecodeConfig$' ./internal/config
+          fuzz '^FuzzCompileGlob$' ./internal/config
+          fuzz '^FuzzDecodePortableVerdicts$' ./internal/verdict
+          fuzz '^FuzzFailureStoreDecode$' ./internal/runner
+          fuzz '^FuzzSplitRunFilter$' ./internal/runner
+          fuzz '^FuzzSpecDiffSoundness$' ./cmd/testimpact
+          fuzz '^FuzzParseNameStatusZ$' ./cmd/testimpact
+          fuzz '^FuzzParseTextfmtProfile$' ./cmd/testimpact
+
+  cross-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Compile release targets
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              GOOS="$os" GOARCH="$arch" go build ./cmd/...
+            done
+          done
 
   test-windows:
     runs-on: windows-latest
@@ -80,7 +108,7 @@ jobs:
         run: testimpact shadow -plan "$RUNNER_TEMP/plan.json" -events "$RUNNER_TEMP/events.jsonl" -summary "$GITHUB_STEP_SUMMARY" -fail-on-miss
       - name: Audit repository config
         run: testimpact check-config -audit
-      - name: Compare incremental and fresh HEAD coverage
+      - name: Compare incremental and fresh HEAD coverage and BaseGraph
         shell: bash
         run: |
           test -z "$(git status --porcelain)"
@@ -94,14 +122,25 @@ jobs:
               select(.uncertain | not) |
               [$symbol.key, $idx.packages[.pkg_id], .name]
             ' | LC_ALL=C sort > "$RUNNER_TEMP/$index.hits"
+            test -s "$RUNNER_TEMP/$index.hits"
+            # Snapshot IDs refer to sorted, unique tables. Compare the decoded
+            # payload, including edges and binary roots, independently of digest.
+            gzip -dc "$RUNNER_TEMP/$index.json.gz" | jq -eS '
+              select(.graph_snapshot_version == 1) | .base_graph |
+              select([.paths, .modules, .pkg_nodes, .dep_nodes] | all(length > 0)) |
+              {paths, modules, pkg_nodes, dep_nodes, binaries: (.binaries // [])}
+            ' > "$RUNNER_TEMP/$index.graph"
           done
+          diff -u "$RUNNER_TEMP/head-fresh.graph" "$RUNNER_TEMP/head-prev.graph"
           diff -u "$RUNNER_TEMP/head-fresh.hits" "$RUNNER_TEMP/head-prev.hits"
       - name: Query HEAD and check spot mode
         run: |
           testimpact affected -index "$RUNNER_TEMP/head-prev.json.gz" internal/planfmt/planfmt.go
           testimpact plan -index "$RUNNER_TEMP/head-prev.json.gz" -base HEAD -mode spot -spot-percent 5 -out "$RUNNER_TEMP/head-spot.json"
           jq -e '.mode == "spot"' "$RUNNER_TEMP/head-spot.json"
-      - name: Check spot sampling and portable verdicts
+      - name: Verify BASE operation counts and benchmark both planning paths
+        run: go test -run '^TestStaleGraphParity$' -bench '^BenchmarkPlan(With|Without)BaseGraph$' -benchmem ./cmd/testimpact
+      - name: Check spot sampling, portable verdicts, stale plans, run and workspace
         run: bash .github/scripts/dogfood.sh
 
   action-smoke:

@@ -3,7 +3,7 @@ description: Download and install prebuilt testfast and testimpact binaries with
 
 inputs:
   version:
-    description: Release tag to install (e.g. v0.2.0). Defaults to the action ref tag if v*, otherwise latest.
+    description: Release tag to install (e.g. v0.7.0). Defaults to the action ref tag if v*, otherwise latest.
     required: false
     default: ''
   token:

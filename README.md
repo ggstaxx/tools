@@ -2,7 +2,13 @@
 
 Lightweight Go developer & CI acceleration tools for large multi-package Go repositories.
 
-## Workspace migration (v0.7 development)
+## v0.7.0 Migration Note
+
+Upgrade both tools together. `indexfmt.SchemaVersion = 5` and `planfmt.SchemaVersion = 5` cover indexes, plans and run manifests. Move old artifacts aside, change your CI cache key to `tia-v5-`, re-index a clean base checkout and regenerate plans. Version 4 indexes cannot be merged or reused with `-prev`.
+
+`CapabilityRulesVersion = 2` invalidates v1 verdict traces. Run `testimpact index -record-traces` again if you use verdict caching. Config remains at version 1. FailureStore v1 stays backward compatible and adds optional `subtests` hints.
+
+### Single modules and multi-module workspaces
 
 Both tools set `GOWORK=off` on their own Go commands by default. Compiled tests inherit the caller’s environment, except that isolated checkouts drop an absolute `GOWORK` pointing back to the original checkout. Repositories that rely on an ambient `go.work` should opt in with `-workspace` on both tools or add `workspace: true` to the repository’s `.github/testtools.yaml`. An explicit `-workspace=false` overrides that setting. Unset a conflicting `GOWORK` before opting in.
 
@@ -18,13 +24,7 @@ The checkout must contain the workfile, all member modules and all local replace
 
 Workspace mode discovers configuration only at the repository root. A workspace plan requires workspace mode in `testfast`, even when invoked from a member.
 
-Regenerate indexes and plans for schema 5. Workspace symbols use repository-relative paths. Changes to workspace or module metadata trigger a full run. Verdict caching and trace recording are disabled for every workspace, including a workspace with one member.
-
-## v0.6.0 Migration Note
-
-Upgrade both tools together. `planfmt.SchemaVersion` and `indexfmt.SchemaVersion` are now **4**. Upgrade before adding `tests.spot_percent` or `tests.verdict_cache` because v0.5.0 binaries reject unknown config keys.
-
-Before regenerating v4 artifacts, remove or move aside any v0.5.0 `.tia/index.json.gz` and `plan.json` files, or pass new `-out` paths. v0.6.0 validates existing output files before overwriting them or excluding them from worktree checks. Start a new CI index cache key, re-index on a clean base checkout, and regenerate plans.
+Workspace symbols use repository-relative paths. Workspace or module metadata changes trigger a full run. Workspace indexes mark every cohort ineligible for verdict caching. Both tools disable verdict reads, writes, probes and traces even for a single member.
 
 ## Install
 
@@ -32,10 +32,10 @@ Before regenerating v4 artifacts, remove or move aside any v0.5.0 `.tia/index.js
 Downloads the matching prebuilt binary archive (`linux`/`darwin`/`windows`, `amd64`/`arm64`), verifies its SHA-256 against `checksums.txt`, and puts `testfast` and `testimpact` on `PATH`:
 
 ```yaml
-- uses: ggstaxx/tools@v0.6.0
+- uses: ggstaxx/tools@v0.7.0
 # Optional inputs:
 #   with:
-#     version: v0.6.0   # defaults to the action ref tag (if v*), otherwise latest
+#     version: v0.7.0   # defaults to the action ref tag (if v*), otherwise latest
 #     token: ${{ github.token }}
 ```
 
@@ -72,12 +72,12 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/setup-go@v7
         with: { go-version-file: go.mod }
-      - uses: ggstaxx/tools@v0.6.0
+      - uses: ggstaxx/tools@v0.7.0
       - uses: actions/cache/restore@v6
         with:
           path: .tia/index.json.gz
-          key: tia-v4-${{ runner.os }}-${{ github.sha }}
-          restore-keys: tia-v4-${{ runner.os }}-
+          key: tia-v5-${{ runner.os }}-${{ github.sha }}
+          restore-keys: tia-v5-${{ runner.os }}-
       - run: |
           prev=()
           if [ -f .tia/index.json.gz ]; then
@@ -88,7 +88,7 @@ jobs:
       - uses: actions/cache/save@v6
         with:
           path: .tia/index.json.gz
-          key: tia-v4-${{ runner.os }}-${{ github.sha }}
+          key: tia-v5-${{ runner.os }}-${{ github.sha }}
 
   test:
     if: github.event_name == 'pull_request'
@@ -98,12 +98,12 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/setup-go@v7
         with: { go-version-file: go.mod }
-      - uses: ggstaxx/tools@v0.6.0
+      - uses: ggstaxx/tools@v0.7.0
       - uses: actions/cache/restore@v6
         with:
           path: .tia/index.json.gz
-          key: tia-v4-${{ runner.os }}-${{ github.event.pull_request.base.sha }}
-          restore-keys: tia-v4-${{ runner.os }}-
+          key: tia-v5-${{ runner.os }}-${{ github.event.pull_request.base.sha }}
+          restore-keys: tia-v5-${{ runner.os }}-
       # HEAD is the merge commit, so HEAD^1 is the base branch.
       - run: testimpact plan -index .tia/index.json.gz -base HEAD^1 -out "$RUNNER_TEMP/plan.json" -summary "$GITHUB_STEP_SUMMARY"
       - run: testfast -plan "$RUNNER_TEMP/plan.json" -gha-annotations -summary "$GITHUB_STEP_SUMMARY"
@@ -119,7 +119,18 @@ testimpact shadow -plan "$tmp/plan.json" -events "$tmp/events.jsonl" -fail-on-mi
 ```
 
 ### Local Development
-`-worktree` plans for uncommitted and untracked files too. Add `.tia/` and `plan.json` to `.gitignore`.
+
+Start with `testimpact run` on a clean checkout. It builds a private index under the OS user cache (`ggstaxx-testimpact`), keyed by checkout, build inputs and configuration. Subsequent runs include local edits and untracked files by default. Without a usable index on a dirty checkout it runs the full suite. Pass `-index <path>` to supply a read-only index or add `-refresh` to permit updates.
+
+```bash
+testimpact run
+testimpact run -json
+testimpact run -depth 1 -json
+```
+
+`-json` writes one summary object to stdout and diagnostics to stderr. Test failures return a nonzero exit status. Check both `ok` and `complete`. The optional `-depth N` preflight omits packages beyond the dependency depth limit, retains packages of unknown depth, disables verdict writes and reports `complete: false` with `omitted_packages`. Full runs ignore the depth limit. Use the separate shadow workflow above to check for missed failures.
+
+To manage the artifacts yourself, use separate commands with `-worktree` to include local edits. Add `.tia/` and `plan.json` to `.gitignore`.
 
 ```bash
 testimpact index -out .tia/index.json.gz      # once, on a clean checkout
@@ -148,6 +159,7 @@ Key flags:
 - `-events <jsonl>`: emit structured per-test events (`pass`, `fail`, `skip`, `flaky`, `build_fail`, `panic`, `timeout`, `no_event`)
 - `-cache <path>` / `-no-cache`: control the per-module timing cache. An asymmetric EWMA adopts slower samples immediately and gives faster samples 25% weight. Setup uses a symmetric 30% weight. Atomic replacement protects the file and the OS releases the lock on process death.
 - `-failed` reruns recorded failures for this checkout and build variant. It requires the cache and is incompatible with `-plan`. Normal runs prioritize previous failures without filtering the suite.
+- `testfast -failed -subtests` probes recorded subtest paths. This partial diagnostic run never clears failures or updates timing samples. Follow up with `testfast -failed` to verify whole tests and clear resolved failures. Use `-slowest` for subtest timings.
 - Spot plans run sampled tests in separate parts from impacted tests unless `-no-split` keeps the package together. A spot failure reports `SOUNDNESS CONTRADICTION` as a possible missed failure.
 
 #### Experimental verdict cache (opt-in)
@@ -180,8 +192,11 @@ Subcommands:
   - `-mode spot` samples otherwise skipped indexed tests deterministically. `-spot-percent` ranges from 0 (impact only) to 100 and defaults to 5 in explicit spot mode unless configured. A positive config value enables spot sampling by default. The rate triples for nondeterministic, host-effectful and unknown cohorts, capped at 100%. `-spot-seed` defaults to the worktree tree ID or HEAD commit.
   - `BuildIdentity` tracks the toolchain, target and architecture level, build tags, cgo settings, Go experiments, FIPS/debug settings, GOFLAGS and workspace inputs. Unsafe flags prevent selective reuse.
   - Requires `BuildIdentity` + `ConfigDigest` match and either exact `base` commit match or an ancestor index within `-max-stale-commits` (default `20`; `0` enforces exact match), bridging `index..head` soundly; fails open to `full` on any mismatch.
+  - A validated `BaseGraph` snapshot and Git blobs let eligible plans avoid the BASE worktree and both BASE `go list` calls. HEAD still uses Go tooling. Missing snapshots, changed binary roots or ambiguous Git inputs can require checkout. Use `-no-base-graph` to force checkout for comparison.
   - Uses `git diff -z --name-status --no-renames` and the union of `BASE ∪ HEAD` package graphs (`Imports ∪ TestImports ∪ XTestImports` + `EmbedFiles`/`TestEmbedFiles`/`XTestEmbedFiles`).
   - Edits of function and method bodies consult the inverted index. Uncovered changes widen to reverse dependents. The planner checks declaration name collisions across functions, constants, types and variables and guards package initialization order.
+  - For shared `*_test.go` helper edits, the planner uses a closed-world lexical analysis of direct calls across internal and external tests in both revisions, including exported bridges and tests called by tests. It can select just the reachable tests when the caller set is closed. Production references, methods, escaping function values, initialization or `TestMain` references, package-global writes, `go:linkname` or unresolved callers widen selection to the whole package.
+  - **Tests must be independent.** This analysis bounds possible callers within the test sources. It cannot prove independence from test order, shared files, environment changes or external services. Put packages with hidden interactions in `tests.always_all`.
   - Standalone test deletions stay `build_only`; package-local `.s`/`.c`/`.h` native sources widen via transitive reverse closure instead of global fallback.
   - Requirement changes in the module's `go.mod`/`go.sum` widen only to packages linking a module whose version changed. Other `go.mod` changes run everything, as does any change once `go.mod` is listed under `files.global`.
   - Nested modules (`replace => ./nested`) and vendored Go files widen the packages that link them.
@@ -189,10 +204,13 @@ Subcommands:
   - Records estimated test reduction and top widening causes in `plan.json` and `-summary`.
 - `testimpact affected -index <index.json.gz> [-pkg <filter>] [-json] <query> ...`
   - Look up historical coverage by package, file, symbol or name (for example `internal/planfmt/planfmt.go::ReadPlan`). Results include uncertain and unindexed cases. Use `plan` for safe selection.
+- `testimpact explain -tiers -index <index.json.gz>` shows cohort counts by tier, static cache eligibility and top blockers before runtime checks.
 - `testimpact explain -plan <plan.json> [-pkg <filter>] [-index <index.json.gz>]`
   - Prints a human-readable explanation of test reduction, top widening causes, per-package modes and reasons, uncovered changed symbols and vacuous (zero-coverage) cohorts. Supply `-index` for tier counts.
 - `testimpact shadow -plan <plan.json> -events <events.jsonl> [-summary <path>] [-fail-on-miss]`
   - Compares actual full test results from `testfast -events` against a shadow plan to detect any missed failures and optionally appends a Markdown report to `-summary`. The final `RunManifest` must match the plan digest, checkout, build identity, inventory and event counts. Incomplete, filtered or cached runs cannot validate a plan.
+- `testimpact init` prints starter YAML. Add `-write` to create `.github/testtools.yaml` and `-force` to replace an existing file.
+- `testimpact check-config -audit -suggest` prints suggested YAML for undeclared dependencies and process effects. Review it before merging into your config. Validate a saved suggestion with `testimpact check-config -config suggested.yaml`.
 - `testimpact check-config [-config <path>] [-no-config] [-tags <tags>] [-audit [-strict] [-index <index.json.gz>]]`
   - Validates config syntax, globs, regexps, and checks that every referenced package pattern matches at least one package in the module. `-audit` reports undeclared capabilities such as subprocesses, file reads and process-global effects. Add `-strict` to fail on high-confidence findings.
 - `testimpact version`
