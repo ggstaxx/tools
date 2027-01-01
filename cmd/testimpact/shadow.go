@@ -75,7 +75,8 @@ func evaluateShadow(plan *planfmt.Plan, events []planfmt.TestEvent) ShadowReport
 }
 
 func isFailureCoveredByPlan(plan *planfmt.Plan, ev planfmt.TestEvent) bool {
-	if plan == nil || plan.Mode == "full" {
+	// Spot probes are evidence about skipped tests, never impacted selections.
+	if plan == nil || (!plan.Selective() && plan.Mode != "shadow") {
 		return true
 	}
 	pp, ok := plan.Packages[ev.Package]

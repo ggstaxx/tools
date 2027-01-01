@@ -112,8 +112,8 @@ func TestReadWritePlan(t *testing.T) {
 	for name, body := range map[string]string{
 		"bad_json":    `{`,
 		"bad_version": `{"schema_version":2,"mode":"full"}`,
-		"bad_mode":    `{"schema_version":3,"mode":"bogus"}`,
-		"empty_pkgs":  `{"schema_version":3,"mode":"impact","packages":{}}`,
+		"bad_mode":    `{"schema_version":4,"mode":"bogus"}`,
+		"empty_pkgs":  `{"schema_version":4,"mode":"impact","packages":{}}`,
 	} {
 		if _, err := ReadPlan(write(name+".json", body)); err == nil {
 			t.Fatalf("ReadPlan(%s) unexpectedly succeeded", name)
@@ -184,4 +184,43 @@ func FuzzParseTestOutput(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestV4PlanStructure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "p.json")
+	for _, body := range []string{
+		`{"mode":"all","tests":["A"]}`, `{"mode":"all","spot_tests":["A"]}`,
+		`{"mode":"build_only","tests":["A"]}`, `{"mode":"select"}`, `{"mode":"run"}`,
+		`{"mode":"select","tests":["A"],"spot_tests":["A"]}`,
+	} {
+		if err := os.WriteFile(path, []byte(`{"schema_version":4,"mode":"spot","packages":{"p":`+body+`}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadPlan(path); err == nil {
+			t.Errorf("accepted %s", body)
+		}
+	}
+	zero := 0
+	p := &Plan{SchemaVersion: SchemaVersion, Mode: "spot", Packages: map[string]PackagePlan{"p": {Mode: "build_only", SpotTests: []string{"TestA"}, Depth: &zero}}}
+	p.PlanDigest = ComputePlanDigest(p)
+	if err := WritePlan(path, p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadPlan(path)
+	if err != nil || got.Packages["p"].Depth == nil || ComputePlanDigest(got) != p.PlanDigest {
+		t.Fatalf("roundtrip %+v %v", got, err)
+	}
+	p.Mode = "impact"
+	if err := WritePlan(path, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPlan(path); err == nil {
+		t.Fatal("accepted impact with spot tests")
+	}
+	if err := os.WriteFile(path, []byte(`{"schema_version":4,"mode":"full"} {}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPlan(path); err == nil {
+		t.Fatal("accepted trailing JSON")
+	}
 }

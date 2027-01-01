@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 	"github.com/ggstaxx/tools/internal/worktree"
 )
@@ -79,19 +80,11 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	if err != nil {
 		return err
 	}
-	modPath, err := modulePath(ctx, modRoot)
-	if err != nil {
-		return err
-	}
 	listDir, err := os.Getwd()
 	if err != nil {
 		listDir = modRoot
 	}
-	targets, err := listTargets(ctx, listDir, o.tags, patterns)
-	if err != nil {
-		return err
-	}
-
+	var targets map[string]listedPkg
 	// Whatever goes wrong from here on, the answer is a plan that runs all.
 	plan := &planfmt.Plan{SchemaVersion: planfmt.SchemaVersion, Mode: o.mode}
 	fallback := func(reason string) error {
@@ -101,6 +94,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		for pkg := range targets {
 			plan.Packages[pkg] = planfmt.PackagePlan{Mode: "all", Reason: reason, Reasons: []string{reason}}
 		}
+		plan.PlanDigest = planfmt.ComputePlanDigest(plan)
 		if err := planfmt.WritePlan(o.outPath, plan); err != nil {
 			return err
 		}
@@ -111,9 +105,31 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		return nil
 	}
 
+	ident, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags)
+	if err != nil {
+		return fallback(err.Error())
+	}
+	plan.BuildIdentityDigest = ident.Digest()
+	if ident.HasUnsafeGoFlags() {
+		return fallback("unsafe GOFLAGS")
+	}
+	modPath, err := modulePath(ctx, modRoot)
+	if err != nil {
+		return fallback(err.Error())
+	}
+	plan.ModulePath = modPath
 	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig, modRoot)
 	if err != nil {
 		return fallback(err.Error())
+	}
+	plan.ConfigDigest = cfg.PlanDigest(modPath)
+	targets, err = listTargets(ctx, listDir, o.tags, patterns)
+	if err != nil {
+		return fallback(err.Error())
+	}
+
+	if plan.Selective() && len(targets) == 0 {
+		return fallback("no target packages")
 	}
 	if !o.maxStaleSet {
 		if cfgStale, ok := cfg.MaxStaleCommits(); ok {
@@ -130,6 +146,17 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		return fallback(fmt.Sprintf("cannot resolve base ref %q: %v", o.baseRef, err))
 	}
 	plan.BaseCommit = baseSHA
+	if o.baseDir != "" {
+		if sha, err := gitOutput(ctx, o.baseDir, "rev-parse", "HEAD"); err != nil || sha != baseSHA {
+			return fallback("-base-dir does not match base commit")
+		}
+		if prefix, err := gitOutput(ctx, o.baseDir, "rev-parse", "--show-prefix"); err != nil || prefix != "" {
+			return fallback("-base-dir must be a checkout root")
+		}
+		if err := requireCleanCheckout(ctx, o.baseDir); err != nil {
+			return fallback("-base-dir: " + err.Error())
+		}
+	}
 	headSHA, err := gitOutput(ctx, repoRoot, "rev-parse", "--verify", o.headRef+"^{commit}")
 	if err != nil {
 		return fallback(fmt.Sprintf("cannot resolve head ref %q: %v", o.headRef, err))
@@ -143,20 +170,16 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	if o.indexPath == "" {
 		return fallback("no index path supplied")
 	}
-	idx, err := readIndexGzip(o.indexPath)
+	idx, err := indexfmt.ReadIndex(o.indexPath)
 	if err != nil {
 		return fallback(fmt.Sprintf("failed to load index: %v", err))
 	}
-	lookup, err := newIndexLookup(idx)
-	if err != nil {
-		return fallback(err.Error())
-	}
-	ident, err := currentBuildIdentity(ctx, modRoot, o.tags)
-	if err != nil {
-		return fallback(fmt.Sprintf("failed to determine build identity: %v", err))
+	lookup := newIndexLookup(idx)
+	if idx.ModulePath != modPath || idx.ModuleRel != modRel {
+		return fallback("index module mismatch")
 	}
 	if idx.BuildIdentity != ident {
-		return fallback(fmt.Sprintf("build identity mismatch (index=%+v current=%+v)", idx.BuildIdentity, ident))
+		return fallback(fmt.Sprintf("build identity mismatch (%s)", idx.BuildIdentity.Diff(ident)))
 	}
 	if want := cfg.IndexDigest(modPath); idx.ConfigDigest != want {
 		return fallback(fmt.Sprintf("config digest mismatch (index=%s current=%s)", shortSHA(idx.ConfigDigest), shortSHA(want)))
@@ -212,6 +235,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	}
 	stats := fillPlan(plan, sel, lookup, func(pkg string) bool { return cfg.IsAlwaysAllPackage(pkg, modPath) })
 
+	plan.PlanDigest = planfmt.ComputePlanDigest(plan)
 	if err := planfmt.WritePlan(o.outPath, plan); err != nil {
 		return err
 	}
@@ -289,7 +313,7 @@ type indexLookup struct {
 	testCount map[string]int      // indexed package -> number of tests
 }
 
-func newIndexLookup(idx *Index) (*indexLookup, error) {
+func newIndexLookup(idx *Index) *indexLookup {
 	l := &indexLookup{
 		idx:       idx,
 		cohorts:   make(map[string][]Cohort, len(idx.Packages)),
@@ -298,21 +322,11 @@ func newIndexLookup(idx *Index) (*indexLookup, error) {
 	for pid, pkg := range idx.Packages {
 		l.testCount[pkg] = len(idx.PkgAllTests[strconv.Itoa(pid)])
 	}
-	for i, c := range idx.Cohorts {
-		if c.ID != i || c.PkgID < 0 || c.PkgID >= len(idx.Packages) {
-			return nil, fmt.Errorf("corrupt index: cohort %d has id %d and pkg_id %d", i, c.ID, c.PkgID)
-		}
+	for _, c := range idx.Cohorts {
 		pkg := idx.Packages[c.PkgID]
 		l.cohorts[pkg] = append(l.cohorts[pkg], c)
 	}
-	for sym, cids := range idx.Symbols {
-		for _, cid := range cids {
-			if cid < 0 || cid >= len(idx.Cohorts) {
-				return nil, fmt.Errorf("corrupt index: symbol %s references cohort %d", sym, cid)
-			}
-		}
-	}
-	return l, nil
+	return l
 }
 
 // selection accumulates which tests of which packages must run, and why.

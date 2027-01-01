@@ -4,9 +4,11 @@ package planfmt
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,8 +18,8 @@ import (
 )
 
 const (
-	// SchemaVersion is the on-disk schema version shared by plans and indexes.
-	SchemaVersion = 3
+	// SchemaVersion is the on-disk schema version for plans and run manifests.
+	SchemaVersion = 4
 
 	// MaxRunArgBytes keeps each process's -test.run regular expression well
 	// below Linux's 128 KiB MAX_ARG_STRLEN and Windows' 32 KiB CreateProcess limit.
@@ -29,19 +31,29 @@ const (
 
 // Plan describes how testfast should compile or execute each package.
 type Plan struct {
-	SchemaVersion      int                    `json:"schema_version"`
-	Mode               string                 `json:"mode"` // "impact" | "full" | "shadow"
-	BaseCommit         string                 `json:"base_commit,omitempty"`
-	HeadCommit         string                 `json:"head_commit,omitempty"`
-	WorktreeTree       string                 `json:"worktree_tree,omitempty"`    // git tree of the uncommitted state planned on top of HeadCommit
-	WorktreeExclude    []string               `json:"worktree_exclude,omitempty"` // repo-relative tool files left out of WorktreeTree
-	IndexCommit        string                 `json:"index_commit,omitempty"`
-	StaleCommits       int                    `json:"stale_commits,omitempty"`
-	FallbackReason     string                 `json:"fallback_reason,omitempty"`
-	IndexedTotalTests  int                    `json:"indexed_total_tests,omitempty"`
-	SelectedTotalTests int                    `json:"selected_total_tests,omitempty"`
-	WideningCauses     []WideningCause        `json:"widening_causes,omitempty"`
-	Packages           map[string]PackagePlan `json:"packages"`
+	SchemaVersion           int                    `json:"schema_version"`
+	Mode                    string                 `json:"mode"` // "spot" | "impact" | "full" | "shadow"
+	BaseCommit              string                 `json:"base_commit,omitempty"`
+	HeadCommit              string                 `json:"head_commit,omitempty"`
+	WorktreeTree            string                 `json:"worktree_tree,omitempty"`    // git tree of the uncommitted state planned on top of HeadCommit
+	WorktreeExclude         []string               `json:"worktree_exclude,omitempty"` // repo-relative tool files left out of WorktreeTree
+	IndexCommit             string                 `json:"index_commit,omitempty"`
+	StaleCommits            int                    `json:"stale_commits,omitempty"`
+	FallbackReason          string                 `json:"fallback_reason,omitempty"`
+	IndexedTotalTests       int                    `json:"indexed_total_tests,omitempty"`
+	SelectedTotalTests      int                    `json:"selected_total_tests,omitempty"`
+	WideningCauses          []WideningCause        `json:"widening_causes,omitempty"`
+	Packages                map[string]PackagePlan `json:"packages"`
+	ModulePath              string                 `json:"module_path,omitempty"`
+	ConfigDigest            string                 `json:"config_digest,omitempty"`
+	BuildIdentityDigest     string                 `json:"build_identity_digest,omitempty"`
+	PlanDigest              string                 `json:"plan_digest,omitempty"`
+	SpotPercent             int                    `json:"spot_percent,omitempty"`
+	SpotSeed                string                 `json:"spot_seed,omitempty"`
+	SpotTotalTests          int                    `json:"spot_total_tests,omitempty"`
+	UncoveredChangedSymbols []string               `json:"uncovered_changed_symbols,omitempty"`
+	UncoveredChangedTotal   int                    `json:"uncovered_changed_total,omitempty"`
+	VacuousCohorts          []string               `json:"vacuous_cohorts,omitempty"`
 }
 
 // WideningCause records a change source that widened one or more target
@@ -54,29 +66,70 @@ type WideningCause struct {
 
 // PackagePlan controls compilation and execution of a single Go package.
 type PackagePlan struct {
-	Mode    string   `json:"mode"` // "all" | "select" | "build_only"
-	Tests   []string `json:"tests,omitempty"`
-	Reason  string   `json:"reason,omitempty"`
-	Reasons []string `json:"reasons,omitempty"`
+	Mode      string   `json:"mode"` // "all" | "select" | "build_only"
+	Tests     []string `json:"tests,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+	Reasons   []string `json:"reasons,omitempty"`
+	SpotTests []string `json:"spot_tests,omitempty"`
+	Depth     *int     `json:"depth,omitempty"`
 }
 
 // TestEvent is a structured per-test or package-level execution record written
 // as JSON Lines by testfast -events and consumed by testimpact shadow.
 type TestEvent struct {
-	Package    string  `json:"package"`
-	Test       string  `json:"test,omitempty"`
-	Parent     string  `json:"parent,omitempty"`
-	Status     string  `json:"status"` // pass | fail | skip | flaky | build_fail | panic | timeout | no_event
-	DurationMs float64 `json:"duration_ms,omitempty"`
-	Detail     string  `json:"detail,omitempty"`
-	File       string  `json:"file,omitempty"`   // source file of the failure, as printed by package testing
-	Line       int     `json:"line,omitempty"`   // line in File
-	Output     string  `json:"output,omitempty"` // captured log of a failure (capped)
+	Package            string  `json:"package"`
+	Test               string  `json:"test,omitempty"`
+	Parent             string  `json:"parent,omitempty"`
+	Status             string  `json:"status"` // pass | fail | skip | flaky | build_fail | panic | timeout | no_event
+	DurationMs         float64 `json:"duration_ms,omitempty"`
+	Detail             string  `json:"detail,omitempty"`
+	File               string  `json:"file,omitempty"`   // source file of the failure, as printed by package testing
+	Line               int     `json:"line,omitempty"`   // line in File
+	Output             string  `json:"output,omitempty"` // captured log of a failure (capped)
+	SpotCheck          bool    `json:"spot_check,omitempty"`
+	Contradiction      bool    `json:"contradiction,omitempty"`
+	Cached             bool    `json:"cached,omitempty"`
+	FirstAttemptFailed bool    `json:"first_attempt_failed,omitempty"`
+}
+
+// RunManifest is the final events.jsonl record (status "run_manifest").
+type RunManifest struct {
+	Status              string              `json:"status"`
+	SchemaVersion       int                 `json:"schema_version"`
+	PlanDigest          string              `json:"plan_digest"`
+	PlanMode            string              `json:"plan_mode"`
+	CheckoutDigest      string              `json:"checkout_digest"`
+	BuildIdentityDigest string              `json:"build_identity_digest"`
+	Filtered            bool                `json:"filtered"`
+	Count               int                 `json:"count"`
+	Completed           bool                `json:"completed"`
+	EventCount          int                 `json:"event_count"`
+	CachedCount         int                 `json:"cached_count"`
+	DiscoveredInventory map[string][]string `json:"discovered_inventory"`
+}
+
+func (p *Plan) Selective() bool { return p != nil && (p.Mode == "impact" || p.Mode == "spot") }
+
+// ComputePlanDigest hashes the canonical JSON without its own digest.
+func ComputePlanDigest(p *Plan) string {
+	copyPlan := *p
+	copyPlan.PlanDigest = ""
+	data, _ := json.Marshal(copyPlan)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
 // ReadPlan loads and validates a Plan JSON file.
 func ReadPlan(path string) (*Plan, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open plan: %w", err)
+	}
+	defer f.Close()
+	const limit = 256 << 20
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if len(data) > limit {
+		return nil, fmt.Errorf("plan exceeds %d bytes", limit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read plan: %w", err)
 	}
@@ -87,15 +140,53 @@ func ReadPlan(path string) (*Plan, error) {
 	if p.SchemaVersion != SchemaVersion {
 		return nil, fmt.Errorf("unsupported plan schema_version %d (want %d)", p.SchemaVersion, SchemaVersion)
 	}
-	switch p.Mode {
-	case "impact", "full", "shadow":
-	default:
+	if !p.Selective() && p.Mode != "full" && p.Mode != "shadow" {
 		return nil, fmt.Errorf("unknown plan mode %q", p.Mode)
 	}
-	if p.Mode == "impact" && len(p.Packages) == 0 {
-		return nil, fmt.Errorf("impact plan has empty packages map")
+	if p.Selective() && len(p.Packages) == 0 {
+		return nil, fmt.Errorf("%s plan has empty packages map", p.Mode)
+	}
+	for pkg, pp := range p.Packages {
+		if pkg == "" {
+			return nil, fmt.Errorf("empty package name")
+		}
+		if err := pp.validate(p.Mode); err != nil {
+			return nil, fmt.Errorf("package %s: %w", pkg, err)
+		}
 	}
 	return &p, nil
+}
+
+func (pp PackagePlan) validate(mode string) error {
+	switch pp.Mode {
+	case "all":
+		if len(pp.Tests)+len(pp.SpotTests) > 0 {
+			return fmt.Errorf("all plan contains tests")
+		}
+	case "build_only":
+		if len(pp.Tests) > 0 {
+			return fmt.Errorf("build_only plan contains impacted tests")
+		}
+	case "select":
+		if len(pp.Tests) == 0 {
+			return fmt.Errorf("select plan has no tests")
+		}
+	default:
+		return fmt.Errorf("unknown package mode %q", pp.Mode)
+	}
+	if mode != "spot" && len(pp.SpotTests) > 0 {
+		return fmt.Errorf("spot tests outside spot plan")
+	}
+	seen := map[string]bool{}
+	for _, group := range [][]string{pp.Tests, pp.SpotTests} {
+		for _, name := range group {
+			if name == "" || seen[name] {
+				return fmt.Errorf("empty or duplicate test %q", name)
+			}
+			seen[name] = true
+		}
+	}
+	return nil
 }
 
 // WritePlan atomically writes a Plan JSON file.
@@ -125,49 +216,57 @@ func WritePlan(path string, p *Plan) error {
 // malformed mode, missing package entry, or unexpected empty intersection
 // widens safely back to running the full package.
 func ApplyPackagePlan(plan *Plan, importPath string, discovered []string) (mode string, selected []string, filtered bool, warning string) {
-	if plan == nil || plan.Mode != "impact" {
-		return "all", discovered, false, ""
+	// Legacy callers cannot distinguish spot results from impacted results.
+	if plan.Selective() && plan.Mode == "spot" {
+		return "all", discovered, false, "spot plan requires v4 execution; widening to all"
+	}
+	r := ApplyPackagePlanV4(plan, importPath, discovered)
+	return r.Mode, r.Impacted, r.Filtered, r.Warning
+}
+
+type PlanSelection struct {
+	Mode           string
+	Impacted, Spot []string
+	Filtered       bool
+	Warning        string
+}
+
+// ApplyPackagePlanV4 validates both selections against the same inventory.
+func ApplyPackagePlanV4(plan *Plan, importPath string, discovered []string) PlanSelection {
+	all := PlanSelection{Mode: "all", Impacted: discovered}
+	if !plan.Selective() {
+		return all
 	}
 	pp, ok := plan.Packages[importPath]
 	if !ok {
-		return "all", discovered, false, fmt.Sprintf("package %s missing from impact plan; widening to all", importPath)
+		all.Warning = fmt.Sprintf("package %s missing from plan; widening to all", importPath)
+		return all
 	}
-	switch pp.Mode {
-	case "all":
-		return "all", discovered, false, ""
-	case "build_only":
-		return "build_only", nil, false, ""
-	case "select":
-		if len(pp.Tests) == 0 {
-			return "all", discovered, false, fmt.Sprintf("package %s select plan has no tests; widening to all", importPath)
-		}
-		available := make(map[string]struct{}, len(discovered))
-		for _, t := range discovered {
-			available[t] = struct{}{}
-		}
-		seen := make(map[string]struct{}, len(pp.Tests))
-		out := make([]string, 0, len(pp.Tests))
-		for _, name := range pp.Tests {
-			if name == "" {
-				return "all", discovered, false, fmt.Sprintf("package %s select plan contains empty test name; widening to all", importPath)
-			}
-			if _, dup := seen[name]; dup {
-				return "all", discovered, false, fmt.Sprintf("package %s select plan has duplicate test %q; widening to all", importPath, name)
-			}
-			seen[name] = struct{}{}
-			if _, ok := available[name]; !ok {
-				return "all", discovered, false, fmt.Sprintf("package %s planned test %q not found in binary inventory; widening to all", importPath, name)
-			}
-			out = append(out, name)
-		}
-		if len(out) == 0 {
-			return "all", discovered, false, fmt.Sprintf("package %s select intersection is empty; widening to all", importPath)
-		}
-		slices.Sort(out)
-		return "select", out, true, ""
-	default:
-		return "all", discovered, false, fmt.Sprintf("package %s has unknown plan mode %q; widening to all", importPath, pp.Mode)
+	if err := pp.validate(plan.Mode); err != nil {
+		all.Warning = fmt.Sprintf("package %s: %v; widening to all", importPath, err)
+		return all
 	}
+	if pp.Mode == "all" {
+		return all
+	}
+	if len(pp.Tests)+len(pp.SpotTests) == 0 {
+		return PlanSelection{Mode: "build_only"}
+	}
+	available := make(map[string]bool, len(discovered))
+	for _, name := range discovered {
+		available[name] = true
+	}
+	r := PlanSelection{Mode: "select", Impacted: slices.Clone(pp.Tests), Spot: slices.Clone(pp.SpotTests), Filtered: true}
+	for _, names := range [][]string{r.Impacted, r.Spot} {
+		for _, name := range names {
+			if !available[name] {
+				all.Warning = fmt.Sprintf("package %s planned test %q missing from inventory; widening to all", importPath, name)
+				return all
+			}
+		}
+		slices.Sort(names)
+	}
+	return r
 }
 
 // WriteEventsJSONL atomically writes structured test events as NDJSON.

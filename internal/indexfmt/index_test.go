@@ -1,0 +1,173 @@
+package indexfmt
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ggstaxx/tools/internal/capability"
+	"github.com/ironpark/homun"
+	"github.com/ironpark/homun/gen"
+)
+
+func validIndex() *Index {
+	return &Index{
+		SchemaVersion: SchemaVersion, SymbolKeyVersion: CurrentSymbolKeyVersion, BaseCommit: "abc", ModulePath: "m",
+		CoverPkg: "./...", CoverMode: "count", MaxCohortTests: 10, Shards: []string{"a"}, Packages: []string{"m/pkg"},
+		PkgAllTests: map[string][]string{"0": {"TestA", "TestB"}},
+		Cohorts:     []Cohort{{Tests: []string{"TestA"}}, {ID: 1, Tests: []string{"TestB"}}},
+		Symbols:     map[string][]int{"sym": {0, 1}},
+	}
+}
+
+func TestValidateIndex(t *testing.T) {
+	for name, mutate := range map[string]func(*Index){
+		"schema":       func(i *Index) { i.SchemaVersion-- },
+		"key":          func(i *Index) { i.SymbolKeyVersion++ },
+		"analysis":     func(i *Index) { i.AnalysisVersion++ },
+		"rules":        func(i *Index) { i.CapabilityRulesVersion++ },
+		"commit":       func(i *Index) { i.BaseCommit = "" },
+		"module":       func(i *Index) { i.ModulePath = "" },
+		"policy":       func(i *Index) { i.MaxCohortTests++ },
+		"cover":        func(i *Index) { i.CoverPkg = "." },
+		"mode":         func(i *Index) { i.CoverMode = "set" },
+		"shard":        func(i *Index) { i.Shards = []string{"a", "a"} },
+		"package":      func(i *Index) { i.Packages = append(i.Packages, "m/pkg"); i.PkgAllTests["1"] = nil },
+		"overlap":      func(i *Index) { i.UnindexedPackages = i.Packages },
+		"missing":      func(i *Index) { delete(i.PkgAllTests, "0") },
+		"missing test": func(i *Index) { i.PkgAllTests["0"] = append(i.PkgAllTests["0"], "TestC") },
+		"duplicate":    func(i *Index) { i.Cohorts[1].Tests = i.Cohorts[0].Tests },
+		"empty":        func(i *Index) { i.Cohorts[1].Tests = nil },
+		"id":           func(i *Index) { i.Cohorts[1].ID = 2 },
+		"pid":          func(i *Index) { i.Cohorts[1].PkgID = -1 },
+		"tier":         func(i *Index) { i.Cohorts[0].CacheEligible = true },
+		"unordered":    func(i *Index) { i.Symbols["sym"] = []int{1, 0} },
+		"repeated":     func(i *Index) { i.Symbols["sym"] = []int{0, 0} },
+		"range":        func(i *Index) { i.Symbols["sym"] = []int{2} },
+	} {
+		idx := validIndex()
+		mutate(idx)
+		if ValidateIndex(idx, ValidateOptions{CoverPkg: "./...", MaxCohortTests: 10}) == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
+func TestHomunPartition(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		n := t.Draw("tests", gen.IntRange(1, 50))
+		idx := validIndex()
+		idx.Cohorts = nil
+		idx.Symbols = map[string][]int{}
+		idx.PkgAllTests["0"] = nil
+		for id := range n {
+			name := "Test" + strconv.Itoa(id)
+			idx.Cohorts = append(idx.Cohorts, Cohort{ID: id, Tests: []string{name}})
+			idx.PkgAllTests["0"] = append(idx.PkgAllTests["0"], name)
+		}
+		if err := ValidateIndex(idx, ValidateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		lost := t.Draw("lost", gen.IntRange(0, n-1))
+		idx.Cohorts[lost].Tests[0] = "TestUnknown"
+		if ValidateIndex(idx, ValidateOptions{}) == nil {
+			t.Fatal("accepted substitution")
+		}
+	}, homun.WithChecks(50))
+}
+
+func TestIndexStream(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.gz")
+	idx := validIndex()
+	if err := WriteIndex(path, idx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadIndex(path); err != nil || !reflect.DeepEqual(got, idx) {
+		t.Fatalf("roundtrip %v %v", got, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(idx)
+	if !bytes.Contains(body, []byte(`"tier":""`)) {
+		t.Fatal("unknown tier omitted")
+	}
+	if _, err := decodeIndex(bytes.NewReader(body), int64(len(body)-1)); err == nil {
+		t.Fatal("accepted over-limit JSON")
+	}
+	var extra bytes.Buffer
+	gz := gzip.NewWriter(&extra)
+	gz.Write([]byte("{}"))
+	gz.Close()
+	corrupt := bytes.Clone(data)
+	corrupt[len(data)-8] ^= 1
+	for _, bad := range [][]byte{corrupt, data[:len(data)-1], append(data, extra.Bytes()...)} {
+		if err := os.WriteFile(path, bad, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadIndex(path); err == nil {
+			t.Fatal("accepted corrupt or trailing data")
+		}
+	}
+}
+
+func TestBuildIdentity(t *testing.T) {
+	env := map[string]string{"GOARCH": "mips64le", "GOMIPS64": "softfloat", "CGO_ENABLED": "0", "GOFLAGS": "-ldflags=secret"}
+	get := func() BuildIdentity {
+		t.Helper()
+		id, err := identityFromEnv(env, " demo ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	a := get()
+	if a.ArchLevel != "softfloat" || a.BuildTags != "demo" || a.CGOFlagsDigest != "" || a.GoWorkDigest != "off" {
+		t.Fatal(a)
+	}
+	env["CC"] = "ab"
+	env["CXX"] = "c"
+	if get() != a {
+		t.Fatal("disabled cgo changed identity")
+	}
+	env["CGO_ENABLED"] = "1"
+	b := get()
+	env["CC"], env["CXX"] = "a", "bc"
+	if get().CGOFlagsDigest == b.CGOFlagsDigest {
+		t.Fatal("unframed flags")
+	}
+	for _, flag := range []string{"-overlay", "-modfile", "-toolexec", "-pgo"} {
+		env["GOFLAGS"] = flag + "=secret"
+		id := get()
+		if !id.HasUnsafeGoFlags() || id.Digest() == a.Digest() || strings.Contains(id.Diff(a), "secret") || strings.Contains(id.Diff(a), "GOARCH") {
+			t.Fatal("unsafe flags or diagnostic")
+		}
+	}
+	path := filepath.Join(t.TempDir(), "go.work")
+	env["GOWORK"] = path
+	if err := os.WriteFile(path, []byte("go 1.27"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	work := get()
+	if err := os.WriteFile(path+".sum", []byte("sum"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if work.GoWorkDigest == get().GoWorkDigest {
+		t.Fatal("workspace checksum ignored")
+	}
+}
+
+func TestTierOrder(t *testing.T) {
+	for i, tier := range []capability.Tier{capability.TierPure, capability.TierTargetPure, capability.TierSandboxed, capability.TierNonDet, capability.TierHostEffectful, capability.TierUnknown} {
+		if !tier.Valid() || tier.Rank() != i+1 || tier.Cacheable() != (i < 3) || capability.Worst(tier, capability.TierPure) != tier {
+			t.Fatal(tier)
+		}
+	}
+}

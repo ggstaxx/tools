@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -106,7 +107,7 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 		fmt.Fprintf(os.Stderr, "testimpact index: cannot reuse -prev %s (%s); performing full index\n", o.prevPath, reason)
 		return &prevReuseState{invalidationNote: reason}
 	}
-	prev, err := readIndexGzip(o.prevPath)
+	prev, err := indexfmt.ReadIndex(o.prevPath)
 	if err != nil {
 		return fail(fmt.Sprintf("load failed: %v", err))
 	}
@@ -116,11 +117,14 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 	if prev.ConfigDigest != cfgDigest {
 		return fail("config digest mismatch")
 	}
-	if prev.CoverPkg != "" && prev.CoverPkg != o.coverPkg {
-		return fail(fmt.Sprintf("coverpkg mismatch (%q != %q)", prev.CoverPkg, o.coverPkg))
+	if ident.HasUnsafeGoFlags() {
+		return fail("unsafe GOFLAGS")
 	}
-	if prev.BaseCommit == "" {
-		return fail("previous index has empty base_commit")
+	if prev.ModulePath != modPath || prev.ModuleRel != modRel {
+		return fail("module mismatch")
+	}
+	if err := indexfmt.ValidateIndex(prev, indexfmt.ValidateOptions{CoverPkg: o.coverPkg, CoverMode: "count", MaxCohortTests: o.maxCohortTests}); err != nil {
+		return fail(err.Error())
 	}
 	if _, err := gitOutput(ctx, repoRoot, "rev-parse", "--verify", prev.BaseCommit+"^{commit}"); err != nil {
 		return fail(fmt.Sprintf("previous commit %s not found in git history", shortSHA(prev.BaseCommit)))
@@ -194,14 +198,17 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	if err != nil {
 		return fmt.Errorf("resolve HEAD commit: %w", err)
 	}
-	if dirty, err := gitOutput(ctx, repoRoot, "status", "--porcelain", "--untracked-files=no"); err == nil && dirty != "" {
-		fmt.Fprintf(os.Stderr, "testimpact index: warning: uncommitted changes are being indexed as commit %s; plans made from this index may miss tests\n", shortSHA(baseCommit))
+	if err := requireCleanCheckout(ctx, repoRoot, o.outPath, o.prevPath); err != nil {
+		return err
+	}
+	if o.maxCohortTests <= 0 {
+		o.maxCohortTests = defaultMaxCohortTests
 	}
 	modPath, err := modulePath(ctx, modRoot)
 	if err != nil {
 		return err
 	}
-	ident, err := currentBuildIdentity(ctx, modRoot, o.tags)
+	ident, err := indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags)
 	if err != nil {
 		return err
 	}
@@ -237,6 +244,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	var cohorts []Cohort
 	pkgAllTests := make(map[string][]string)
 	symbolSets := make(map[string]map[int]struct{})
+	reuseGen := map[string]int{}
 	var reusedPkgCount int
 	var uncertainCount int
 
@@ -263,14 +271,9 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 					pkgAllTests[strconv.Itoa(pkgID)] = slices.Clone(reuse.prev.PkgAllTests[strconv.Itoa(oldPkgID)])
 					for _, oldC := range reuse.pkgCohorts[oldPkgID] {
 						newCID := len(cohorts)
-						cohorts = append(cohorts, Cohort{
-							ID:              newCID,
-							PkgID:           pkgID,
-							Name:            oldC.Name,
-							Tests:           slices.Clone(oldC.Tests),
-							Uncertain:       oldC.Uncertain,
-							UncertainReason: oldC.UncertainReason,
-						})
+						c := oldC
+						c.ID, c.PkgID = newCID, pkgID
+						cohorts = append(cohorts, c)
 						if oldC.Uncertain {
 							uncertainCount++
 						}
@@ -278,6 +281,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 							addSymbolHit(sym, newCID)
 						}
 					}
+					reuseGen[lp.ImportPath] = reuse.prev.ReuseGen[lp.ImportPath] + 1
 					reusedPkgCount++
 					continue
 				}
@@ -365,20 +369,37 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	}
 
 	idx := &Index{
-		SchemaVersion:     planfmt.SchemaVersion,
-		BuildIdentity:     ident,
-		ConfigDigest:      cfgDigest,
-		CoverPkg:          o.coverPkg,
-		BaseCommit:        baseCommit,
-		GeneratedAt:       time.Now().UTC().Format(time.RFC3339),
-		Shards:            []string{o.shard},
-		Packages:          indexedPkgs,
-		Cohorts:           cohorts,
-		Symbols:           symbols,
-		PkgAllTests:       pkgAllTests,
-		UnindexedPackages: unindexedPkgs,
+		SchemaVersion:          indexfmt.SchemaVersion,
+		ModulePath:             modPath,
+		ModuleRel:              modRel,
+		ReuseGen:               reuseGen,
+		SymbolKeyVersion:       indexfmt.CurrentSymbolKeyVersion,
+		AnalysisVersion:        indexfmt.CurrentAnalysisVersion,
+		CapabilityRulesVersion: indexfmt.CurrentCapabilityRulesVersion,
+		CoverMode:              "count",
+		MaxCohortTests:         o.maxCohortTests,
+		BuildIdentity:          ident,
+		ConfigDigest:           cfgDigest,
+		CoverPkg:               o.coverPkg,
+		BaseCommit:             baseCommit,
+		GeneratedAt:            time.Now().UTC().Format(time.RFC3339),
+		Shards:                 []string{o.shard},
+		Packages:               indexedPkgs,
+		Cohorts:                cohorts,
+		Symbols:                symbols,
+		PkgAllTests:            pkgAllTests,
+		UnindexedPackages:      unindexedPkgs,
 	}
-	if err := writeIndexGzip(o.outPath, idx); err != nil {
+	if err := indexfmt.ValidateIndex(idx, indexfmt.ValidateOptions{}); err != nil {
+		return err
+	}
+	if err := requireCleanCheckout(ctx, repoRoot, o.outPath, o.prevPath); err != nil {
+		return err
+	}
+	if head, err := gitOutput(ctx, repoRoot, "rev-parse", "HEAD"); err != nil || head != baseCommit {
+		return fmt.Errorf("HEAD changed while indexing")
+	}
+	if err := indexfmt.WriteIndex(o.outPath, idx); err != nil {
 		return fmt.Errorf("write index: %w", err)
 	}
 	fi, _ := os.Stat(o.outPath)
@@ -413,8 +434,9 @@ func buildCoveredBinary(ctx context.Context, modRoot string, o indexOptions, bp 
 	args = append(args, bp.info.ImportPath)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = modRoot
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("build covered test binary %s: %w\n%s", bp.info.ImportPath, err, strings.TrimSpace(string(out)))
+	// Go and linker diagnostics can echo flags (including -ldflags values).
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("build covered test binary %s: %w", bp.info.ImportPath, err)
 	}
 
 	listCmd := exec.CommandContext(ctx, bp.bin, "-test.list", ".")
@@ -742,4 +764,34 @@ func tailString(s string, maxChars int) string {
 		return s
 	}
 	return s[len(s)-maxChars:]
+}
+
+// Only exact untracked index artifacts may be excluded. Tracked edits,
+// directories, symlinks and source files must never disappear via -prev.
+func requireCleanCheckout(ctx context.Context, root string, outputs ...string) error {
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+	cmd.Dir = root
+	data, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("check clean checkout: %w", err)
+	}
+	allowed := repoRelFiles(root, outputs...)
+	for record := range strings.SplitSeq(string(data), "\x00") {
+		if record == "" {
+			continue
+		}
+		if path, ok := strings.CutPrefix(record, "?? "); ok && slices.Contains(allowed, path) {
+			full := filepath.Join(root, path)
+			if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() {
+				if strings.HasSuffix(path, ".json.gz") {
+					continue
+				}
+				if _, err := indexfmt.ReadIndex(full); err == nil {
+					continue
+				}
+			}
+		}
+		return fmt.Errorf("dirty checkout: %q (requires clean tracked and untracked inputs)", record)
+	}
+	return nil
 }

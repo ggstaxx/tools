@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/indexfmt"
 )
 
 func runMergeCmd(args []string) error {
@@ -25,7 +25,7 @@ func runMergeCmd(args []string) error {
 
 	shards := make([]*Index, 0, len(inputs))
 	for _, path := range inputs {
-		idx, err := readIndexGzip(path)
+		idx, err := indexfmt.ReadIndex(path)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", path, err)
 		}
@@ -39,7 +39,7 @@ func runMergeCmd(args []string) error {
 	if err := checkExpectedShards(merged.Shards, *expect); err != nil {
 		return err
 	}
-	if err := writeIndexGzip(*outPath, merged); err != nil {
+	if err := indexfmt.WriteIndex(*outPath, merged); err != nil {
 		return fmt.Errorf("write merged index: %w", err)
 	}
 	fmt.Printf("testimpact merge: %d shards -> %d pkgs (%d unindexed), %d cohorts, %d symbols\n",
@@ -70,13 +70,11 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 		return nil, fmt.Errorf("no indexes to merge")
 	}
 	ref := inputs[0]
-	if ref.SchemaVersion != planfmt.SchemaVersion {
-		return nil, fmt.Errorf("unsupported schema_version %d", ref.SchemaVersion)
+	if ref == nil {
+		return nil, fmt.Errorf("missing reference shard")
 	}
-	if ref.BaseCommit == "" {
-		return nil, fmt.Errorf("shard 0 has empty base_commit")
-	}
-
+	policy := indexfmt.ValidateOptions{CoverPkg: ref.CoverPkg, CoverMode: ref.CoverMode, MaxCohortTests: ref.MaxCohortTests}
+	reuseGen := map[string]int{}
 	pkgSeen := make(map[string]int)
 	unindexedSet := make(map[string]struct{})
 	shardNamesSet := make(map[string]struct{})
@@ -87,25 +85,26 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 	symSets := make(map[string]map[int]struct{})
 
 	for si, in := range inputs {
-		if in.SchemaVersion != planfmt.SchemaVersion {
-			return nil, fmt.Errorf("shard %d schema_version %d != %d", si, in.SchemaVersion, planfmt.SchemaVersion)
+		if err := indexfmt.ValidateIndex(in, policy); err != nil {
+			return nil, fmt.Errorf("shard %d: %w", si, err)
+		}
+		if in.ModulePath != ref.ModulePath || in.ModuleRel != ref.ModuleRel {
+			return nil, fmt.Errorf("shard %d module mismatch", si)
 		}
 		if in.BaseCommit != ref.BaseCommit {
 			return nil, fmt.Errorf("shard %d base_commit %q != %q", si, in.BaseCommit, ref.BaseCommit)
 		}
 		if in.BuildIdentity != ref.BuildIdentity {
-			return nil, fmt.Errorf("shard %d build_identity %+v != %+v", si, in.BuildIdentity, ref.BuildIdentity)
+			return nil, fmt.Errorf("shard %d build_identity mismatch: %s", si, ref.BuildIdentity.Diff(in.BuildIdentity))
 		}
 		if in.ConfigDigest != ref.ConfigDigest {
 			return nil, fmt.Errorf("shard %d config_digest %q != %q", si, in.ConfigDigest, ref.ConfigDigest)
 		}
-		if in.CoverPkg != ref.CoverPkg {
-			return nil, fmt.Errorf("shard %d cover_pkg %q != %q", si, in.CoverPkg, ref.CoverPkg)
-		}
 		for _, sn := range in.Shards {
-			if sn != "" {
-				shardNamesSet[sn] = struct{}{}
+			if _, dup := shardNamesSet[sn]; dup {
+				return nil, fmt.Errorf("duplicate shard %q", sn)
 			}
+			shardNamesSet[sn] = struct{}{}
 		}
 		for _, up := range in.UnindexedPackages {
 			unindexedSet[up] = struct{}{}
@@ -118,6 +117,9 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 			}
 			newPkgID := len(mergedPkgs)
 			pkgSeen[pkgPath] = newPkgID
+			if gen, ok := in.ReuseGen[pkgPath]; ok {
+				reuseGen[pkgPath] = gen
+			}
 			mergedPkgs = append(mergedPkgs, pkgPath)
 			pkgRemap[localPkgID] = newPkgID
 
@@ -128,23 +130,9 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 
 		cohortRemap := make(map[int]int, len(in.Cohorts))
 		for _, c := range in.Cohorts {
-			newPkgID, ok := pkgRemap[c.PkgID]
-			if !ok {
-				return nil, fmt.Errorf("shard %d cohort %d references unknown pkg_id %d", si, c.ID, c.PkgID)
-			}
-			if _, dup := cohortRemap[c.ID]; dup {
-				return nil, fmt.Errorf("shard %d has duplicate cohort id %d", si, c.ID)
-			}
-			newCID := len(mergedCohorts)
-			cohortRemap[c.ID] = newCID
-			mergedCohorts = append(mergedCohorts, Cohort{
-				ID:              newCID,
-				PkgID:           newPkgID,
-				Name:            c.Name,
-				Tests:           slices.Clone(c.Tests),
-				Uncertain:       c.Uncertain,
-				UncertainReason: c.UncertainReason,
-			})
+			cohortRemap[c.ID] = len(mergedCohorts)
+			c.ID, c.PkgID = len(mergedCohorts), pkgRemap[c.PkgID]
+			mergedCohorts = append(mergedCohorts, c)
 		}
 
 		for sym, localCIDs := range in.Symbols {
@@ -191,18 +179,10 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 	}
 	slices.Sort(unindexed)
 
-	return &Index{
-		SchemaVersion:     planfmt.SchemaVersion,
-		BuildIdentity:     ref.BuildIdentity,
-		ConfigDigest:      ref.ConfigDigest,
-		CoverPkg:          ref.CoverPkg,
-		BaseCommit:        ref.BaseCommit,
-		GeneratedAt:       time.Now().UTC().Format(time.RFC3339),
-		Shards:            shardNames,
-		Packages:          mergedPkgs,
-		Cohorts:           mergedCohorts,
-		Symbols:           symbols,
-		PkgAllTests:       pkgAllTests,
-		UnindexedPackages: unindexed,
-	}, nil
+	merged := *ref
+	merged.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+	merged.Shards, merged.Packages, merged.Cohorts = shardNames, mergedPkgs, mergedCohorts
+	merged.Symbols, merged.PkgAllTests, merged.UnindexedPackages = symbols, pkgAllTests, unindexed
+	merged.ReuseGen = reuseGen
+	return &merged, nil
 }

@@ -1,0 +1,117 @@
+package indexfmt
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"reflect"
+	"strings"
+)
+
+// BuildIdentity remains comparable. Raw command-line and compiler flags are
+// never serialized or included in diagnostics.
+type BuildIdentity struct {
+	GoVersion      string `json:"go_version"`
+	GOOS           string `json:"goos"`
+	GOARCH         string `json:"goarch"`
+	ArchLevel      string `json:"arch_level"`
+	CGOEnabled     string `json:"cgo_enabled"`
+	CGOFlagsDigest string `json:"cgo_flags_digest"`
+	BuildTags      string `json:"build_tags"`
+	GoExperiment   string `json:"goexperiment"`
+	GoFIPS140      string `json:"gofips140"`
+	GoDebug        string `json:"godebug"`
+	GoFlagsDigest  string `json:"goflags_digest"`
+	GoWorkDigest   string `json:"gowork_digest"`
+	UnsafeGoFlag   string `json:"unsafe_go_flag,omitempty"` // flag name only
+}
+
+func digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+
+func framedDigest(values ...string) string {
+	h := sha256.New()
+	for _, v := range values {
+		fmt.Fprintf(h, "%d:%s", len(v), v)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func (id BuildIdentity) Digest() string {
+	b, _ := json.Marshal(id)
+	return digest(b)
+}
+
+func (id BuildIdentity) Diff(other BuildIdentity) string {
+	a, b := reflect.ValueOf(id), reflect.ValueOf(other)
+	var fields []string
+	for i := range a.NumField() {
+		x, y := a.Field(i).String(), b.Field(i).String()
+		if x == y {
+			continue
+		}
+		name := a.Type().Field(i).Name
+		if strings.HasSuffix(name, "Digest") {
+			x, y = x[:min(12, len(x))], y[:min(12, len(y))]
+		}
+		fields = append(fields, fmt.Sprintf("%s %q -> %q", name, x, y))
+	}
+	return strings.Join(fields, ", ")
+}
+
+func (id BuildIdentity) HasUnsafeGoFlags() bool { return id.UnsafeGoFlag != "" }
+
+func unsafeGoFlag(flags string) string {
+	for _, name := range []string{"-overlay", "-toolexec", "-modfile", "-pgo"} {
+		if strings.Contains(flags, name) {
+			return name
+		}
+	}
+	return ""
+}
+
+func CurrentBuildIdentity(ctx context.Context, dir, buildTags string) (BuildIdentity, error) {
+	cmd := exec.CommandContext(ctx, "go", "env", "-json")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return BuildIdentity{}, fmt.Errorf("go env -json: %w", err)
+	}
+	var env map[string]string
+	if err := json.Unmarshal(out, &env); err != nil {
+		return BuildIdentity{}, fmt.Errorf("decode go env: %w", err)
+	}
+	return identityFromEnv(env, buildTags)
+}
+
+func identityFromEnv(env map[string]string, tags string) (BuildIdentity, error) {
+	archKey := map[string]string{
+		"amd64": "GOAMD64", "arm64": "GOARM64", "386": "GO386", "arm": "GOARM",
+		"mips": "GOMIPS", "mipsle": "GOMIPS", "mips64": "GOMIPS64", "mips64le": "GOMIPS64",
+		"ppc64": "GOPPC64", "ppc64le": "GOPPC64", "riscv64": "GORISCV64", "wasm": "GOWASM",
+	}
+	id := BuildIdentity{
+		GoVersion: env["GOVERSION"], GOOS: env["GOOS"], GOARCH: env["GOARCH"], ArchLevel: env[archKey[env["GOARCH"]]],
+		CGOEnabled: env["CGO_ENABLED"], BuildTags: strings.TrimSpace(tags),
+		GoExperiment: env["GOEXPERIMENT"], GoFIPS140: env["GOFIPS140"], GoDebug: env["GODEBUG"],
+		GoFlagsDigest: digest([]byte(env["GOFLAGS"])), UnsafeGoFlag: unsafeGoFlag(env["GOFLAGS"]), GoWorkDigest: "off",
+	}
+	if id.CGOEnabled == "1" {
+		id.CGOFlagsDigest = framedDigest(env["CC"], env["CXX"], env["CGO_CFLAGS"], env["CGO_CPPFLAGS"], env["CGO_CXXFLAGS"], env["CGO_FFLAGS"], env["CGO_LDFLAGS"])
+	}
+	if path := env["GOWORK"]; path != "" && path != "off" {
+		work, err := os.ReadFile(path)
+		if err != nil {
+			return BuildIdentity{}, err
+		}
+		sum, err := os.ReadFile(path + ".sum")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return BuildIdentity{}, err
+		}
+		id.GoWorkDigest = framedDigest(string(work), string(sum))
+	}
+	return id, nil
+}

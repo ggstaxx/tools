@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 	"github.com/ironpark/homun"
 	"github.com/ironpark/homun/gen"
@@ -268,7 +269,7 @@ func TestHomunMergeIndexesInvariants(t *testing.T) {
 		numShards := t.Draw("num_shards", gen.IntRange(1, 4))
 		t.CoverBool("multi_shard", 40, 10, numShards > 1)
 
-		ident := BuildIdentity{GoVersion: "go1.27.5", GOOS: "linux", GOARCH: "amd64", CGOEnabled: "0", GoWork: "off"}
+		ident := BuildIdentity{GoVersion: "go1.27.5", GOOS: "linux", GOARCH: "amd64", CGOEnabled: "0", GoWorkDigest: "off"}
 		sharedSyms := []string{"shared/a.go::FnA@L1:C1", "shared/b.go::FnB@L2:C1", "shared/c.go::FnC@L3:C1"}
 
 		shards := make([]*Index, numShards)
@@ -299,7 +300,12 @@ func TestHomunMergeIndexesInvariants(t *testing.T) {
 			}
 
 			shards[si] = &Index{
-				SchemaVersion:     planfmt.SchemaVersion,
+				SchemaVersion:     indexfmt.SchemaVersion,
+				ModulePath:        "mod",
+				SymbolKeyVersion:  indexfmt.CurrentSymbolKeyVersion,
+				CoverPkg:          "./...",
+				CoverMode:         "count",
+				MaxCohortTests:    10,
 				BuildIdentity:     ident,
 				BaseCommit:        "deadbeef",
 				Shards:            []string{fmt.Sprintf("shard-%d", si)},

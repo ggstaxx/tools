@@ -90,6 +90,9 @@ func writeExplain(w io.Writer, p *planfmt.Plan, pkgFilter string) error {
 		default:
 			fmt.Fprintf(&b, "  [%s] %s\n", pp.Mode, name)
 		}
+		if len(pp.SpotTests) > 0 {
+			fmt.Fprintf(&b, "    spot tests: %s\n", strings.Join(pp.SpotTests, ", "))
+		}
 		for _, r := range reasons {
 			fmt.Fprintf(&b, "    reason: %s\n", r)
 		}

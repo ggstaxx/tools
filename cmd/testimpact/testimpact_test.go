@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -188,9 +189,14 @@ func TestA(t *testing.T) {}
 func TestMergeIndexes(t *testing.T) {
 	t.Parallel()
 
-	ident := BuildIdentity{GoVersion: "go1.27.5", GOOS: "linux", GOARCH: "amd64", CGOEnabled: "0", GoWork: "off"}
+	ident := BuildIdentity{GoVersion: "go1.27.5", GOOS: "linux", GOARCH: "amd64", CGOEnabled: "0", GoWorkDigest: "off"}
 	s1 := &Index{
-		SchemaVersion:     planfmt.SchemaVersion,
+		SchemaVersion:     indexfmt.SchemaVersion,
+		ModulePath:        "mod",
+		SymbolKeyVersion:  indexfmt.CurrentSymbolKeyVersion,
+		CoverPkg:          "./...",
+		CoverMode:         "count",
+		MaxCohortTests:    10,
 		BuildIdentity:     ident,
 		BaseCommit:        "abc123",
 		Shards:            []string{"core"},
@@ -201,14 +207,19 @@ func TestMergeIndexes(t *testing.T) {
 		UnindexedPackages: []string{"mod/e2e"},
 	}
 	s2 := &Index{
-		SchemaVersion: planfmt.SchemaVersion,
-		BuildIdentity: ident,
-		BaseCommit:    "abc123",
-		Shards:        []string{"ui"},
-		Packages:      []string{"mod/ui"},
-		Cohorts:       []Cohort{{ID: 0, PkgID: 0, Name: "b_test.go", Tests: []string{"TestUIB"}}},
-		Symbols:       map[string][]int{"shared/util.go::Fn@L1:C1": {0}},
-		PkgAllTests:   map[string][]string{"0": {"TestUIB"}},
+		SchemaVersion:    indexfmt.SchemaVersion,
+		ModulePath:       "mod",
+		SymbolKeyVersion: indexfmt.CurrentSymbolKeyVersion,
+		CoverPkg:         "./...",
+		CoverMode:        "count",
+		MaxCohortTests:   10,
+		BuildIdentity:    ident,
+		BaseCommit:       "abc123",
+		Shards:           []string{"ui"},
+		Packages:         []string{"mod/ui"},
+		Cohorts:          []Cohort{{ID: 0, PkgID: 0, Name: "b_test.go", Tests: []string{"TestUIB"}}},
+		Symbols:          map[string][]int{"shared/util.go::Fn@L1:C1": {0}},
+		PkgAllTests:      map[string][]string{"0": {"TestUIB"}},
 	}
 
 	merged, err := mergeIndexes([]*Index{s1, s2})
@@ -647,7 +658,7 @@ func Bar(x int) int {
 	}, []string{"./..."}); err != nil {
 		t.Fatalf("incremental buildIndex(-prev): %v", err)
 	}
-	incIdx, err := readIndexGzip(incIdxPath)
+	incIdx, err := indexfmt.ReadIndex(incIdxPath)
 	if err != nil {
 		t.Fatal(err)
 	}

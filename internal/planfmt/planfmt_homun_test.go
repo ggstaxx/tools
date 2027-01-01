@@ -394,3 +394,25 @@ func TestHomunWriteJUnitXMLInvariants(t *testing.T) {
 			parsed.Tests, parsed.Failures, parsed.Skipped, wantTests, wantFailures, wantSkipped)
 	}, homun.WithChecks(120), homun.WithStrictCoverage())
 }
+
+func TestHomunSpotInventory(t *testing.T) {
+	homun.Check(t, func(t *homun.T) {
+		names := t.Draw("names", gen.UniqueSliceOf(genTestName(), 2, 10))
+		n := t.Draw("impacted", gen.IntRange(0, len(names)-1))
+		pp := PackagePlan{Mode: "select", Tests: names[:n], SpotTests: names[n:]}
+		if n == 0 {
+			pp.Mode = "build_only"
+		}
+		p := &Plan{Mode: "spot", Packages: map[string]PackagePlan{"p": pp}}
+		got := ApplyPackagePlanV4(p, "p", names)
+		if !p.Selective() || !got.Filtered || len(got.Impacted) != n || len(got.Spot) != len(names)-n {
+			t.Fatalf("selection %+v", got)
+		}
+		if r := ApplyPackagePlanV4(p, "p", names[:len(names)-1]); r.Mode != "all" || r.Warning == "" {
+			t.Fatal("missing spot test did not widen")
+		}
+		if mode, _, _, _ := ApplyPackagePlan(p, "p", names); mode != "all" {
+			t.Fatal("legacy runner narrowed spot plan")
+		}
+	}, homun.WithChecks(50))
+}

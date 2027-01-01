@@ -1,0 +1,16 @@
+version: 1
+files:
+  ignore:
+    - docs/**
+deps:
+  binaries:
+    ./cmd/testfast:
+      - ./cmd/testimpact
+  assets:
+    - match:
+        - schemas/testtools.schema.json
+      packages:
+        - ./internal/config
+tests:
+  uncertain:
+    - "Drift"

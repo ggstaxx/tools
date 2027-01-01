@@ -654,3 +654,26 @@ func normalizeRelPath(p string) string {
 	p = strings.TrimPrefix(p, "./")
 	return p
 }
+
+// PlanDigest binds the index rules and the additional inputs used by the
+// planner. Execution-only choices such as retries do not affect selection.
+func (c *Config) PlanDigest(modPath string) string {
+	if c == nil {
+		c = Default()
+	}
+	payload := struct {
+		Module, Index   string
+		Global, Ignore  []string
+		Deps            DepsConfig
+		MaxStaleCommits *int
+	}{Module: modPath, Index: c.IndexDigest(modPath), Deps: c.Deps, MaxStaleCommits: c.Tests.MaxStaleCommits}
+	for _, g := range c.globalGlobs {
+		payload.Global = append(payload.Global, g.raw)
+	}
+	for _, g := range c.ignoreGlobs {
+		payload.Ignore = append(payload.Ignore, g.raw)
+	}
+	data, _ := json.Marshal(payload)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}

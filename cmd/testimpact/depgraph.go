@@ -73,11 +73,9 @@ func loadDepGraph(ctx context.Context, root, modDir, tags string, extraPkgs []st
 	args = append(args, extraPkgs...)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = modDir
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("go list -deps: %w (%s)", err, tailString(strings.TrimSpace(stderr.String()), 500))
+		return nil, fmt.Errorf("go list -deps: %w", err)
 	}
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved

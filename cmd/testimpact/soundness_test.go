@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ggstaxx/tools/internal/config"
+	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
 
@@ -262,7 +263,7 @@ func TestPlanEditScenarios(t *testing.T) {
 		r.reset()
 		r.write(replaced("go.mod", "third/dep1", "third/dep2"))
 		r.commit()
-		prev, err := readIndexGzip(r.index)
+		prev, err := indexfmt.ReadIndex(r.index)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -270,7 +271,7 @@ func TestPlanEditScenarios(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		reuse := preparePrevReuse(context.Background(), indexOptions{prevPath: r.index, coverPkg: "./..."},
+		reuse := preparePrevReuse(context.Background(), indexOptions{prevPath: r.index, coverPkg: "./...", maxCohortTests: 10},
 			root, root, "", "ex.test/m", r.git("rev-parse", "HEAD"), prev.BuildIdentity, config.Default(), prev.ConfigDigest)
 		if !reuse.reusable {
 			t.Fatalf("index not reusable: %s", reuse.invalidationNote)
@@ -346,5 +347,69 @@ func TestConflictingSum(t *testing.T) {
 	}
 	if got := conflictingSum([]byte(base), []byte("a v1 h1:other\n")); got != "a v1" {
 		t.Fatalf("changed hash not reported: %q", got)
+	}
+}
+
+func TestSnapshotAndIdentityGuards(t *testing.T) {
+	r := newDemoRepo(t, map[string]string{
+		"go.mod":      "module ex.test/m\n\ngo 1.25\n",
+		"p/p_test.go": "package p\nimport \"testing\"\nfunc TestP(t *testing.T) {}\n",
+	})
+	opts := indexOptions{outPath: "out.json.gz", prevPath: r.index, shard: "all", maxCohortTests: 10, coverPkg: "./...", timeout: time.Minute}
+	for _, name := range []string{"p/p_test.go", "p/untracked.go"} {
+		r.write(map[string]string{name: "package p\n"})
+		for _, prev := range []string{"", r.index, name} {
+			o := opts
+			o.prevPath = prev
+			if err := buildIndex(t.Context(), o, []string{"./..."}); err == nil || !strings.Contains(err.Error(), "dirty checkout") {
+				t.Fatalf("dirty %s with prev %q: %v", name, prev, err)
+			}
+		}
+		if p := r.plan(func(o *planOptions) { o.baseDir = r.dir }); p.Mode != "full" || !strings.Contains(p.FallbackReason, "dirty") {
+			t.Fatalf("dirty base %+v", p)
+		}
+		r.reset()
+	}
+	r.write(map[string]string{"p/new.go": "package p\n"})
+	r.commit()
+	if p := r.plan(func(o *planOptions) { o.baseDir = r.dir }); p.Mode != "full" || !strings.Contains(p.FallbackReason, "-base-dir") {
+		t.Fatalf("mismatched base %+v", p)
+	}
+	r.reset()
+	idx, err := indexfmt.ReadIndex(r.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx.Cohorts[0].TierReasons = []string{"retained"}
+	if err := indexfmt.WriteIndex(r.index, idx); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := buildIndex(t.Context(), opts, []string{"./..."}); err != nil {
+			t.Fatal(err)
+		}
+		opts.prevPath = opts.outPath
+	}
+	reused, err := indexfmt.ReadIndex(opts.outPath)
+	if err != nil || reused.ReuseGen["ex.test/m/p"] != 2 || !slices.Equal(reused.Cohorts[0].TierReasons, idx.Cohorts[0].TierReasons) {
+		t.Fatalf("reuse %+v %v", reused, err)
+	}
+	delete(idx.PkgAllTests, "0")
+	if err := indexfmt.WriteIndex(r.index, idx); err != nil {
+		t.Fatal(err)
+	}
+	if p := r.plan(nil); p.Mode != "full" || !strings.Contains(p.FallbackReason, "pkg_all_tests") {
+		t.Fatalf("invalid index %+v", p)
+	}
+	opts.prevPath = r.index
+	if err := buildIndex(t.Context(), opts, []string{"./..."}); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := indexfmt.ReadIndex(opts.outPath); err != nil || len(fresh.ReuseGen) != 0 {
+		t.Fatalf("fresh index %+v %v", fresh, err)
+	}
+	t.Setenv("GOFLAGS", "-overlay=missing-sensitive-file")
+	if p := r.plan(nil); p.Mode != "full" || !strings.Contains(p.FallbackReason, "GOFLAGS") || strings.Contains(p.FallbackReason, "sensitive") {
+		t.Fatalf("unsafe GOFLAGS %+v", p)
 	}
 }
