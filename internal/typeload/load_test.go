@@ -16,7 +16,9 @@ const root = "example.org/m"
 func fixture(t *testing.T, files map[string]string) Request {
 	t.Helper()
 	dir := t.TempDir()
-	files["go.mod"] = "module " + root + "\n\ngo 1.22\n"
+	if files["go.mod"] == "" {
+		files["go.mod"] = "module " + root + "\n\ngo 1.22\n"
+	}
 	for name, src := range files {
 		path := filepath.Join(dir, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -96,6 +98,35 @@ func TestLinkedTestVariants(t *testing.T) {
 	}
 	if len(c.Info.Instances) == 0 || len(c.Info.Selections) == 0 || len(c.Info.Types) == 0 || len(c.Info.Defs) == 0 {
 		t.Fatal("incomplete shared type information")
+	}
+}
+
+func TestExternalBridgeReturnsLocalType(t *testing.T) {
+	req := fixture(t, map[string]string{
+		"go.mod":         "module example.org/m\ngo 1.22\nrequire example.org/q v0.0.0\nreplace example.org/q => ./q\n",
+		"p.go":           "package p; type T struct{}",
+		"export_test.go": "package p; var Extra T",
+		"p_test.go": `package p_test
+import ("example.org/m"; "example.org/q")
+var _ p.T = q.Make()`,
+		"q/go.mod":           "module example.org/q\ngo 1.22\n",
+		"q/q.go":             `package q; import "example.org/q/helper"; func Make() helper.T {return helper.T{}}`,
+		"q/helper/helper.go": `package helper; import "example.org/m"; type T = p.T`,
+	})
+	c, err := Load(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"example.org/q", "example.org/q/helper"} {
+		m := c.LinkedByPath[path]
+		if m.ModuleMain || c.PackagesByID[m.ID] == nil {
+			t.Fatalf("missing external source package: %+v", m)
+		}
+	}
+	q := c.PackagesByID[c.LinkedByPath["example.org/q"].ID]
+	got := q.Pkg.Scope().Lookup("Make").Type().(*types.Signature).Results().At(0).Type()
+	if !types.Identical(got, c.Target.Pkg.Scope().Lookup("T").Type()) {
+		t.Fatal("distinct local types")
 	}
 }
 

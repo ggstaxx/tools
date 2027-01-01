@@ -165,7 +165,7 @@ func evaluateShadow(plan *planfmt.Plan, events []planfmt.TestEvent) ShadowReport
 		if spot {
 			rep.SpotObservations = append(rep.SpotObservations, ev)
 			k := key{ev.Package, ev.Test}
-			if ev.Test != "" && !unclean[k] && !verified[k] {
+			if ev.Test != "" && ev.SpotCheck && !ev.Partial && !unclean[k] && !verified[k] {
 				verified[k] = true
 				rep.SpotVerified++
 			}

@@ -102,12 +102,26 @@ func (o Options) command(ctx context.Context, name string, args ...string) *exec
 	return cmd
 }
 
-func (o Options) getenv(key string) string {
+func (o Options) goFlags() string {
+	const key = "GOFLAGS"
 	if o.Env == nil {
-		o.Env = os.Environ()
+		return os.Getenv(key)
 	}
-	for i := len(o.Env) - 1; i >= 0; i-- {
-		if value, ok := strings.CutPrefix(o.Env[i], key+"="); ok {
+	return lookupEnv(o.Env, key, runtime.GOOS == "windows")
+}
+
+func (o Options) verdictCacheDisabled() bool {
+	const key = "GGSTAXX_NO_VERDICT_CACHE"
+	if o.Env == nil {
+		return os.Getenv(key) == "1"
+	}
+	return lookupEnv(o.Env, key, runtime.GOOS == "windows") == "1"
+}
+
+func lookupEnv(env []string, key string, caseInsensitive bool) string {
+	for i := len(env) - 1; i >= 0; i-- {
+		name, value, ok := strings.Cut(env[i], "=")
+		if ok && (name == key || caseInsensitive && strings.EqualFold(name, key)) {
 			return value
 		}
 	}
@@ -197,7 +211,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
-	o.Verdicts.Disable = o.Verdicts.Disable || o.getenv("GGSTAXX_NO_VERDICT_CACHE") == "1"
+	o.Verdicts.Disable = o.Verdicts.Disable || o.verdictCacheDisabled()
 	if o.Verdicts.Check == "" {
 		o.Verdicts.Check = "shadow"
 	}
@@ -396,10 +410,10 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 				}
 				for i := range events {
 					ev := &events[i]
-					// Shadow counts any clean parent pass as verification, even for
-					// incomplete manifests. Report a partial spot as unverified while
-					// preserving its child events and all explicit failure evidence.
-					if ev.SpotCheck && ev.Test == ev.Parent && ev.Status == "pass" && p.partial[ev.Test] {
+					// Widening a plan can remove the spot designation without
+					// removing the subtest filter. Preserve both facts independently.
+					ev.Partial = ev.Test != "" && ev.Test == ev.Parent && p.partial[ev.Test]
+					if ev.Partial && ev.SpotCheck && ev.Status == "pass" {
 						ev.Status = "skip"
 						ev.Detail = "unverified (partial spot check)"
 					}

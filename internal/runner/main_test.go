@@ -538,6 +538,17 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 	}
 }
 
+func TestLookupEnv(t *testing.T) {
+	const key = "GGSTAXX_NO_VERDICT_CACHE"
+	env := []string{key + "=0", "ggstaxx_no_verdict_cache=1"}
+	if lookupEnv(env, key, true) != "1" || lookupEnv(env, key, false) != "0" {
+		t.Fatal("wrong case matching or precedence")
+	}
+	if got := lookupEnv(append(env, key+"="), key, true); got != "" {
+		t.Fatalf("empty override ignored: %q", got)
+	}
+}
+
 func TestGoFlagsDiagnostics(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -545,15 +556,36 @@ func TestGoFlagsDiagnostics(t *testing.T) {
 		"go.mod":    "module example.com/flags\n\ngo 1.25\n",
 		"p_test.go": "package flags\nimport \"testing\"\nfunc TestA(t *testing.T){}\n",
 	})
-	t.Setenv("GOFLAGS", "-ldflags=-secretCompilerValue")
-	path := filepath.Join(t.TempDir(), "events.jsonl")
-	ok, err := run(t.Context(), Options{EventsPath: path, NoCache: true}, []string{"."})
-	if err != nil || ok {
-		t.Fatalf("expected build failure: %v %v", ok, err)
-	}
-	events, err := planfmt.ReadEventsJSONL(path)
-	if err != nil || len(events) != 1 || events[0].Status != "build_fail" || !strings.Contains(events[0].Detail, "[REDACTED_GOFLAGS]") || strings.Contains(events[0].Detail+events[0].Output, "secretCompilerValue") {
-		t.Fatalf("diagnostics: %+v %v", events, err)
+	const flags = "-ldflags=-secretCompilerValue"
+	for _, source := range []string{"child", "ambient"} {
+		t.Run(source, func(t *testing.T) {
+			tmp := t.TempDir()
+			var logs bytes.Buffer
+			o := Options{EventsPath: filepath.Join(tmp, "events.jsonl"), JunitPath: filepath.Join(tmp, "junit.xml"), NoCache: true, Stdout: &logs, Stderr: &logs}
+			if source == "child" {
+				o.Env = append(os.Environ(), "GOFLAGS="+flags)
+			} else {
+				t.Setenv("GOFLAGS", flags)
+			}
+			ok, err := run(t.Context(), o, []string{"."})
+			if err != nil || ok {
+				t.Fatalf("expected build failure: %v %v", ok, err)
+			}
+			events, err := planfmt.ReadEventsJSONL(o.EventsPath)
+			if err != nil || len(events) != 1 || events[0].Status != "build_fail" || !strings.Contains(events[0].Detail, "[REDACTED_GOFLAGS]") {
+				t.Fatalf("diagnostics: %+v %v", events, err)
+			}
+			for _, path := range []string{o.EventsPath, o.JunitPath} {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				logs.Write(data)
+			}
+			if strings.Contains(logs.String(), "secretCompilerValue") {
+				t.Fatal("GOFLAGS leaked")
+			}
+		})
 	}
 }
 

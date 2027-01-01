@@ -146,6 +146,7 @@ func load(req Request, out []byte, sizes types.Sizes) (*Closure, error) {
 			c.MissingLinked = append(c.MissingLinked, id)
 		}
 	}
+	source := c.sourcePackages()
 	gc := importer.ForCompiler(c.Fset, "gc", func(path string) (io.ReadCloser, error) {
 		return os.Open(c.LinkedByPath[path].Export)
 	})
@@ -157,7 +158,7 @@ func load(req Request, out []byte, sizes types.Sizes) (*Closure, error) {
 		if p.ID != c.LinkedByPath[p.ImportPath].ID && len(p.CompiledGoFiles) == 0 {
 			continue
 		}
-		if _, err := c.check(p, gc, sizes); err != nil {
+		if _, err := c.check(p, gc, sizes, source); err != nil {
 			return nil, err
 		}
 	}
@@ -209,12 +210,42 @@ func (c *Closure) add(root string, p listed) error {
 	return nil
 }
 
+// The archive importer has its own package cache. Any importer of a
+// source-checked package must share our type objects, even across module
+// boundaries. Walk reverse edges by exact go list ID to preserve variants.
+func (c *Closure) sourcePackages() map[string]bool {
+	importers := make(map[string][]string)
+	source := make(map[string]bool)
+	var queue []string
+	for id, p := range c.AllMetaByID {
+		if p.ModuleMain {
+			source[id] = true
+			queue = append(queue, id)
+			continue
+		}
+		for _, dep := range p.Imports {
+			importers[dep] = append(importers[dep], id)
+		}
+	}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		for _, parent := range importers[id] {
+			if !source[parent] {
+				source[parent] = true
+				queue = append(queue, parent)
+			}
+		}
+	}
+	return source
+}
+
 type importFunc func(string) (*types.Package, error)
 
 func (f importFunc) Import(path string) (*types.Package, error) { return f(path) }
 
-func (c *Closure) check(p PackageMeta, gc types.Importer, sizes types.Sizes) (*types.Package, error) {
-	if !p.ModuleMain {
+func (c *Closure) check(p PackageMeta, gc types.Importer, sizes types.Sizes, source map[string]bool) (*types.Package, error) {
+	if !source[p.ID] {
 		return gc.Import(p.ImportPath)
 	}
 	if prev, ok := c.PackagesByID[p.ID]; ok {
@@ -251,7 +282,7 @@ func (c *Closure) check(p PackageMeta, gc types.Importer, sizes types.Sizes) (*t
 		if !ok || (linked && c.LinkedByPath[dep.ImportPath].ID != id) || (dep.ForTest != "" && path != dep.ImportPath) {
 			return nil, fmt.Errorf("missing or inconsistent import %q (%q) in %s", path, id, p.ID)
 		}
-		return c.check(dep, gc, sizes)
+		return c.check(dep, gc, sizes, source)
 	})}
 	if p.GoVersion != "" {
 		cfg.GoVersion = "go" + p.GoVersion

@@ -175,8 +175,10 @@ func TestLinked(t *testing.T) {
 func TestExternal(t *testing.T) {
 	in := fixture(t, map[string]string{
 		"go.mod":     "module example.org/m\ngo 1.27\nrequire example.org/ext v0.0.0\nreplace example.org/ext => ./ext\n",
-		"ext/go.mod": "module example.org/ext\ngo 1.27\n", "ext/p.go": "package ext",
-		"p_test.go": `package m;import _ "example.org/ext"`,
+		"ext/go.mod": "module example.org/ext\ngo 1.27\n",
+		"ext/p.go":   `package ext; import "example.org/m"; func Make() m.T { return m.T{} }`,
+		"p.go":       "package m; type T struct{}",
+		"p_test.go":  `package m_test; import ("example.org/m"; "example.org/ext"); var _ m.T = ext.Make()`,
 	})
 	r := load(t, in).Analyze(CohortInput{})
 	if r.CacheEligible || !slices.Contains(r.Reasons, "external:example.org/ext") {

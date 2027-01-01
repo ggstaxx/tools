@@ -29,7 +29,7 @@ const newTest = 300 * time.Millisecond
 
 type pkg struct {
 	restricted                bool
-	tails                     map[string][]string
+	branches                  []runBranch
 	partial                   map[string]bool // immutable per parent, shared by parts and retries
 	original                  string
 	ImportPath, Dir           string
@@ -74,7 +74,7 @@ func list(ctx context.Context, o Options, patterns []string) ([]*pkg, error) {
 	cmd.Stderr = &diagnostics
 	out, err := cmd.Output()
 	if diagnostics.Len() > 0 {
-		fmt.Fprint(o.Stderr, indexfmt.RedactGoFlags(diagnostics.String()))
+		fmt.Fprint(o.Stderr, indexfmt.RedactGoFlagsWithValue(diagnostics.String(), o.goFlags()))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
@@ -95,7 +95,7 @@ func list(ctx context.Context, o Options, patterns []string) ([]*pkg, error) {
 func (p *pkg) build(ctx context.Context, o Options, buildOnly bool) error {
 	args := append([]string{"test", "-c", "-o", p.bin}, o.build()...)
 	if out, err := o.command(ctx, "go", append(args, p.ImportPath)...).CombinedOutput(); err != nil {
-		return errors.New(strings.TrimSpace(indexfmt.RedactGoFlags(string(out))))
+		return errors.New(strings.TrimSpace(indexfmt.RedactGoFlagsWithValue(string(out), o.goFlags())))
 	}
 	if buildOnly && o.EventsPath == "" {
 		return nil

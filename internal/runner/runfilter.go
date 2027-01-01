@@ -48,62 +48,56 @@ func ParseRunFilter(expr string) (RunFilter, error) {
 }
 
 func (f RunFilter) selectNames(p *pkg, names []string) []string {
-	if p.tails == nil {
-		p.tails = make(map[string][]string)
+	p.branches = f.branches
+	if p.partial == nil {
 		p.partial = make(map[string]bool)
 	}
 	var selected []string
 	for _, name := range names {
-		var tails []string
-		unrestricted := false
+		matched, unrestricted := false, false
 		for _, b := range f.branches {
 			if b.top.MatchString(name) {
-				tails = append(tails, b.tail)
-				unrestricted = unrestricted || b.tail == ""
+				matched = true
+				if b.tail == "" {
+					unrestricted = true
+					break
+				}
 			}
 		}
-		if len(tails) > 0 {
+		if matched {
 			selected = append(selected, name)
-			p.tails[name] = tails
 			p.partial[name] = !unrestricted
 		}
 	}
 	return selected
 }
 
-// Group only identical ordered tails. A slash or pipe inside a segment is
-// opaque here, including those protected by character classes and groups.
+// Render each original branch once, narrowing its top to this part. A valid
+// final tail like /[[] leaves testing's scanner inside a character class, so
+// appending another alternative after it would swallow the following branch.
 func (p part) runRegexp() string {
 	if p.original != "" {
 		return p.original
 	}
-	var groups [][]string
-	indices := map[string]int{}
-	for _, name := range p.tests {
-		var key []byte
-		for _, tail := range p.tails[name] {
-			key = strconv.AppendQuote(key, tail)
-		}
-		i, ok := indices[string(key)]
-		if !ok {
-			i = len(groups)
-			indices[string(key)] = i
-			groups = append(groups, nil)
-		}
-		groups[i] = append(groups[i], name)
+	if len(p.branches) == 0 {
+		return planfmt.AnchoredRunRegexp(p.tests)
 	}
 	var branches []string
-	for _, names := range groups {
-		top := planfmt.AnchoredRunRegexp(names)
-		if len(names) == 1 {
-			top = "^" + regexp.QuoteMeta(names[0]) + "$"
+	var names []string
+	for _, b := range p.branches {
+		names = names[:0]
+		for _, name := range p.tests {
+			if b.top.MatchString(name) {
+				names = append(names, name)
+			}
 		}
-		tails := p.tails[names[0]]
-		if len(tails) == 0 {
-			branches = append(branches, top)
-		}
-		for _, tail := range tails {
-			branches = append(branches, top+tail)
+		switch len(names) {
+		case 0:
+			continue
+		case 1:
+			branches = append(branches, "^"+regexp.QuoteMeta(names[0])+"$"+b.tail)
+		default:
+			branches = append(branches, planfmt.AnchoredRunRegexp(names)+b.tail)
 		}
 	}
 	return strings.Join(branches, "|")

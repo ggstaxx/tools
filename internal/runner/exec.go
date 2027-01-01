@@ -57,6 +57,9 @@ func executePartWithRetry(ctx context.Context, p part, o Options) (observations,
 		return obs, events, out, nil, err
 	}
 
+	// A mixed process can die before reporting a previously failed spot
+	// parent. Keep its last explicit failure until a result settles it.
+	spotFailures := make(map[string]planfmt.TestEvent)
 	var settled []planfmt.TestEvent
 	var flakies []FlakyRecord
 	failedOnce := map[string]struct{}{}
@@ -67,6 +70,9 @@ func executePartWithRetry(ctx context.Context, p part, o Options) (observations,
 	// settle records final results, marking tests that failed before as flaky.
 	settle := func(evs []planfmt.TestEvent) {
 		for _, ev := range evs {
+			if ev.Test == ev.Parent {
+				delete(spotFailures, ev.Test)
+			}
 			ev.FirstAttemptFailed = firstFailed[ev.Test]
 			if _, failed := failedOnce[ev.Test]; failed && ev.Test != "" && ev.Test == ev.Parent {
 				if ev.Status == "pass" {
@@ -85,6 +91,11 @@ func executePartWithRetry(ctx context.Context, p part, o Options) (observations,
 	}
 
 	for err != nil && attempt < o.Retry && ctx.Err() == nil {
+		for _, ev := range events {
+			if ev.SpotCheck && ev.Test == ev.Parent && ev.Status == "fail" && !ev.Unfinished {
+				spotFailures[ev.Test] = ev
+			}
+		}
 		rerun := unsettledTests(cur.tests, events, o.Count)
 		failed := failedTopLevelTests(events)
 		for _, name := range failed {
@@ -99,7 +110,8 @@ func executePartWithRetry(ctx context.Context, p part, o Options) (observations,
 			next = cur
 		} else {
 			if runArgBytes(next.runRegexp()) > planfmt.MaxRunArgBytes {
-				return obs, append(settled, events...), out, flakies, fmt.Errorf("retry -run exceeds %d bytes", planfmt.MaxRunArgBytes)
+				err = fmt.Errorf("retry -run exceeds %d bytes", planfmt.MaxRunArgBytes)
+				break
 			}
 			keep := make(map[string]struct{}, len(rerun))
 			for _, name := range rerun {
@@ -127,6 +139,11 @@ func executePartWithRetry(ctx context.Context, p part, o Options) (observations,
 	}
 
 	settle(events)
+	for _, name := range p.tests {
+		if ev, ok := spotFailures[name]; ok {
+			settle([]planfmt.TestEvent{ev})
+		}
+	}
 	if err != nil {
 		return obs, settled, out, flakies, err
 	}
@@ -325,11 +342,12 @@ func (p part) exec(ctx context.Context, o Options) (map[string]time.Duration, []
 	} else {
 		events, err = p.checkAttempt(events, o.Count, err)
 	}
+	flags := o.goFlags()
 	for i := range events {
-		events[i].Detail = indexfmt.RedactGoFlags(events[i].Detail)
-		events[i].Output = indexfmt.RedactGoFlags(events[i].Output)
+		events[i].Detail = indexfmt.RedactGoFlagsWithValue(events[i].Detail, flags)
+		events[i].Output = indexfmt.RedactGoFlagsWithValue(events[i].Output, flags)
 	}
-	return times, events, indexfmt.RedactGoFlags(planfmt.DisplayTestOutput(outStr)), err
+	return times, events, indexfmt.RedactGoFlagsWithValue(planfmt.DisplayTestOutput(outStr), flags), err
 }
 
 // checkAttempt runs before retries can discard evidence. A mixed no_split

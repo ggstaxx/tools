@@ -90,6 +90,19 @@ func TestShadowIncomplete(t *testing.T) {
 	}
 }
 
+func TestShadowRequiresFullSpotPass(t *testing.T) {
+	p := &planfmt.Plan{Mode: "spot", Packages: map[string]planfmt.PackagePlan{"p": {Mode: "select", SpotTests: []string{"TestSpot"}}}}
+	for _, ev := range []planfmt.TestEvent{
+		{Package: "p", Test: "TestSpot", Parent: "TestSpot", Status: "pass", Partial: true},
+		{Package: "p", Test: "TestSpot", Parent: "TestSpot", Status: "pass"},
+		{Package: "p", Test: "TestSpot", Parent: "TestSpot", Status: "pass", SpotCheck: true, Partial: true},
+	} {
+		if rep := evaluateShadow(p, []planfmt.TestEvent{ev}); rep.SpotVerified != 0 {
+			t.Fatalf("credited %+v", ev)
+		}
+	}
+}
+
 func TestShadowSpotAndFlaky(t *testing.T) {
 	p := &planfmt.Plan{HeadCommit: "head", BuildIdentityDigest: "build", Mode: "spot", Packages: map[string]planfmt.PackagePlan{"p": {Mode: "select", Tests: []string{"TestA"}, SpotTests: []string{"TestB", "TestC", "TestD", "TestE"}}}}
 	events := []planfmt.TestEvent{

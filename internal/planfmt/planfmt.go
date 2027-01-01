@@ -88,6 +88,7 @@ type TestEvent struct {
 	Output               string  `json:"output,omitempty"`        // captured log of a failure (capped)
 	Unfinished           bool    `json:"-"`                       // inferred from an interrupted process, no explicit FAIL record
 	ProcessScope         string  `json:"process_scope,omitempty"` // impacted, spot, or mixed on package failures
+	Partial              bool    `json:"partial,omitempty"`       // parent ran under a subtest filter
 	SpotCheck            bool    `json:"spot_check,omitempty"`
 	VerdictContradiction bool    `json:"verdict_contradiction,omitempty"`
 	Contradiction        bool    `json:"contradiction,omitempty"`

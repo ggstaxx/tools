@@ -33,7 +33,7 @@ func TestRunFilterDifferential(t *testing.T) {
 		"filter_test.go": `package filter
 import ("os";"testing")
 func tree(t *testing.T){
- for _,n:=range []string{"x","y","extra-x","xylo","a b","a+b","x|y","path/leaf","x]"} {
+ for _,n:=range []string{"x","y","extra-x","xylo","a b","a+b","x|y","path/leaf","x]","["} {
  t.Run(n,func(t *testing.T){
  for _,k:=range []string{"1","2"}{
  t.Run(k,func(t *testing.T){
@@ -121,6 +121,36 @@ func FuzzSeed(f *testing.F){f.Add("a");f.Add("b");f.Fuzz(func(t *testing.T,s str
 		})
 	}
 
+	for _, expr := range []string{"^TestB$/x|^TestA$/[[]", "^TestB$/x|^TestA$/y|^Test(A|B)$/[[]"} {
+		t.Run(expr, func(t *testing.T) {
+			want, err := oracle(expr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := ParseRunFilter(expr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, single := range []bool{false, true} {
+				q := &pkg{ImportPath: p.ImportPath, Dir: dir, bin: p.bin, filtered: true, restricted: true}
+				q.tests = f.selectNames(q, inventory)
+				if single {
+					if err := q.prepareSingle(Options{Run: expr}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				parts := q.schedule(nil, time.Hour, single)
+				if len(parts) != 1 || len(parts[0].tests) != 2 {
+					t.Fatal(parts)
+				}
+				_, events, out, _, err := executePartWithRetry(t.Context(), parts[0], o)
+				if err != nil || !slices.Equal(eventNames(events), want) {
+					t.Fatalf("single=%v %q: %v %s want %q", single, parts[0].runRegexp(), err, out, want)
+				}
+			}
+		})
+	}
+
 	t.Run("select-spot-retry", func(t *testing.T) {
 		want, err := oracle("^TestA$/^x$/1|^TestB$/^y$/2")
 		if err != nil {
@@ -190,5 +220,59 @@ func TestRunFilterSafety(t *testing.T) {
 	}
 	if windowsArgBytes(`a "b"`) != 9 {
 		t.Fatal("Windows quoting")
+	}
+}
+
+func TestWidenedSpotPartial(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.org/spot\n\ngo 1.25\n",
+		"spot_test.go": `package spot
+import "testing"
+func TestSpot(t *testing.T){t.Run("child",func(t *testing.T){})}`})
+	plan := committedPlan(t, dir)
+	plan.Mode = "spot"
+	plan.Packages[plan.ModulePath] = planfmt.PackagePlan{Mode: "select", Tests: []string{"TestMissing"}, SpotTests: []string{"TestSpot"}}
+	plan.PlanDigest = planfmt.ComputePlanDigest(&plan)
+	var warnings bytes.Buffer
+	o := Options{Count: 1, Plan: &plan, HasPlan: true, Run: "^TestSpot$/child", NoCache: true, EventsPath: filepath.Join(t.TempDir(), "events.jsonl"), Stderr: &warnings}
+	result, err := Run(t.Context(), o, nil)
+	if err != nil || !result.OK || !strings.Contains(warnings.String(), "missing from inventory") {
+		t.Fatal(err, result, warnings.String())
+	}
+	events, err := planfmt.ReadEventsJSONL(o.EventsPath)
+	if err != nil || !slices.ContainsFunc(events, func(ev planfmt.TestEvent) bool {
+		return ev.Test == "TestSpot" && ev.Partial && !ev.SpotCheck && ev.Status == "pass"
+	}) {
+		t.Fatal(err, events)
+	}
+}
+
+func TestMixedRetryRetainsExplicitSpotFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.org/spot\n\ngo 1.25\n",
+		"spot_test.go": `package spot
+import ("os";"testing")
+func TestImpacted(t *testing.T){
+ t.Run("x",func(t *testing.T){
+ if _,err:=os.Stat("once"); err==nil {os.Exit(2)}
+ if err:=os.WriteFile("once",nil,0600);err!=nil{t.Fatal(err)}
+ t.Fail()
+ })
+}
+func TestSpot(t *testing.T){t.Run("y",func(t *testing.T){t.Fail()})}`})
+	plan := committedPlan(t, dir)
+	plan.Mode = "spot"
+	plan.Packages[plan.ModulePath] = planfmt.PackagePlan{Mode: "select", Tests: []string{"TestImpacted"}, SpotTests: []string{"TestSpot"}}
+	plan.PlanDigest = planfmt.ComputePlanDigest(&plan)
+	result, err := Run(t.Context(), Options{Count: 1, Plan: &plan, HasPlan: true, Run: "TestImpacted/x|TestSpot/y", NoSplit: ".", Retry: 1, NoCache: true}, nil)
+	if err != nil || result.OK || len(result.Contradictions) != 1 || !slices.ContainsFunc(result.Events, func(ev planfmt.TestEvent) bool { return ev.Test == "" && ev.ProcessScope == "mixed" }) {
+		t.Fatal(err, result)
+	}
+	if ev := result.Contradictions[0]; ev.Test != "TestSpot" || !ev.FirstAttemptFailed || ev.Status != "fail" || !ev.Partial {
+		t.Fatal(ev)
 	}
 }

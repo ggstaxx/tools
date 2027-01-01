@@ -30,6 +30,10 @@ func TestVerdictPartition(t *testing.T) {
 	if parts, _ := p.verdictParts(traces, nil, false); len(parts) != 0 {
 		t.Fatal("partial cohort used a verdict")
 	}
+	disjoint := []*verdictMatch{{trace: verdict.Trace{Tests: []string{"TestA"}}}}
+	if parts, remaining := p.verdictParts(disjoint, nil, false); len(parts) != 1 || !slices.Equal(remaining, []string{"TestC", "TestB"}) {
+		t.Fatalf("partial test lost: %+v %v", parts, remaining)
+	}
 	p.partial = nil
 	parts, remaining := p.verdictParts(traces, nil, false)
 	if len(parts) != 1 || !slices.Equal(parts[0].tests, traces[0].trace.Tests) || !slices.Equal(remaining, []string{"TestC"}) {

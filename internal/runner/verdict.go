@@ -176,7 +176,7 @@ func (p *pkg) verdictParts(matches []*verdictMatch, took map[string]time.Duratio
 		}
 		parts = append(parts, item)
 	}
-	remaining := slices.DeleteFunc(slices.Clone(p.tests), func(n string) bool { return !available[n] || p.partial[n] })
+	remaining := slices.DeleteFunc(slices.Clone(p.tests), func(n string) bool { return !available[n] })
 	return parts, remaining
 }
 

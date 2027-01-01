@@ -120,7 +120,11 @@ func identityFromEnv(env map[string]string, tags string) (BuildIdentity, error) 
 // RedactGoFlags removes both the raw environment string and individual
 // values that Go or the linker may quote separately in diagnostics.
 func RedactGoFlags(s string) string {
-	flags := os.Getenv("GOFLAGS")
+	return RedactGoFlagsWithValue(s, os.Getenv("GOFLAGS"))
+}
+
+// RedactGoFlagsWithValue sanitizes diagnostics from a child with its own GOFLAGS.
+func RedactGoFlagsWithValue(s, flags string) string {
 	if flags == "" || s == "" {
 		return s
 	}
