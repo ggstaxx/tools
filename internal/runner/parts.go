@@ -28,6 +28,7 @@ import (
 const newTest = 300 * time.Millisecond
 
 type pkg struct {
+	probe                     bool // -failed -subtests, shared by every part and retry
 	restricted                bool
 	branches                  []runBranch
 	partial                   map[string]bool // immutable per parent, shared by parts and retries
@@ -328,6 +329,16 @@ func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single
 		return parts
 	}
 
+	if p.probe {
+		var parts []part
+		for _, name := range p.tests {
+			parts = append(parts, p.splitNames([]string{name}, took, want, true)...)
+		}
+		for i := range parts {
+			parts[i].priority = 2
+		}
+		return parts
+	}
 	return p.scheduleNames(p.tests, took, want, p.filtered)
 }
 

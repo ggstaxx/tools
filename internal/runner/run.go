@@ -60,6 +60,7 @@ type Options struct {
 	CachePath      string
 	NoCache        bool
 	Failed         bool
+	Subtests       bool
 	ConfigPath     string
 	NoConfig       bool
 	NoSplit        string
@@ -198,6 +199,9 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	o.writers()
 	o.HasPlan = o.HasPlan || o.Plan != nil || o.PlanLoadErr != nil
 
+	if o.Subtests && (!o.Failed || o.Run != "") {
+		return RunResult{}, errors.New("-subtests requires -failed and cannot be combined with -run")
+	}
 	if o.Failed && (o.NoCache || o.HasPlan) {
 		return RunResult{}, errors.New("-failed cannot be combined with -no-cache or -plan")
 	}
@@ -387,6 +391,12 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 					return
 				}
 				obs, events, out, flakies, execErr := executePartWithRetry(runCtx, p, o)
+				if p.probe {
+					if err := p.verifySubtests(events, o.Count); err != nil {
+						execErr = errors.Join(execErr, err)
+						events = append(events, planfmt.TestEvent{Package: p.ImportPath, Status: "no_event", Detail: err.Error()})
+					}
+				}
 				if ctx.Err() != nil {
 					return
 				}
@@ -412,7 +422,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 					ev := &events[i]
 					// Widening a plan can remove the spot designation without
 					// removing the subtest filter. Preserve both facts independently.
-					ev.Partial = ev.Test != "" && ev.Test == ev.Parent && p.partial[ev.Test]
+					ev.Partial = p.probe || ev.Test != "" && ev.Test == ev.Parent && p.partial[ev.Test]
 					if ev.Partial && ev.SpotCheck && ev.Status == "pass" {
 						ev.Status = "skip"
 						ev.Detail = "unverified (partial spot check)"
@@ -483,6 +493,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 			allEvents = append(allEvents, planfmt.TestEvent{
 				Package: p.ImportPath,
 				Status:  "build_fail",
+				Partial: p.probe,
 				Detail:  err.Error(),
 			})
 			fmt.Fprintf(o.Stdout, "FAIL\t%s [build failed]\n%v\n", p.ImportPath, err)
@@ -509,6 +520,13 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 		p.planMode = selection.Mode
 		p.tests = slices.Concat(selection.Impacted, selection.Spot)
 		p.filtered = selection.Filtered || o.Run != ""
+		if p.probe {
+			for _, name := range p.tests {
+				p.partial[name] = true
+			}
+			// Even wildcard selections must render any known leaf filters.
+			p.filtered = len(p.tests) > 0
+		}
 		if len(selection.Spot) > 0 {
 			p.spotSet = make(map[string]bool, len(selection.Spot))
 			for _, test := range selection.Spot {
@@ -565,7 +583,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 	q.Close()
 	execWg.Wait()
 
-	manifest.Completed = runCtx.Err() == nil && runErr == nil
+	manifest.Completed = !o.Subtests && runCtx.Err() == nil && runErr == nil
 	for _, p := range pkgs {
 		manifest.DiscoveredInventory[p.ImportPath] = p.discovered
 	}
@@ -617,7 +635,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 			fmt.Fprintln(o.Stderr, "testfast: failure store not saved:", err)
 		}
 	}
-	if timingPath != "" {
+	if !o.Subtests && timingPath != "" {
 		if err := writeTimes(ctx, timingPath, took, pkgs, o); err != nil {
 			fmt.Fprintln(o.Stderr, "testfast: timing cache not saved:", err)
 		}
@@ -674,6 +692,13 @@ func Report(o Options, stats RunResult) {
 		fmt.Fprintln(o.Stdout, stats.verdictSummary)
 	}
 	report(o, stats.Slowest)
+	if len(stats.SubtestSlowest) > 0 {
+		fmt.Fprintln(o.Stdout, "Slowest subtests:")
+		report(o, stats.SubtestSlowest)
+	}
+	if o.Subtests && stats.OK && stats.Parts > 0 {
+		fmt.Fprintln(o.Stdout, "Partial probe: FailureStore was NOT cleared. Run testfast -failed to verify full top-level tests.")
+	}
 	for _, fl := range stats.FlakyTests {
 		fmt.Fprintf(o.Stdout, "FLAKY\t%s %s (passed on retry)\n", fl.Package, fl.Test)
 	}
@@ -850,7 +875,7 @@ func slowestSubtests(events []planfmt.TestEvent, limit int) []TimingRow {
 	}
 	rows := map[string]map[string]time.Duration{}
 	for _, ev := range events {
-		if ev.Test == "" || ev.Test == ev.Parent || ev.Cached || ev.Unfinished {
+		if ev.Test == "" || ev.Test == ev.Parent || ev.DurationMs <= 0 || ev.Cached || ev.Unfinished {
 			continue
 		}
 		if rows[ev.Package] == nil {

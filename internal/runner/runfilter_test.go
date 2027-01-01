@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -24,6 +25,8 @@ func eventNames(events []planfmt.TestEvent) []string {
 	slices.Sort(names)
 	return names
 }
+
+var differentialFilters = []string{"", "TestA/x", "TestA/x/1|TestA/y/2", "TestA/x|TestB/y", "TestA/x|TestAB/y|^TestA$", "|TestB/y", "TestA/x|", "TestA//2", "TestA/", "TestB/a b", "TestB/a\u00a0b", `TestA/a\+b|TestB/x\|y`, "TestA/x]/1", "TestA/path/leaf", "Test(A|B)/[x/y]/1", `Test[[]/x|TestB/y`, "FuzzSeed/seed#1", "NoMatch", "TestA/x|Missing/[", "TestA/x|TestB/(", "TestA/\\", "TestA/["}
 
 func TestRunFilterDifferential(t *testing.T) {
 	dir := t.TempDir()
@@ -73,7 +76,7 @@ func FuzzSeed(f *testing.F){f.Add("a");f.Add("b");f.Fuzz(func(t *testing.T,s str
 		}
 		return names, err
 	}
-	for _, expr := range []string{"", "TestA/x", "TestA/x/1|TestA/y/2", "TestA/x|TestB/y", "TestA/x|TestAB/y|^TestA$", "|TestB/y", "TestA/x|", "TestA//2", "TestA/", "TestB/a b", "TestB/a\u00a0b", `TestA/a\+b|TestB/x\|y`, "TestA/x]/1", "TestA/path/leaf", "Test(A|B)/[x/y]/1", `Test[[]/x|TestB/y`, "FuzzSeed/seed#1", "NoMatch", "TestA/x|Missing/[", "TestA/x|TestB/(", "TestA/\\", "TestA/["} {
+	for _, expr := range differentialFilters {
 		t.Run(expr, func(t *testing.T) {
 			want, refErr := oracle(expr)
 			f, err := ParseRunFilter(expr)
@@ -274,5 +277,70 @@ func TestSpot(t *testing.T){t.Run("y",func(t *testing.T){t.Fail()})}`})
 	}
 	if ev := result.Contradictions[0]; ev.Test != "TestSpot" || !ev.FirstAttemptFailed || ev.Status != "fail" || !ev.Partial {
 		t.Fatal(ev)
+	}
+}
+
+func FuzzSplitRunFilter(f *testing.F) {
+	for _, expr := range differentialFilters {
+		f.Add(expr)
+	}
+	f.Add("^TestA$/^a$/^c$|^TestA$/^b$/^d$")
+	f.Fuzz(func(t *testing.T, expr string) {
+		if len(expr) > 4096 {
+			return
+		}
+		seqs := splitRegexp(expr)
+		var rebuilt []string
+		valid, tail := true, false
+		for _, seq := range seqs {
+			if len(seq) == 0 {
+				t.Fatal("empty branch")
+			}
+			rebuilt = append(rebuilt, strings.Join(seq, "/"))
+			tail = tail || len(seq) > 1
+			for _, segment := range seq {
+				if _, err := regexp.Compile(rewrite(segment)); err != nil {
+					valid = false
+				}
+			}
+		}
+		if strings.Join(rebuilt, "|") != expr {
+			t.Fatal("split lost input")
+		}
+		filter, err := ParseRunFilter(expr)
+		if valid != (err == nil) {
+			t.Fatal(expr, err)
+		}
+		if !valid {
+			return
+		}
+		if filter.hasTail != tail || len(filter.branches) != len(seqs) {
+			t.Fatal(filter)
+		}
+		for i, b := range filter.branches {
+			if b.top.String() != rewrite(seqs[i][0]) || b.tail != strings.TrimPrefix(rebuilt[i], seqs[i][0]) {
+				t.Fatal(b)
+			}
+		}
+	})
+}
+
+func TestProbeBranches(t *testing.T) {
+	p := &pkg{probe: true, filtered: true, tests: []string{"T", "U"}, previous: map[string]FailureEntry{
+		"T": {Gen: 1, Subtests: []string{"a/c", "b/d"}},
+		"U": {Gen: 2, Subtests: []string{"한//x+y#01/"}},
+	}}
+	parts := p.schedule(nil, time.Hour, false)
+	const first = "^T$/^a$/^c$|^T$/^b$/^d$"
+	const second = `^U$/^한$/^$/^x\+y#01$/^$`
+	if len(parts) != 2 || parts[0].runRegexp() != first || parts[1].runRegexp() != second {
+		t.Fatal(parts)
+	}
+	if got := p.schedule(nil, time.Hour, true)[0].runRegexp(); got != first+"|"+second {
+		t.Fatal(got)
+	}
+	p.previous["T"] = FailureEntry{Gen: 3, Subtests: []string{strings.Repeat("+", planfmt.MaxRunArgBytes)}}
+	if err := p.prepareSingle(Options{Failed: true, Subtests: true}); err == nil {
+		t.Fatal("widened oversized probe")
 	}
 }

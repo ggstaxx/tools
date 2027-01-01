@@ -435,6 +435,7 @@ type observations struct {
 }
 
 type outcome struct {
+	subtests        []string
 	partial         bool
 	passes          int
 	unclean, failed bool
@@ -444,6 +445,9 @@ type outcome struct {
 // without manufacturing a duration or a public test failure.
 func (r *observations) observeAttempt(p part, times map[string]time.Duration, events []planfmt.TestEvent) {
 	r.observe(times, events)
+	if p.probe {
+		clear(r.samples)
+	}
 	for _, name := range p.tests {
 		if p.partial[name] {
 			v := r.outcomes[name]
@@ -472,6 +476,11 @@ func (r *observations) observe(times map[string]time.Duration, events []planfmt.
 	for _, e := range events {
 		name := planfmt.TopLevelParent(e.Test)
 		v := r.outcomes[name]
+		if e.Status == "fail" && !e.Unfinished {
+			if path, ok := strings.CutPrefix(e.Test, name+"/"); ok && path != "" {
+				v.subtests = append(v.subtests, path)
+			}
+		}
 		_, measured := times[name]
 		switch {
 		case e.Cached || e.Status == "cached":
@@ -522,4 +531,28 @@ func (p *pkg) collect(obs observations) {
 	maps.Copy(p.samples, obs.samples)
 	maps.Copy(p.outcomes, obs.outcomes)
 	p.wildcard = p.wildcard || obs.wildcard
+}
+
+// Check settled events so an earlier failed attempt cannot supply the
+// missing evidence for a passing retry. A parent PASS alone proves nothing.
+func (p part) verifySubtests(events []planfmt.TestEvent, count int) error {
+	seen := make(map[string]int)
+	for _, ev := range events {
+		if !ev.Unfinished && !ev.Cached && (ev.Status == "pass" || ev.Status == "fail" || ev.Status == "skip") {
+			seen[ev.Test]++
+		}
+	}
+	var missing []string
+	for _, name := range p.tests {
+		for _, path := range p.previous[name].Subtests {
+			full := name + "/" + path
+			if seen[full] < planfmt.ExpectedTestRuns(name, count) {
+				missing = append(missing, full)
+			}
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("unverified: targeted subtest not executed: %s", strings.Join(missing, ", "))
+	}
+	return nil
 }

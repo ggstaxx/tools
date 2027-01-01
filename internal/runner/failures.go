@@ -20,7 +20,8 @@ import (
 )
 
 type FailureEntry struct {
-	Gen uint64 `json:"gen"`
+	Gen      uint64   `json:"gen"`
+	Subtests []string `json:"subtests,omitempty"`
 }
 type FailureStore struct {
 	SchemaVersion int                                `json:"schema_version"`
@@ -77,6 +78,11 @@ func loadFailures(path string, required bool) (FailureStore, error) {
 			if name == "" || e.Gen == 0 || e.Gen > store.NextGen {
 				return store, invalid
 			}
+			for i, path := range e.Subtests {
+				if path == "" || i > 0 && path <= e.Subtests[i-1] {
+					return store, invalid
+				}
+			}
 		}
 	}
 	return store, nil
@@ -97,6 +103,7 @@ func (s FailureStore) selectPackages(pkgs []*pkg, o Options) []*pkg {
 	var selected []*pkg
 	other := false
 	for _, p := range pkgs {
+		p.probe = o.Subtests
 		p.previous = s.Packages[p.variantKey(o)]
 		if !o.Failed || len(p.previous) > 0 {
 			selected = append(selected, p)
@@ -120,10 +127,9 @@ func (s FailureStore) selectPackages(pkgs []*pkg, o Options) []*pkg {
 }
 
 func (p *pkg) selectFailed(stderr io.Writer) ([]string, bool) {
-	if _, all := p.previous["*"]; all {
-		return p.discovered, false
-	}
+	_, all := p.previous["*"]
 	missing := maps.Clone(p.previous)
+	delete(missing, "*")
 	var selected []string
 	for _, name := range p.discovered {
 		if _, ok := missing[name]; ok {
@@ -133,7 +139,10 @@ func (p *pkg) selectFailed(stderr io.Writer) ([]string, bool) {
 	}
 	p.removed = slices.Sorted(maps.Keys(missing))
 	for _, name := range p.removed {
-		fmt.Fprintf(stderr, "testfast: %s: dropping removed test %s\n", p.ImportPath, name)
+		fmt.Fprintf(stderr, "testfast: %s: removed test %s\n", p.ImportPath, name)
+	}
+	if all {
+		return p.discovered, false
 	}
 	if len(selected) == 0 {
 		fmt.Fprintf(stderr, "testfast: %s: rechecking entire package after test removal\n", p.ImportPath)
@@ -142,41 +151,66 @@ func (p *pkg) selectFailed(stderr io.Writer) ([]string, bool) {
 	return selected, true
 }
 
+// A failed child makes every ancestor fail too. Search for the slash
+// prefix explicitly because names like "a+" may sort between "a" and "a/b".
+func failingLeaves(paths []string) []string {
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+	var leaves []string
+	for _, path := range paths {
+		prefix := path + "/"
+		i, _ := slices.BinarySearch(paths, prefix)
+		if i == len(paths) || !strings.HasPrefix(paths[i], prefix) {
+			leaves = append(leaves, path)
+		}
+	}
+	return leaves
+}
+
 func (s *FailureStore) apply(p *pkg, o Options) error {
 	key := p.variantKey(o)
 	entries := s.Packages[key]
 	// A partial run cannot retire any generation, including removed names
-	// and the implicit replacement of the entire map on wildcard failure.
-	partial := slices.ContainsFunc(p.tests, func(n string) bool { return p.partial[n] || p.outcomes[n].partial }) || o.filterHasTail && len(p.tests) == 0
+	// even when discovery or the build failed before scheduling any tests.
+	partial := o.Subtests || slices.ContainsFunc(p.tests, func(n string) bool { return p.partial[n] || p.outcomes[n].partial }) || o.filterHasTail && len(p.tests) == 0
 	record := func(name string) error {
 		if s.NextGen == math.MaxUint64 {
 			return errors.New("failure generation overflow")
 		}
 		s.NextGen++
-		if entries == nil || name == "*" && !partial {
+		if entries == nil {
 			entries = map[string]FailureEntry{}
 			s.Packages[key] = entries
 		}
-		entries[name] = FailureEntry{Gen: s.NextGen}
+		paths := p.outcomes[name].subtests
+		// Merge against the generation read under the write lock. A probe
+		// or stale writer cannot establish that other siblings were fixed.
+		if old := entries[name]; partial || old.Gen > p.previous[name].Gen {
+			paths = slices.Concat(paths, old.Subtests)
+		}
+		entries[name] = FailureEntry{Gen: s.NextGen, Subtests: failingLeaves(paths)}
 		return nil
 	}
 	clearOld := func(name string) {
-		if e, ok := entries[name]; !partial && ok && e.Gen <= p.previous[name].Gen {
+		if e, ok := entries[name]; !partial && !p.wildcard && ok && e.Gen <= p.previous[name].Gen {
 			delete(entries, name)
 		}
 	}
-	if p.wildcard {
-		return record("*")
-	}
 	_, wild := entries["*"]
+	if p.wildcard || wild && slices.ContainsFunc(p.tests, func(name string) bool { return p.outcomes[name].failed }) {
+		if err := record("*"); err != nil {
+			return err
+		}
+	}
 
-	complete := o.Run == "" && !p.filtered && p.planMode == "all" && (len(p.tests) > 0 || p.emptyVerified)
+	complete := !partial && !p.wildcard && o.Run == "" && !p.filtered && p.planMode == "all" && (len(p.tests) > 0 || p.emptyVerified)
 	for _, name := range p.tests {
 		v := p.outcomes[name]
 		switch {
 		case v.failed:
-			if wild {
-				return record("*")
+			if (wild || p.wildcard) && len(v.subtests) == 0 && entries[name].Gen == 0 {
+				complete = false
+				continue
 			}
 			if err := record(name); err != nil {
 				return err

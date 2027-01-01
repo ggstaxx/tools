@@ -38,23 +38,27 @@ func TestFailureGeneration(t *testing.T) {
 			save()
 			p.previous = read()
 			save()
+			newGen := read()[name].Gen
+			if newGen <= p.previous[name].Gen {
+				t.Fatal("failure generation did not advance")
+			}
 			p.observations = observations{outcomes: map[string]outcome{"TestA": {passes: 2}}}
 			save()
-			if read()[name].Gen != 2 {
+			if read()[name].Gen != newGen {
 				t.Fatal("stale pass cleared newer failure")
 			}
 			p.previous = read()
 			for _, v := range []outcome{{}, {passes: 1}, {passes: 2, unclean: true}} {
 				p.outcomes["TestA"] = v
 				save()
-				if read()[name].Gen != 2 {
+				if read()[name].Gen != newGen {
 					t.Fatal("incomplete pass cleared failure")
 				}
 			}
 			p.outcomes["TestA"] = outcome{passes: 2}
 			p.outcomes["TestA"] = outcome{passes: 2, partial: true}
 			save()
-			if read()[name].Gen != 2 {
+			if read()[name].Gen != newGen {
 				t.Fatal("subtest cleared failure")
 			}
 			p.outcomes["TestA"] = outcome{passes: 2}
@@ -324,6 +328,9 @@ func TestFailureEffectiveVariant(t *testing.T) {
 func FuzzFailureStoreDecode(f *testing.F) {
 	f.Add([]byte(`{"schema_version":1,"next_gen":2,"packages":{"p":{"TestA":{"gen":1},"*":{"gen":2}}}}`))
 	f.Add([]byte(`{"schema_version":1,"packages":{"p":null}}`))
+	for _, paths := range []string{`["a/c","b/d"]`, `[""]`, `["a","a"]`, `["b","a"]`, `[null]`} {
+		f.Add([]byte(`{"schema_version":1,"next_gen":2,"packages":{"p":{"TestA":{"gen":1,"subtests":` + paths + `},"*":{"gen":2}}}}`))
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > 64<<10 {
 			return
@@ -346,6 +353,11 @@ func FuzzFailureStoreDecode(f *testing.F) {
 			for name, entry := range entries {
 				if name == "" {
 					t.Fatal("accepted empty test name")
+				}
+				for i, path := range entry.Subtests {
+					if path == "" || i > 0 && entry.Subtests[i-1] >= path {
+						t.Fatal(entry.Subtests)
+					}
 				}
 				if entry.Gen == 0 || entry.Gen > s.NextGen {
 					t.Fatal("accepted invalid generation")
@@ -372,5 +384,108 @@ func TestPartialKeepsAllFailureGenerations(t *testing.T) {
 				t.Fatal(n, old, got)
 			}
 		}
+	}
+}
+
+func TestProbeGenerations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store")
+	o := Options{Count: 1}
+	p := &pkg{ImportPath: "p", tests: []string{"TestA", "TestB"}, removed: []string{"TestGone"}}
+	key := p.variantKey(o)
+	read := func() map[string]FailureEntry {
+		t.Helper()
+		s, err := readFailures(t.Context(), path, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Packages[key]
+	}
+	save := func() {
+		t.Helper()
+		if err := writeFailures(t.Context(), path, []*pkg{p}, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.outcomes = map[string]outcome{"TestA": {failed: true, subtests: []string{"a", "a+", "a/c", "a/c"}}}
+	save()
+	p.previous = read()
+	if got := p.previous["TestA"].Subtests; !slices.Equal(got, []string{"a+", "a/c"}) {
+		t.Fatal(got)
+	}
+	// Two writers started at the same generation, the second commits stale.
+	p.outcomes["TestA"] = outcome{failed: true, subtests: []string{"b/d"}}
+	save()
+	p.outcomes["TestA"] = outcome{failed: true, subtests: []string{"a/c"}}
+	save()
+	p.previous = read()
+	if got := p.previous["TestA"].Subtests; !slices.Equal(got, []string{"a/c", "b/d"}) {
+		t.Fatal(got)
+	}
+	o.Failed, o.Subtests, p.probe = true, true, true
+	p.partial = map[string]bool{"TestA": true, "TestB": true}
+	p.observations = observations{}
+	pt := part{pkg: p, tests: p.tests}
+	p.observeAttempt(pt, nil, []planfmt.TestEvent{{Test: "TestA/a/c/deep", Status: "fail"}, {Test: "TestA/a/c", Status: "fail"}})
+	p.observeAttempt(pt, map[string]time.Duration{"TestA": time.Second, planfmt.SetupTimingKey: time.Second}, []planfmt.TestEvent{{Test: "TestA", Status: "pass"}, {Test: "TestB", Status: "pass"}})
+	if len(p.samples) > 0 || !p.outcomes["TestA"].partial || !p.outcomes["TestB"].partial {
+		t.Fatal(p.observations)
+	}
+	save()
+	if got := read()["TestA"].Subtests; !slices.Equal(got, []string{"a/c/deep", "b/d"}) {
+		t.Fatal(got)
+	}
+}
+
+func TestInvalidFailureStorePreserved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store")
+	for _, bad := range []string{`{"schema_version":2,"packages":{}}`, `{"schema_version":1,"next_gen":1,"packages":{"p":{"T":{"gen":1,"subtests":["z","a"]}}}}`} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeFailures(t.Context(), path, nil, Options{}); err == nil {
+			t.Fatal("accepted", bad)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != bad {
+			t.Fatal(err, string(got))
+		}
+	}
+}
+
+func TestProbeMixedEntries(t *testing.T) {
+	o := Options{Failed: true, Subtests: true, Count: 1}
+	p := &pkg{ImportPath: "p", planMode: "all", discovered: []string{"TestA", "TestB"}}
+	p.previous = map[string]FailureEntry{"TestA": {Gen: 1, Subtests: []string{"x"}}, "TestB": {Gen: 2}, "TestGone": {Gen: 3}, "*": {Gen: 4}}
+	p.tests, p.filtered = p.selectFailed(io.Discard)
+	p.outcomes = map[string]outcome{"TestA": {passes: 1}, "TestB": {passes: 1}}
+	key := p.variantKey(o)
+	store := FailureStore{SchemaVersion: 1, NextGen: 4, Packages: map[string]map[string]FailureEntry{key: maps.Clone(p.previous)}}
+	for _, crash := range []bool{false, true} {
+		p.wildcard = crash
+		if err := store.apply(p, o); err != nil {
+			t.Fatal(err)
+		}
+		for n, old := range p.previous {
+			got := store.Packages[key][n]
+			if got.Gen < old.Gen || !slices.Equal(got.Subtests, old.Subtests) {
+				t.Fatal(n, got)
+			}
+		}
+	}
+	o.Subtests, p.wildcard = false, false
+	p.previous = maps.Clone(store.Packages[key])
+	if err := store.apply(p, o); err != nil || len(store.Packages) != 0 {
+		t.Fatal(err, store)
+	}
+}
+
+func TestIndependentSlowest(t *testing.T) {
+	rows := slowestSubtests([]planfmt.TestEvent{
+		{Package: "p", Test: "T", Parent: "T", DurationMs: 300},
+		{Package: "p", Test: "T/a", Parent: "T", DurationMs: 20},
+		{Package: "p", Test: "T/c", Parent: "T"},
+		{Package: "p", Test: "T/b", Parent: "T", DurationMs: 40},
+	}, 3)
+	if len(rows) != 2 || rows[0].Test != "T/b" || rows[1].Test != "T/a" {
+		t.Fatal(rows)
 	}
 }

@@ -76,6 +76,26 @@ func (f RunFilter) selectNames(p *pkg, names []string) []string {
 // final tail like /[[] leaves testing's scanner inside a character class, so
 // appending another alternative after it would swallow the following branch.
 func (p part) runRegexp() string {
+	if p.probe {
+		// Repeat the parent on each branch. Combining alternatives within
+		// individual segments would select unrelated cross-products.
+		var branches []string
+		for _, name := range p.tests {
+			top := "^" + regexp.QuoteMeta(name) + "$"
+			paths := p.previous[name].Subtests
+			if len(paths) == 0 {
+				branches = append(branches, top)
+			}
+			for _, path := range paths {
+				segments := strings.Split(path, "/")
+				for i, segment := range segments {
+					segments[i] = "^" + regexp.QuoteMeta(segment) + "$"
+				}
+				branches = append(branches, top+"/"+strings.Join(segments, "/"))
+			}
+		}
+		return strings.Join(branches, "|")
+	}
 	if p.original != "" {
 		return p.original
 	}

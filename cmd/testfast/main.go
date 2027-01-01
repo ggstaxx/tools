@@ -59,6 +59,7 @@ func main() {
 	flag.StringVar(&o.JunitPath, "junit", "", "write JUnit XML test report to this path")
 	flag.StringVar(&o.CachePath, "cache", "", "custom path for the timing cache JSON file")
 	flag.BoolVar(&o.Failed, "failed", false, "rerun recorded failures for this checkout and build variant")
+	flag.BoolVar(&o.Subtests, "subtests", false, "probe recorded subtests with -failed without clearing failures (incompatible with -run)")
 	flag.BoolVar(&o.NoCache, "no-cache", false, "disable timing and failure caches")
 	flag.StringVar(&o.ConfigPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
 	flag.BoolVar(&o.NoConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
@@ -81,8 +82,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "invalid -verdict-spot-percent (want 0..100)")
 		os.Exit(2)
 	}
+	runSet := false
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "run":
+			runSet = true
 		case "verdict-cache":
 			o.Verdicts.Explicit = true
 		case "part":
@@ -94,6 +98,10 @@ func main() {
 		}
 	})
 
+	if o.Subtests && (!o.Failed || runSet) {
+		fmt.Fprintln(os.Stderr, "-subtests requires -failed and cannot be combined with -run")
+		os.Exit(2)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	if o.PlanPath != "" {
