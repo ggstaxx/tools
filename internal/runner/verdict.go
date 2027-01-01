@@ -1,11 +1,11 @@
-package main
+package runner
 
 import (
 	"cmp"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -18,25 +18,15 @@ import (
 	"github.com/ggstaxx/tools/internal/verdict"
 )
 
-type verdictOptions struct {
-	enabled, explicit, disable bool
-	dir, in, out, check, seed  string
-	percent                    int
-}
-
-func (v *verdictOptions) flags(fs *flag.FlagSet) {
-	fs.BoolVar(&v.enabled, "verdict-cache", false, "enable experimental pass-only verdict cache (default from tests.verdict_cache)")
-	fs.BoolVar(&v.disable, "no-verdict-cache", false, "only revoke failed verdicts, never reuse or record passes")
-	fs.StringVar(&v.dir, "verdict-dir", os.Getenv("GGSTAXX_VERDICT_DIR"), "verdict store directory")
-	fs.StringVar(&v.in, "verdicts-in", "", "import a trusted verdict bundle (checksum detects corruption only, never use untrusted PR artifacts)")
-	fs.StringVar(&v.out, "verdicts-out", "", "export only newly executed clean passes")
-	fs.StringVar(&v.check, "verdict-check", "shadow", "verify cache hits with shadow, spot or trust")
-	fs.IntVar(&v.percent, "verdict-spot-percent", 5, "percentage of verdict hits to verify in spot mode (0..100)")
-	fs.StringVar(&v.seed, "verdict-spot-seed", "", "verdict sampling seed (defaults to build identity)")
+type VerdictOptions struct {
+	Enabled, Explicit, Disable bool
+	Dir, In, Out, Check, Seed  string
+	Percent                    int
 }
 
 type verdictRun struct {
-	verdictOptions
+	stderr io.Writer
+	VerdictOptions
 	store        verdict.Store
 	bundle       *verdict.PortableBundle
 	imported     map[string][]verdict.Trace
@@ -45,33 +35,33 @@ type verdictRun struct {
 	identity     indexfmt.BuildIdentity
 }
 
-func (v verdictOptions) start(cfg *config.Config, root string) (*verdictRun, error) {
-	if !v.explicit {
-		v.enabled, _ = cfg.VerdictCache()
+func (v VerdictOptions) start(cfg *config.Config, root string) (*verdictRun, error) {
+	if !v.Explicit {
+		v.Enabled, _ = cfg.VerdictCache()
 	}
-	v.disable = v.disable || os.Getenv("GGSTAXX_NO_VERDICT_CACHE") == "1"
-	if !v.enabled && !v.disable && v.in == "" && v.out == "" {
+
+	if !v.Enabled && !v.Disable && v.In == "" && v.Out == "" {
 		return nil, nil
 	}
-	dir, err := verdict.StoreDir(v.dir)
+	dir, err := verdict.StoreDir(v.Dir)
 	if err != nil {
 		return nil, err
 	}
-	r := &verdictRun{verdictOptions: v, store: verdict.Store{Root: dir, Mode: verdict.ModeReadWrite}, cfg: cfg, root: root}
-	if v.disable {
+	r := &verdictRun{VerdictOptions: v, store: verdict.Store{Root: dir, Mode: verdict.ModeReadWrite}, cfg: cfg, root: root}
+	if v.Disable {
 		r.store.Mode = verdict.ModeRevokeOnly
 	}
-	if v.in != "" {
-		r.bundle, err = verdict.LoadPortable(v.in)
+	if v.In != "" {
+		r.bundle, err = verdict.LoadPortable(v.In)
 		if err != nil {
 			return nil, fmt.Errorf("loading -verdicts-in: %w", err)
 		}
-		if v.out != "" {
-			a, err := os.Stat(v.in)
+		if v.Out != "" {
+			a, err := os.Stat(v.In)
 			if err != nil {
 				return nil, err
 			}
-			if b, err := os.Stat(v.out); err == nil && os.SameFile(a, b) {
+			if b, err := os.Stat(v.Out); err == nil && os.SameFile(a, b) {
 				return nil, errors.New("bundle input aliases output")
 			}
 		}
@@ -95,11 +85,11 @@ type verdictMatch struct {
 func (r *verdictRun) beforeBuild(ctx context.Context, pkg string) []*verdictMatch {
 	traces, err := r.store.PackageTraces(ctx, pkg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "testfast: verdict catalog %s: %v\n", pkg, err)
+		fmt.Fprintf(r.stderr, "testfast: verdict catalog %s: %v\n", pkg, err)
 		// Keep independent imports for revocation, without changing the
 		// shared run used by other package workers.
 		fallback := *r
-		fallback.disable = true
+		fallback.Disable = true
 		fallback.store.Mode = verdict.ModeRevokeOnly
 		r = &fallback
 		traces = nil
@@ -169,11 +159,11 @@ func (p *pkg) verdictParts(matches []*verdictMatch, took map[string]time.Duratio
 	var parts []part
 	for _, m := range matches {
 		names := m.trace.Tests
-		if single && len(names) != len(p.tests) || slices.ContainsFunc(names, func(n string) bool { return !available[n] }) {
+		if single && len(names) != len(p.tests) || slices.ContainsFunc(names, func(n string) bool { return !available[n] || p.partial[n] }) {
 			continue
 		}
-		item := part{pkg: p, tests: names, match: m}
-		if len(item.runRegexp()) > planfmt.MaxRunArgBytes {
+		item := part{pkg: p, tests: names, match: m, original: p.original}
+		if runArgBytes(item.runRegexp()) > planfmt.MaxRunArgBytes {
 			continue
 		}
 		m.binary = digest
@@ -186,17 +176,17 @@ func (p *pkg) verdictParts(matches []*verdictMatch, took map[string]time.Duratio
 		}
 		parts = append(parts, item)
 	}
-	remaining := slices.DeleteFunc(slices.Clone(p.tests), func(n string) bool { return !available[n] })
+	remaining := slices.DeleteFunc(slices.Clone(p.tests), func(n string) bool { return !available[n] || p.partial[n] })
 	return parts, remaining
 }
 
 func (m *verdictMatch) probeHit(ctx context.Context) []planfmt.TestEvent {
 	r := m.run
-	probe, err := verdict.Probe(ctx, &r.store, r.bundle, verdict.CheckMode(r.check), r.percent, cmp.Or(r.seed, r.identity.Digest()), m.trace, m.binary)
+	probe, err := verdict.Probe(ctx, &r.store, r.bundle, verdict.CheckMode(r.Check), r.Percent, cmp.Or(r.Seed, r.identity.Digest()), m.trace, m.binary)
 	m.probe = probe
 	if err != nil {
 		m.probe.Revoked = true // Do not publish a pass if the tombstone check failed.
-		fmt.Fprintf(os.Stderr, "testfast: verdict probe: %v\n", err)
+		fmt.Fprintf(r.stderr, "testfast: verdict probe: %v\n", err)
 		return nil
 	}
 	if !probe.Skip {
@@ -228,10 +218,10 @@ func (m *verdictMatch) finish(ctx context.Context, events []planfmt.TestEvent, e
 		}
 		return nil
 	}
-	if m.run.disable && slices.ContainsFunc(events, func(e planfmt.TestEvent) bool { return e.Status == "skip" }) {
+	if m.run.Disable && slices.ContainsFunc(events, func(e planfmt.TestEvent) bool { return e.Status == "skip" }) {
 		return m.run.store.Revoke(context.WithoutCancel(ctx), m.probe.Key, "skipped test in revoke-only mode")
 	}
-	if m.run.disable || m.probe.Revoked || ctx.Err() != nil {
+	if m.run.Disable || m.probe.Revoked || ctx.Err() != nil {
 		return nil
 	}
 	var passed []string

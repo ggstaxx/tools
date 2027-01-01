@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"bytes"
@@ -12,7 +12,6 @@ import (
 	"go/parser"
 	"go/token"
 	"math"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -29,6 +28,10 @@ import (
 const newTest = 300 * time.Millisecond
 
 type pkg struct {
+	restricted                bool
+	tails                     map[string][]string
+	partial                   map[string]bool // immutable per parent, shared by parts and retries
+	original                  string
 	ImportPath, Dir           string
 	TestGoFiles, XTestGoFiles []string
 	emptyVerified             bool
@@ -47,27 +50,32 @@ type pkg struct {
 type part struct {
 	match *verdictMatch
 	*pkg
-	tests     []string
-	spot      bool // isolated spot process
-	priority  int
-	cost      time.Duration
-	allTests  bool // true when this single part runs the entire package unfiltered
-	subSuffix string
+	tests    []string
+	spot     bool // isolated spot process
+	priority int
+	cost     time.Duration
+	allTests bool // true when this single part runs the entire package unfiltered
+	original string
 }
 
 // Read the effective GOFLAGS, including settings persisted by go env -w.
 // All coverage flags share the -cover prefix. Fail closed on lookup errors.
-func uninstrumentedBuild(ctx context.Context, root string) bool {
-	cmd := exec.CommandContext(ctx, "go", "env", "GOFLAGS")
+func (o Options) uninstrumentedBuild(ctx context.Context, root string) bool {
+	cmd := o.command(ctx, "go", "env", "GOFLAGS")
 	cmd.Dir = root
 	flags, err := cmd.Output()
 	return err == nil && !bytes.Contains(flags, []byte("-cover"))
 }
 
-func list(ctx context.Context, o options, patterns []string) ([]*pkg, error) {
+func list(ctx context.Context, o Options, patterns []string) ([]*pkg, error) {
 	args := append([]string{"list", "-json=ImportPath,Dir,TestGoFiles,XTestGoFiles"}, o.build()...)
-	cmd := exec.CommandContext(ctx, "go", append(args, patterns...)...)
-	out, err := indexfmt.GoOutput(cmd)
+	cmd := o.command(ctx, "go", append(args, patterns...)...)
+	var diagnostics bytes.Buffer
+	cmd.Stderr = &diagnostics
+	out, err := cmd.Output()
+	if diagnostics.Len() > 0 {
+		fmt.Fprint(o.Stderr, indexfmt.RedactGoFlags(diagnostics.String()))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
 	}
@@ -84,28 +92,17 @@ func list(ctx context.Context, o options, patterns []string) ([]*pkg, error) {
 	return pkgs, nil
 }
 
-func (p *pkg) build(ctx context.Context, o options, buildOnly, hasImpactPlan bool, topRunExpr string) error {
+func (p *pkg) build(ctx context.Context, o Options, buildOnly bool) error {
 	args := append([]string{"test", "-c", "-o", p.bin}, o.build()...)
-	if out, err := exec.CommandContext(ctx, "go", append(args, p.ImportPath)...).CombinedOutput(); err != nil {
+	if out, err := o.command(ctx, "go", append(args, p.ImportPath)...).CombinedOutput(); err != nil {
 		return errors.New(strings.TrimSpace(indexfmt.RedactGoFlags(string(out))))
 	}
-	if buildOnly && o.eventsPath == "" {
+	if buildOnly && o.EventsPath == "" {
 		return nil
 	}
-	listExpr := "."
-	if !o.useVerdicts && !o.failed && !hasImpactPlan && o.eventsPath == "" && topRunExpr != "" {
-		listExpr = topRunExpr
-	}
-	tests, err := p.listTests(ctx, listExpr)
+	tests, err := p.listTests(ctx, o)
 	if err != nil {
 		return err
-	}
-	if len(tests) == 0 && listExpr != "." {
-		// A user filter may legitimately match nothing. Check full discovery
-		// before diagnosing a suppressed listing.
-		if _, err := p.listTests(ctx, "."); err != nil {
-			return err
-		}
 	}
 	p.tests = tests
 	return nil
@@ -154,104 +151,49 @@ func (p *pkg) verifyEmptyList() error {
 	return nil
 }
 
-func (p *pkg) listTests(ctx context.Context, expr string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, p.bin, "-test.list", expr)
+func (p *pkg) listTests(ctx context.Context, o Options) ([]string, error) {
+	cmd := o.command(ctx, p.bin, "-test.list", ".")
 	cmd.Dir = p.Dir
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("listing the tests: %w", err)
 	}
 	names := planfmt.ParseTestList(string(out))
-	if len(names) == 0 && expr == "." {
+	if len(names) == 0 {
 		return nil, p.verifyEmptyList()
 	}
 	return names, nil
 }
 
-func intersectTests(selected, allowed []string) []string {
-	allowSet := make(map[string]struct{}, len(allowed))
-	for _, name := range allowed {
-		allowSet[name] = struct{}{}
-	}
-	var out []string
-	for _, name := range selected {
-		if _, ok := allowSet[name]; ok {
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
-// splitRunFilter splits a Go -run regular expression at the first top-level
-// (unparenthesized, unbracketed, unescaped) '/' into the top-level test
-// pattern and the subtest suffix (including its leading '/'), matching
-// Go's testing.splitRegexp rules.
-func splitRunFilter(expr string) (topExpr, subSuffix string) {
-	slash, _ := runSeparators(expr)
-	if slash < 0 {
-		return expr, ""
-	}
-	return expr[:slash], expr[slash:]
-}
-
-func runSeparators(expr string) (slash int, alternative bool) {
-	slash = -1
-	paren, bracket := 0, 0
-	for i := 0; i < len(expr); i++ {
-		switch expr[i] {
-		case '\\':
-			i++
-		case '[':
-			bracket++
-		case ']':
-			bracket = max(0, bracket-1)
-		case '(':
-			if bracket == 0 {
-				paren++
-			}
-		case ')':
-			if bracket == 0 {
-				paren--
-			}
-		case '/':
-			if paren == 0 && bracket == 0 && slash < 0 {
-				slash = i
-			}
-		case '|':
-			if paren == 0 && bracket == 0 {
-				alternative = true
-			}
-		}
-	}
-	return slash, alternative
-}
-
-func (p *pkg) key(o options) string {
+func (p *pkg) key(o Options) string {
 	var b strings.Builder
 	b.WriteString(p.ImportPath)
-	if o.race {
+	if o.Race {
 		b.WriteString(" race")
 	}
-	if o.tags != "" {
+	if o.Tags != "" {
 		b.WriteString(" tags=")
-		b.WriteString(o.tags)
+		b.WriteString(o.Tags)
 	}
 	return b.String()
 }
 
 // prepareSingle ensures a no_split selection fits in one process.
-func (p *pkg) prepareSingle(o options, suffix string) error {
-	if !p.filtered || len(p.tests) == 0 || len(planfmt.AnchoredRunRegexp(p.tests))+len(suffix) <= planfmt.MaxRunArgBytes {
+func (p *pkg) prepareSingle(o Options) error {
+	if !p.filtered || len(p.tests) == 0 {
 		return nil
 	}
-	if o.run != "" || o.failed {
-		return fmt.Errorf("no_split package %s: -run exceeds %d bytes and cannot widen user selection", p.ImportPath, planfmt.MaxRunArgBytes)
+	if !p.restricted && !o.Failed {
+		p.original = o.Run
 	}
-	p.tests, p.filtered, p.planMode = p.discovered, false, "all"
+	item := part{pkg: p, tests: p.tests, original: p.original}
+	if runArgBytes(item.runRegexp()) > planfmt.MaxRunArgBytes {
+		return fmt.Errorf("no_split package %s: -run exceeds %d bytes and cannot widen selection", p.ImportPath, planfmt.MaxRunArgBytes)
+	}
 	return nil
 }
 
-func (p *pkg) singlePart(took map[string]time.Duration, filtered bool, subSuffix string) []part {
+func (p *pkg) singlePart(took map[string]time.Duration, filtered bool) []part {
 	if len(p.tests) == 0 {
 		return nil
 	}
@@ -263,14 +205,14 @@ func (p *pkg) singlePart(took map[string]time.Duration, filtered bool, subSuffix
 		}
 		total = addCost(total, d)
 	}
-	return []part{{pkg: p, tests: slices.Clone(p.tests), cost: total, allTests: !filtered, subSuffix: subSuffix}}
+	return []part{{pkg: p, tests: slices.Clone(p.tests), cost: total, allTests: !filtered, original: p.original}}
 }
 
-func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered bool, subSuffix string) []part {
-	return p.splitNames(p.tests, took, want, filtered, subSuffix)
+func (p *pkg) split(took map[string]time.Duration, want time.Duration, filtered bool) []part {
+	return p.splitNames(p.tests, took, want, filtered)
 }
 
-func (p *pkg) splitNames(names []string, took map[string]time.Duration, want time.Duration, filtered bool, subSuffix string) []part {
+func (p *pkg) splitNames(names []string, took map[string]time.Duration, want time.Duration, filtered bool) []part {
 	if len(names) == 0 {
 		return nil
 	}
@@ -280,7 +222,7 @@ func (p *pkg) splitNames(names []string, took map[string]time.Duration, want tim
 		}
 		return newTest
 	}
-	overhead := 4 + len(subSuffix) // "^(" + ")$" + subSuffix
+	overhead := 4 // "^(" + ")$"
 	maxPayload := max(planfmt.MaxRunArgBytes-overhead, 1)
 	var total time.Duration
 	var totalBytes int
@@ -301,11 +243,10 @@ func (p *pkg) splitNames(names []string, took map[string]time.Duration, want tim
 	parts := make([]part, n)
 	if n == 1 && !filtered {
 		parts[0] = part{
-			pkg:       p,
-			tests:     slices.Clone(names),
-			cost:      total,
-			allTests:  true,
-			subSuffix: subSuffix,
+			pkg:      p,
+			tests:    slices.Clone(names),
+			cost:     total,
+			allTests: true,
 		}
 		return parts
 	}
@@ -326,7 +267,7 @@ func (p *pkg) splitNames(names []string, took map[string]time.Duration, want tim
 			}
 		}
 		if least == -1 {
-			parts = append(parts, part{pkg: p, subSuffix: subSuffix})
+			parts = append(parts, part{pkg: p})
 			partBytes = append(partBytes, 0)
 			least = len(parts) - 1
 		}
@@ -338,29 +279,44 @@ func (p *pkg) splitNames(names []string, took map[string]time.Duration, want tim
 		parts[least].cost = addCost(parts[least].cost, cost(test))
 		partBytes[least] += addLen
 	}
-	for i := range parts {
-		parts[i].pkg = p
-		parts[i].subSuffix = subSuffix
+	// The top-level byte estimate is a lower bound. Recheck the actual
+	// escaped branch union and subdivide only between parents.
+	var packed []part
+	var pack func([]string)
+	pack = func(names []string) {
+		if len(names) == 0 {
+			return
+		}
+		item := part{pkg: p, tests: names}
+		if len(names) > 1 && runArgBytes(item.runRegexp()) > planfmt.MaxRunArgBytes {
+			mid := len(names) / 2
+			pack(names[:mid])
+			pack(names[mid:])
+			return
+		}
+		for _, name := range names {
+			item.cost = addCost(item.cost, cost(name))
+		}
+		packed = append(packed, item)
 	}
-	return slices.DeleteFunc(parts, func(p part) bool { return len(p.tests) == 0 })
-}
-
-func (p part) runRegexp() string {
-	return planfmt.AnchoredRunRegexp(p.tests) + p.subSuffix
+	for _, item := range parts {
+		pack(item.tests)
+	}
+	return packed
 }
 
 func (p *pkg) spotOnly(names []string) bool {
 	return len(names) > 0 && !slices.ContainsFunc(names, func(name string) bool { return !p.spotSet[name] })
 }
 
-func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single bool, suffix string) []part {
+func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single bool) []part {
 	// A build failure or deleted last test can leave just TestMain to recheck.
 	if len(p.tests) == 0 && !p.filtered && len(p.previous) > 0 {
 		return []part{{pkg: p, allTests: true, priority: 2}}
 	}
 	_, all := p.previous["*"]
 	if single {
-		parts := p.singlePart(took, p.filtered, suffix)
+		parts := p.singlePart(took, p.filtered)
 		for i := range parts {
 			parts[i].spot = p.spotOnly(parts[i].tests)
 			for _, name := range parts[i].tests {
@@ -372,10 +328,10 @@ func (p *pkg) schedule(took map[string]time.Duration, want time.Duration, single
 		return parts
 	}
 
-	return p.scheduleNames(p.tests, took, want, p.filtered, suffix)
+	return p.scheduleNames(p.tests, took, want, p.filtered)
 }
 
-func (p *pkg) scheduleNames(names []string, took map[string]time.Duration, want time.Duration, filteredSelection bool, suffix string) []part {
+func (p *pkg) scheduleNames(names []string, took map[string]time.Duration, want time.Duration, filteredSelection bool) []part {
 	_, all := p.previous["*"]
 	// Partition before splitting so even short packages use separate processes.
 	var first, rest [2][]string
@@ -393,8 +349,8 @@ func (p *pkg) scheduleNames(names []string, took map[string]time.Duration, want 
 	var parts []part
 	for group := range first {
 		filtered := filteredSelection || len(p.spotSet) > 0 || len(first[group]) > 0
-		failed := p.splitNames(first[group], took, math.MaxInt64, true, suffix)
-		groupParts := append(failed, p.splitNames(rest[group], took, want, filtered, suffix)...)
+		failed := p.splitNames(first[group], took, math.MaxInt64, true)
+		groupParts := append(failed, p.splitNames(rest[group], took, want, filtered)...)
 		for i := range groupParts {
 			groupParts[i].spot = group == 1
 			if all || i < len(failed) {
@@ -406,7 +362,7 @@ func (p *pkg) scheduleNames(names []string, took map[string]time.Duration, want 
 	return parts
 }
 
-func orderedPackages(pkgs []*pkg, took timingCache, o options) []*pkg {
+func orderedPackages(pkgs []*pkg, took timingCache, o Options) []*pkg {
 	ordered := slices.Clone(pkgs)
 	slices.SortFunc(ordered, func(a, b *pkg) int {
 		if (len(a.previous) > 0) != (len(b.previous) > 0) {

@@ -30,7 +30,7 @@ jobs:
         run: go test -race -count=1 ./...
       - name: Fuzz smoke
         run: |
-          go test -run '^$' -fuzz '^FuzzFailureStoreDecode$' -fuzztime=5s ./cmd/testfast
+          go test -run '^$' -fuzz '^FuzzFailureStoreDecode$' -fuzztime=5s ./internal/runner
           go test -run '^$' -fuzz '^FuzzSpecDiffSoundness$' -fuzztime=5s ./cmd/testimpact
           go test -run '^$' -fuzz '^FuzzParseNameStatusZ$' -fuzztime=5s ./cmd/testimpact
           go test -run '^$' -fuzz '^FuzzParseTextfmtProfile$' -fuzztime=5s ./cmd/testimpact

@@ -18,6 +18,7 @@ import (
 func TestEnvAndToolchainDrift(t *testing.T) {
 	classes := map[string]string{}
 	for class, keys := range map[string]string{
+		"test_fixture":   "RETRY_MARKER",
 		"exec_only":      "GGSTAXX_VERDICT_DIR GGSTAXX_NO_VERDICT_CACHE",
 		"build_identity": "GOVERSION GOOS GOARCH CGO_ENABLED GOEXPERIMENT GOFIPS140 GODEBUG GOFLAGS GOWORK",
 		"arch_level":     "GOAMD64 GOARM64 GO386 GOARM GOMIPS GOMIPS64 GOPPC64 GORISCV64 GOWASM",
@@ -50,7 +51,7 @@ func TestEnvAndToolchainDrift(t *testing.T) {
 	for k := range env {
 		check("go env", k)
 	}
-	for _, dir := range []string{"cmd/testimpact", "cmd/testfast", "internal/indexfmt", "internal/config", "internal/worktree"} {
+	for _, dir := range []string{"cmd/testimpact", "cmd/testfast", "internal/indexfmt", "internal/config", "internal/worktree", "internal/runner", "internal/capability", "internal/verdict"} {
 		paths, err := filepath.Glob(filepath.Join("../..", dir, "*.go"))
 		if err != nil || len(paths) == 0 {
 			t.Fatalf("scan %s: %v", dir, err)
@@ -174,7 +175,7 @@ func auditEnvFile(t *testing.T, fs *token.FileSet, f *ast.File, check func(strin
 				name = sel.Sel.Name
 			}
 			switch name {
-			case "Getenv", "LookupEnv", "setEnvVar":
+			case "getenv", "Getenv", "LookupEnv", "setEnvVar":
 				i := 0
 				if name == "setEnvVar" {
 					i = 1
@@ -186,9 +187,9 @@ func auditEnvFile(t *testing.T, fs *token.FileSet, f *ast.File, check func(strin
 				for _, k := range resolve(x.Args[i]) {
 					check(where, k)
 				}
-			case "Command", "CommandContext":
+			case "command", "Command", "CommandContext":
 				args := x.Args
-				if name == "CommandContext" {
+				if name == "command" || name == "CommandContext" {
 					args = args[1:]
 				}
 				if len(args) == 0 {
@@ -240,10 +241,10 @@ func auditEnvFile(t *testing.T, fs *token.FileSet, f *ast.File, check func(strin
 					continue
 				}
 				rhs := x.Rhs[i]
-				// Both forwarded slices originate in worktree.Take, audited here too.
+				// Forwarded worktree slices and the caller-supplied runner environment.
 				if src, ok := rhs.(*ast.SelectorExpr); ok {
 					key := filepath.Base(pos.Filename) + ":" + identName(src.X) + "." + src.Sel.Name
-					if key == "changes.go:v.gitEnv" || key == "worktree.go:s.Env" || key == "worktree_test.go:s.Env" {
+					if key == "run.go:o.Env" || key == "changes.go:v.gitEnv" || key == "worktree.go:s.Env" || key == "worktree_test.go:s.Env" {
 						continue
 					}
 				}

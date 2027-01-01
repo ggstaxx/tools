@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"bytes"
@@ -23,13 +23,13 @@ import (
 // executePartWithRetry runs p and, when it fails, reruns what is not settled:
 // tests that failed plus tests a crash, timeout, or early exit kept from
 // reporting a result. A part only passes once every one of its tests has.
-func executePartWithRetry(ctx context.Context, p part, o options) (observations, []planfmt.TestEvent, string, []flakyRecord, error) {
+func executePartWithRetry(ctx context.Context, p part, o Options) (observations, []planfmt.TestEvent, string, []FlakyRecord, error) {
 	if p.match != nil {
 		if cached := p.match.probeHit(ctx); len(cached) > 0 {
 			return observations{}, cached, "", nil, nil
 		}
 		// WaitDelay is never a clean exit for a verdict.
-		o.strictWait = true
+		o.StrictWait = true
 	}
 	began := time.Now()
 	times, events, out, err := p.exec(ctx, o)
@@ -39,7 +39,7 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 	if p.match != nil {
 		if verdictErr := p.match.finish(ctx, events, time.Since(began), err); verdictErr != nil {
 			err = errors.Join(err, verdictErr)
-			o.retry = 0
+			o.Retry = 0
 		}
 	}
 	firstFailed := make(map[string]bool)
@@ -48,16 +48,17 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		if ev.Contradiction {
 			ev.FirstAttemptFailed = true
 			firstFailed[ev.Test] = true
+			firstFailed[ev.Parent] = true
 		}
 	}
 	var obs observations
 	obs.observeAttempt(p, times, events)
-	if err == nil || o.retry <= 0 || ctx.Err() != nil {
+	if err == nil || o.Retry <= 0 || ctx.Err() != nil {
 		return obs, events, out, nil, err
 	}
 
 	var settled []planfmt.TestEvent
-	var flakies []flakyRecord
+	var flakies []FlakyRecord
 	failedOnce := map[string]struct{}{}
 	pkgFailure := false // a failure no single test accounts for
 	cur := p
@@ -70,10 +71,10 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 			if _, failed := failedOnce[ev.Test]; failed && ev.Test != "" && ev.Test == ev.Parent {
 				if ev.Status == "pass" {
 					ev.Status = "flaky"
-					ev.Detail = fmt.Sprintf("passed on retry %d/%d", attempt, o.retry)
+					ev.Detail = fmt.Sprintf("passed on retry %d/%d", attempt, o.Retry)
 				}
 				if ev.Status == "flaky" {
-					fl := flakyRecord{pkg: p.ImportPath, test: ev.Test}
+					fl := FlakyRecord{Package: p.ImportPath, Test: ev.Test}
 					if !slices.Contains(flakies, fl) {
 						flakies = append(flakies, fl)
 					}
@@ -83,8 +84,8 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		}
 	}
 
-	for err != nil && attempt < o.retry && ctx.Err() == nil {
-		rerun := unsettledTests(cur.tests, events, o.count)
+	for err != nil && attempt < o.Retry && ctx.Err() == nil {
+		rerun := unsettledTests(cur.tests, events, o.Count)
 		failed := failedTopLevelTests(events)
 		for _, name := range failed {
 			failedOnce[name] = struct{}{}
@@ -92,11 +93,14 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		if len(failed) == 0 {
 			pkgFailure = true
 		}
-		next := part{pkg: p.pkg, tests: rerun, subSuffix: p.subSuffix, spot: p.spotOnly(rerun)}
-		if len(rerun) == 0 || len(rerun) == len(cur.tests) || len(next.runRegexp()) > planfmt.MaxRunArgBytes {
-			// Nothing to single out (or too much to name): repeat the same run.
+		next := part{pkg: p.pkg, tests: rerun, spot: p.spotOnly(rerun)}
+		if len(rerun) == 0 || len(rerun) == len(cur.tests) {
+			// Nothing to single out: repeat the same run.
 			next = cur
 		} else {
+			if runArgBytes(next.runRegexp()) > planfmt.MaxRunArgBytes {
+				return obs, append(settled, events...), out, flakies, fmt.Errorf("retry -run exceeds %d bytes", planfmt.MaxRunArgBytes)
+			}
 			keep := make(map[string]struct{}, len(rerun))
 			for _, name := range rerun {
 				keep[name] = struct{}{}
@@ -114,6 +118,12 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		var rTimes map[string]time.Duration
 		rTimes, events, out, err = cur.exec(ctx, o)
 		obs.observeAttempt(cur, rTimes, events)
+		for _, e := range events {
+			if e.Contradiction {
+				firstFailed[e.Test] = true
+				firstFailed[e.Parent] = true
+			}
+		}
 	}
 
 	settle(events)
@@ -121,11 +131,11 @@ func executePartWithRetry(ctx context.Context, p part, o options) (observations,
 		return obs, settled, out, flakies, err
 	}
 	if pkgFailure || len(flakies) == 0 {
-		flakies = append(flakies, flakyRecord{pkg: p.ImportPath, test: "(package)"})
+		flakies = append(flakies, FlakyRecord{Package: p.ImportPath, Test: "(package)"})
 		settled = append(settled, planfmt.TestEvent{
 			Package: p.ImportPath,
 			Status:  "flaky",
-			Detail:  fmt.Sprintf("passed on retry %d/%d", attempt, o.retry),
+			Detail:  fmt.Sprintf("passed on retry %d/%d", attempt, o.Retry),
 		})
 	}
 	return obs, settled, out, flakies, nil
@@ -177,7 +187,7 @@ func failedEvent(ev planfmt.TestEvent) bool {
 	return false
 }
 
-func emitFailureAnnotations(repoRoot string, p *pkg, events []planfmt.TestEvent, execErr error) {
+func (o Options) emitFailureAnnotations(repoRoot string, p *pkg, events []planfmt.TestEvent, execErr error) {
 	emitted := false
 	for _, ev := range events {
 		if ev.Contradiction && ev.Test == ev.Parent {
@@ -185,7 +195,7 @@ func emitFailureAnnotations(repoRoot string, p *pkg, events []planfmt.TestEvent,
 			if ev.VerdictContradiction {
 				title = "VERDICT CONTRADICTION "
 			}
-			emitGHAAnnotation("error", annotationFile(repoRoot, p.Dir, ev.File), ev.Line, title+p.ImportPath+" "+ev.Test, cmp.Or(ev.Detail, execErr.Error()))
+			o.emitGHAAnnotation("error", annotationFile(repoRoot, p.Dir, ev.File), ev.Line, title+p.ImportPath+" "+ev.Test, cmp.Or(ev.Detail, execErr.Error()))
 			emitted = true
 			continue
 		}
@@ -193,16 +203,16 @@ func emitFailureAnnotations(repoRoot string, p *pkg, events []planfmt.TestEvent,
 		case "fail":
 			if ev.Test != "" && ev.Test == ev.Parent {
 				file := annotationFile(repoRoot, p.Dir, ev.File)
-				emitGHAAnnotation("error", file, ev.Line, fmt.Sprintf("FAIL %s %s", p.ImportPath, ev.Test), cmp.Or(ev.Detail, execErr.Error()))
+				o.emitGHAAnnotation("error", file, ev.Line, fmt.Sprintf("FAIL %s %s", p.ImportPath, ev.Test), cmp.Or(ev.Detail, execErr.Error()))
 				emitted = true
 			}
 		case "panic", "timeout", "no_event":
-			emitGHAAnnotation("error", "", 0, fmt.Sprintf("%s %s", strings.ToUpper(ev.Status), p.ImportPath), cmp.Or(ev.Detail, execErr.Error()))
+			o.emitGHAAnnotation("error", "", 0, fmt.Sprintf("%s %s", strings.ToUpper(ev.Status), p.ImportPath), cmp.Or(ev.Detail, execErr.Error()))
 			emitted = true
 		}
 	}
 	if !emitted && execErr != nil {
-		emitGHAAnnotation("error", "", 0, "FAIL "+p.ImportPath, execErr.Error())
+		o.emitGHAAnnotation("error", "", 0, "FAIL "+p.ImportPath, execErr.Error())
 	}
 }
 
@@ -232,12 +242,12 @@ func annotationFile(repoRoot, pkgDir, file string) string {
 	return filepath.ToSlash(rel)
 }
 
-func emitGHAAnnotation(level, file string, line int, title, msg string) {
+func (o Options) emitGHAAnnotation(level, file string, line int, title, msg string) {
 	props := "title=" + escapeGHAProp(title)
 	if file != "" && line > 0 {
 		props = fmt.Sprintf("file=%s,line=%d,%s", escapeGHAProp(file), line, props)
 	}
-	fmt.Printf("::%s %s::%s\n", level, props, escapeGHAMsg(firstLine(msg)))
+	fmt.Fprintf(o.Stdout, "::%s %s::%s\n", level, props, escapeGHAMsg(firstLine(msg)))
 }
 
 func escapeGHAMsg(s string) string {
@@ -256,24 +266,24 @@ func firstLine(s string) string {
 	return s
 }
 
-func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []planfmt.TestEvent, string, error) {
+func (p part) exec(ctx context.Context, o Options) (map[string]time.Duration, []planfmt.TestEvent, string, error) {
 	args := []string{
 		planfmt.VerboseFlag,
-		"-test.count", strconv.Itoa(o.count),
-		"-test.timeout", o.timeout.String(),
-		"-test.parallel", strconv.Itoa(max(2*runtime.NumCPU()/o.jobs, 2)),
+		"-test.count", strconv.Itoa(o.Count),
+		"-test.timeout", o.Timeout.String(),
+		"-test.parallel", strconv.Itoa(max(2*runtime.NumCPU()/o.Jobs, 2)),
 	}
 	if !p.allTests {
 		expr := p.runRegexp()
-		if len(expr) > planfmt.MaxRunArgBytes {
+		if runArgBytes(expr) > planfmt.MaxRunArgBytes {
 			return nil, nil, "", fmt.Errorf("-run argument exceeds %d bytes", planfmt.MaxRunArgBytes)
 		}
 		args = append(args, "-test.run", expr)
 	}
-	if o.short {
+	if o.Short {
 		args = append(args, "-test.short")
 	}
-	cmd := exec.CommandContext(ctx, p.bin, args...)
+	cmd := o.command(ctx, p.bin, args...)
 	// Only discard a process actually stopped by the supervisor. The context
 	// can also be canceled after a genuine failure has already exited.
 	killed := false
@@ -292,7 +302,7 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 	began := time.Now()
 	err := cmd.Run()
 	wall := time.Since(began)
-	if !o.strictWait && errors.Is(err, exec.ErrWaitDelay) {
+	if !o.StrictWait && errors.Is(err, exec.ErrWaitDelay) {
 		err = nil
 	}
 	outStr := out.String()
@@ -313,7 +323,7 @@ func (p part) exec(ctx context.Context, o options) (map[string]time.Duration, []
 			return nil, nil, "", context.Canceled
 		}
 	} else {
-		events, err = p.checkAttempt(events, o.count, err)
+		events, err = p.checkAttempt(events, o.Count, err)
 	}
 	for i := range events {
 		events[i].Detail = indexfmt.RedactGoFlags(events[i].Detail)
@@ -407,6 +417,7 @@ type observations struct {
 }
 
 type outcome struct {
+	partial         bool
 	passes          int
 	unclean, failed bool
 }
@@ -415,6 +426,15 @@ type outcome struct {
 // without manufacturing a duration or a public test failure.
 func (r *observations) observeAttempt(p part, times map[string]time.Duration, events []planfmt.TestEvent) {
 	r.observe(times, events)
+	for _, name := range p.tests {
+		if p.partial[name] {
+			v := r.outcomes[name]
+			v.partial = true
+			r.outcomes[name] = v
+			delete(r.samples, name)
+			delete(r.samples, planfmt.SetupTimingKey)
+		}
+	}
 	if len(p.tests) == 1 && slices.ContainsFunc(events, func(e planfmt.TestEvent) bool { return e.Test == "" && e.Status == "no_event" }) {
 		name := p.tests[0]
 		v := r.outcomes[name]

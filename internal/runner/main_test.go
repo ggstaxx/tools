@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"bytes"
@@ -21,7 +21,7 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 
 	t.Run("zero_tests", func(t *testing.T) {
 		p := &pkg{ImportPath: "example.com/empty"}
-		if parts := p.split(nil, 8*time.Second, false, ""); len(parts) != 0 {
+		if parts := p.split(nil, 8*time.Second, false); len(parts) != 0 {
 			t.Fatalf("got %d parts for 0 tests, want 0", len(parts))
 		}
 	})
@@ -31,7 +31,7 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 			ImportPath: "example.com/small",
 			tests:      []string{"TestA", "TestB", "TestC"},
 		}
-		parts := p.split(nil, 8*time.Second, false, "")
+		parts := p.split(nil, 8*time.Second, false)
 		if len(parts) != 1 || !parts[0].allTests {
 			t.Fatalf("expected 1 part with allTests=true, got %+v", parts)
 		}
@@ -42,7 +42,7 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 			ImportPath: "example.com/small",
 			tests:      []string{"TestA", "TestB"},
 		}
-		parts := p.split(nil, 8*time.Second, true, "")
+		parts := p.split(nil, 8*time.Second, true)
 		if len(parts) != 1 || parts[0].allTests {
 			t.Fatalf("expected 1 part with allTests=false, got %+v", parts)
 		}
@@ -54,7 +54,7 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 			tests[i] = fmt.Sprintf("TestCase%03d", i)
 		}
 		p := &pkg{ImportPath: "example.com/gpu", tests: tests}
-		parts := p.singlePart(nil, false, "")
+		parts := p.singlePart(nil, false)
 		if len(parts) != 1 || !parts[0].allTests || len(parts[0].tests) != 60 {
 			t.Fatalf("unexpected singlePart: %+v", parts)
 		}
@@ -70,7 +70,9 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 		for _, name := range tests {
 			took[name] = time.Millisecond
 		}
-		parts := p.split(took, 10*time.Second, true, "/sub_case")
+		f, _ := ParseRunFilter("/sub_case")
+		f.selectNames(p, tests)
+		parts := p.split(took, 10*time.Second, true)
 		if len(parts) < 3 {
 			t.Fatalf("expected >= 3 parts to satisfy MaxRunArgBytes, got %d", len(parts))
 		}
@@ -96,23 +98,23 @@ func TestSplitColdWarmSinglePartAndArgLimit(t *testing.T) {
 func TestWriteAndAppendSummary(t *testing.T) {
 	t.Parallel()
 
-	o := options{slowest: 2, title: "test-core"}
-	stats := runStats{
-		ok:         false,
-		packages:   5,
-		parts:      10,
-		elapsed:    12500 * time.Millisecond,
-		built:      2100 * time.Millisecond,
-		failedPkgs: []string{"example.com/mod/pkg/a", "example.com/mod"},
+	o := Options{Slowest: 2, Title: "test-core"}
+	stats := RunResult{
+		OK:         false,
+		Packages:   5,
+		Parts:      10,
+		Elapsed:    12500 * time.Millisecond,
+		Built:      2100 * time.Millisecond,
+		FailedPkgs: []string{"example.com/mod/pkg/a", "example.com/mod"},
 		modPrefix:  "example.com/mod",
-		results: map[string]map[string]time.Duration{
+		Slowest: slowestRows(map[string]map[string]time.Duration{
 			"example.com/mod/pkg/a": {
 				planfmt.SetupTimingKey: 200 * time.Millisecond,
 				"TestSlow":             9500 * time.Millisecond,
 				"TestFast":             100 * time.Millisecond,
 				"TestMid":              3200 * time.Millisecond,
 			},
-		},
+		}, o.Slowest),
 	}
 
 	var buf bytes.Buffer
@@ -176,25 +178,18 @@ func TestBeta(t *testing.T) {
 }
 `)
 
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	t.Chdir(dir)
 
 	// 1. -run with subtest filter must execute only TestAlpha/want.
 	ev1 := filepath.Join(t.TempDir(), "events1.jsonl")
-	ok, err := run(context.Background(), options{
-		jobs:       2,
-		part:       8 * time.Second,
-		count:      1,
-		timeout:    time.Minute,
-		run:        "TestAlpha/want",
-		noCache:    true,
-		eventsPath: ev1,
+	ok, err := run(context.Background(), Options{
+		Jobs:       2,
+		Part:       8 * time.Second,
+		Count:      1,
+		Timeout:    time.Minute,
+		Run:        "TestAlpha/want",
+		NoCache:    true,
+		EventsPath: ev1,
 	}, []string{"./..."})
 	if err != nil || !ok {
 		t.Fatalf("run(-run TestAlpha/want): ok=%v err=%v", ok, err)
@@ -222,15 +217,15 @@ func TestBeta(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev2 := filepath.Join(t.TempDir(), "events2.jsonl")
-	ok, err = run(context.Background(), options{
-		jobs:       2,
-		part:       8 * time.Second,
-		count:      1,
-		timeout:    time.Minute,
-		run:        "TestAlpha/want",
-		planPath:   planPath,
-		noCache:    true,
-		eventsPath: ev2,
+	ok, err = run(context.Background(), Options{
+		Jobs:       2,
+		Part:       8 * time.Second,
+		Count:      1,
+		Timeout:    time.Minute,
+		Run:        "TestAlpha/want",
+		PlanPath:   planPath,
+		NoCache:    true,
+		EventsPath: ev2,
 	}, []string{"./..."})
 	if err != nil || !ok {
 		t.Fatalf("run(-plan + -run): ok=%v err=%v", ok, err)
@@ -278,24 +273,17 @@ func TestThree(t *testing.T) {}
 func TestFour(t *testing.T)  {}
 `)
 
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	t.Chdir(dir)
 
 	// 1. Auto-discovered .github/testtools.yaml applies tests.no_split -> 1 part.
 	sum1 := filepath.Join(t.TempDir(), "sum1.md")
-	ok, err := run(context.Background(), options{
-		jobs:    2,
-		part:    8 * time.Second,
-		count:   1,
-		timeout: time.Minute,
-		noCache: true,
-		summary: sum1,
+	ok, err := run(context.Background(), Options{
+		Jobs:    2,
+		Part:    8 * time.Second,
+		Count:   1,
+		Timeout: time.Minute,
+		NoCache: true,
+		Summary: sum1,
 	}, []string{"./..."})
 	if err != nil || !ok {
 		t.Fatalf("run(auto-config): ok=%v err=%v", ok, err)
@@ -310,15 +298,15 @@ func TestFour(t *testing.T)  {}
 
 	// 2. -no-config ignores tests.no_split, so -part=1ms splits into 4 parts.
 	sum2 := filepath.Join(t.TempDir(), "sum2.md")
-	ok, err = run(context.Background(), options{
-		jobs:     2,
-		part:     time.Millisecond,
-		partSet:  true,
-		count:    1,
-		timeout:  time.Minute,
-		noCache:  true,
-		noConfig: true,
-		summary:  sum2,
+	ok, err = run(context.Background(), Options{
+		Jobs:     2,
+		Part:     time.Millisecond,
+		PartSet:  true,
+		Count:    1,
+		Timeout:  time.Minute,
+		NoCache:  true,
+		NoConfig: true,
+		Summary:  sum2,
 	}, []string{"./..."})
 	if err != nil || !ok {
 		t.Fatalf("run(-no-config): ok=%v err=%v", ok, err)
@@ -365,32 +353,25 @@ func TestFlakyOnce(t *testing.T) {
 }
 `, markerPath))
 
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	t.Chdir(dir)
 
 	evPath := filepath.Join(t.TempDir(), "events.jsonl")
 	junitPath := filepath.Join(t.TempDir(), "junit.xml")
 	sumPath := filepath.Join(t.TempDir(), "summary.md")
 
-	ok, err := run(context.Background(), options{
-		jobs:       2,
-		buildJobs:  2,
-		part:       8 * time.Second,
-		count:      1,
-		timeout:    time.Minute,
-		noCache:    true,
-		noConfig:   true,
-		retry:      1,
-		retrySet:   true,
-		eventsPath: evPath,
-		junitPath:  junitPath,
-		summary:    sumPath,
+	ok, err := run(context.Background(), Options{
+		Jobs:       2,
+		BuildJobs:  2,
+		Part:       8 * time.Second,
+		Count:      1,
+		Timeout:    time.Minute,
+		NoCache:    true,
+		NoConfig:   true,
+		Retry:      1,
+		RetrySet:   true,
+		EventsPath: evPath,
+		JunitPath:  junitPath,
+		Summary:    sumPath,
 	}, []string{"./..."})
 	if err != nil || !ok {
 		t.Fatalf("run(-retry 1): ok=%v err=%v", ok, err)
@@ -423,14 +404,14 @@ func TestFlakyOnce(t *testing.T) {
 import "testing"
 func TestAlwaysFail(t *testing.T) { t.Fatal("boom") }
 `)
-	ok, err = run(context.Background(), options{
-		jobs:     2,
-		part:     8 * time.Second,
-		count:    1,
-		timeout:  time.Minute,
-		noCache:  true,
-		noConfig: true,
-		failFast: true,
+	ok, err = run(context.Background(), Options{
+		Jobs:     2,
+		Part:     8 * time.Second,
+		Count:    1,
+		Timeout:  time.Minute,
+		NoCache:  true,
+		NoConfig: true,
+		FailFast: true,
 	}, []string{"./..."})
 	if err != nil || ok {
 		t.Fatalf("run(-failfast): expected ok=false err=nil, got ok=%v err=%v", ok, err)
@@ -442,7 +423,7 @@ func committedPlan(t *testing.T, dir string) planfmt.Plan {
 	gitIn(t, dir, "init", "-q")
 	gitIn(t, dir, "add", ".")
 	gitIn(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "baseline")
-	mod := modulePath(t.Context())
+	mod := (Options{}).modulePath(t.Context())
 	cfg, err := config.Load("", dir, false, dir)
 	if err != nil {
 		t.Fatal(err)
@@ -473,11 +454,11 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 	for _, name := range []string{"valid", "ignored", "spot", "missing head", "wrong head", "tracked", "untracked", "module", "tags", "identity", "config", "digest", "race", "short", "count"} {
 		t.Run(name, func(t *testing.T) {
 			tmp := t.TempDir()
-			o := options{
-				count: 1, timeout: time.Minute,
-				planPath:   filepath.Join(tmp, "plan.json"),
-				eventsPath: filepath.Join(tmp, "events.jsonl"),
-				cachePath:  filepath.Join(tmp, "cache.json"),
+			o := Options{
+				Count: 1, Timeout: time.Minute,
+				PlanPath:   filepath.Join(tmp, "plan.json"),
+				EventsPath: filepath.Join(tmp, "events.jsonl"),
+				CachePath:  filepath.Join(tmp, "cache.json"),
 			}
 			p := base
 			switch name {
@@ -502,12 +483,12 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 			case "module":
 				p.ModulePath = ""
 			case "tags":
-				o.tags = "extra"
+				o.Tags = "extra"
 			case "identity":
 				p.BuildIdentityDigest = "other"
 			case "config":
 				writeFiles(t, tmp, map[string]string{"other.yaml": "version: 1\ntests:\n  always_all: [./...]\n"})
-				o.configPath = filepath.Join(tmp, "other.yaml")
+				o.ConfigPath = filepath.Join(tmp, "other.yaml")
 			case "race":
 				id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "")
 				if err != nil {
@@ -516,17 +497,17 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 				if id.CGOEnabled != "1" {
 					t.Skip("race builds require cgo")
 				}
-				o.race = true
+				o.Race = true
 			case "short":
-				o.short = true
+				o.Short = true
 			case "count":
-				o.count = 2
+				o.Count = 2
 			}
 			p.PlanDigest = planfmt.ComputePlanDigest(&p)
 			if name == "digest" {
 				p.PlanDigest = "other"
 			}
-			if err := planfmt.WritePlan(o.planPath, &p); err != nil {
+			if err := planfmt.WritePlan(o.PlanPath, &p); err != nil {
 				t.Fatal(err)
 			}
 			ok, err := run(t.Context(), o, []string{"."})
@@ -534,13 +515,13 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 				t.Fatalf("ok=%v err=%v", ok, err)
 			}
 			if ok {
-				_, m, err := planfmt.ReadEventsAndManifest(o.eventsPath)
+				_, m, err := planfmt.ReadEventsAndManifest(o.EventsPath)
 				if err != nil || m == nil || m.PlanDigest != p.PlanDigest || m.CheckoutDigest != p.HeadCommit || !slices.Equal(m.DiscoveredInventory[p.ModulePath], []string{"TestMustRun"}) {
 					t.Fatalf("build_only inventory: %+v %v", m, err)
 				}
 				return
 			}
-			events, err := planfmt.ReadEventsJSONL(o.eventsPath)
+			events, err := planfmt.ReadEventsJSONL(o.EventsPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -550,7 +531,7 @@ func TestVerifyBeforeBuildOnly(t *testing.T) {
 			if !slices.ContainsFunc(events, func(e planfmt.TestEvent) bool { return e.Test == "TestMustRun" && e.Status == "fail" }) {
 				t.Fatalf("expected TestMustRun failure, got %+v", events)
 			}
-			if _, err := os.Stat(o.cachePath); !os.IsNotExist(err) {
+			if _, err := os.Stat(o.CachePath); !os.IsNotExist(err) {
 				t.Fatalf("unexpected cache status: %v", err)
 			}
 		})
@@ -566,7 +547,7 @@ func TestGoFlagsDiagnostics(t *testing.T) {
 	})
 	t.Setenv("GOFLAGS", "-ldflags=-secretCompilerValue")
 	path := filepath.Join(t.TempDir(), "events.jsonl")
-	ok, err := run(t.Context(), options{eventsPath: path, noCache: true}, []string{"."})
+	ok, err := run(t.Context(), Options{EventsPath: path, NoCache: true}, []string{"."})
 	if err != nil || ok {
 		t.Fatalf("expected build failure: %v %v", ok, err)
 	}
@@ -584,14 +565,14 @@ func TestShadowManifestCompatibility(t *testing.T) {
 	p.Mode = "shadow"
 	p.Packages[p.ModulePath] = planfmt.PackagePlan{Mode: "all"}
 	p.PlanDigest = planfmt.ComputePlanDigest(&p)
-	o := options{noCache: true, planPath: filepath.Join(tmp, "plan"), eventsPath: filepath.Join(tmp, "events"), count: 1, timeout: time.Minute}
-	if err := planfmt.WritePlan(o.planPath, &p); err != nil {
+	o := Options{NoCache: true, PlanPath: filepath.Join(tmp, "plan"), EventsPath: filepath.Join(tmp, "events"), Count: 1, Timeout: time.Minute}
+	if err := planfmt.WritePlan(o.PlanPath, &p); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"clean", "short", "race", "dirty"} {
 		t.Run(name, func(t *testing.T) {
-			o.short, o.race = name == "short", name == "race"
-			if o.race {
+			o.Short, o.Race = name == "short", name == "race"
+			if o.Race {
 				id, err := indexfmt.CurrentBuildIdentity(t.Context(), dir, "")
 				if err != nil {
 					t.Fatal(err)
@@ -606,10 +587,22 @@ func TestShadowManifestCompatibility(t *testing.T) {
 			if ok, err := run(t.Context(), o, nil); err != nil || !ok {
 				t.Fatal(ok, err)
 			}
-			_, m, err := planfmt.ReadEventsAndManifest(o.eventsPath)
+			_, m, err := planfmt.ReadEventsAndManifest(o.EventsPath)
 			if err != nil || m == nil || m.Incompatible != (name != "clean") || m.BuildIdentityDigest != p.BuildIdentityDigest || m.CheckoutDigest != p.HeadCommit {
 				t.Fatal(m, err)
 			}
 		})
 	}
+}
+
+func run(ctx context.Context, o Options, patterns []string) (bool, error) {
+	if o.PlanPath != "" {
+		o.HasPlan = true
+		o.Plan, o.PlanLoadErr = planfmt.ReadPlan(o.PlanPath)
+	}
+	result, err := Run(ctx, o, patterns)
+	if result.EffectiveMode != "" {
+		Report(o, result)
+	}
+	return result.OK, err
 }

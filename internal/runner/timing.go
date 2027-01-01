@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"context"
@@ -132,7 +132,7 @@ func readTimes(ctx context.Context, path string) (timingCache, error) {
 	return times, err
 }
 
-func writeTimes(ctx context.Context, path string, snapshot timingCache, pkgs []*pkg, o options) error {
+func writeTimes(ctx context.Context, path string, snapshot timingCache, pkgs []*pkg, o Options) error {
 	return cachelock.WithLock(ctx, path, func() error {
 		latest, err := loadTimes(path)
 		if err != nil {
@@ -143,7 +143,7 @@ func writeTimes(ctx context.Context, path string, snapshot timingCache, pkgs []*
 				continue
 			}
 			var keep []string
-			if o.run == "" && !p.filtered && p.planMode == "all" {
+			if o.Run == "" && !p.filtered && p.planMode == "all" {
 				keep = p.discovered
 			}
 			k := p.key(o)

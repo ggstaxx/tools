@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"context"
@@ -55,11 +55,14 @@ func TestHomunSplitInvariants(t *testing.T) {
 		}
 
 		p := &pkg{ImportPath: "example.com/mod/pkg", tests: tests}
+		p.restricted = true
+		filter, _ := ParseRunFilter(subSuffix)
+		filter.selectNames(p, tests)
 		want := time.Duration(wantMs) * time.Millisecond
 		var parts []part
 		if noSplit {
 			p.filtered = filtered
-			err := p.prepareSingle(options{run: "user filter"}, subSuffix)
+			err := p.prepareSingle(Options{Run: "user filter"})
 			if filtered && len(planfmt.AnchoredRunRegexp(tests))+len(subSuffix) > planfmt.MaxRunArgBytes {
 				t.Always("oversize_filter_rejected", err != nil, "no_split cannot split an oversized user filter")
 				return
@@ -67,9 +70,9 @@ func TestHomunSplitInvariants(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			parts = p.singlePart(took, filtered, subSuffix)
+			parts = p.singlePart(took, filtered)
 		} else {
-			parts = p.split(took, want, filtered, subSuffix)
+			parts = p.split(took, want, filtered)
 		}
 
 		if nTests == 0 {
@@ -234,4 +237,9 @@ func TestHomunMergeTimingCacheEMAInvariants(t *testing.T) {
 		_, hasDeleted := merged["TestDeleted"]
 		t.Always("prune_behavior_exact", hasDeleted != prune, "prune=%v hasDeleted=%v", prune, hasDeleted)
 	}, homun.WithChecks(150), homun.WithStrictCoverage())
+}
+
+func splitRunFilter(expr string) (string, string) {
+	top := splitRegexp(expr)[0][0]
+	return top, expr[len(top):]
 }

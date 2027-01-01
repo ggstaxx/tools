@@ -1,4 +1,4 @@
-package main
+package runner
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -48,8 +49,8 @@ func failuresPath(custom, mod, root string) (string, error) {
 	return strings.TrimSuffix(times, "-times.json") + "-" + hash + "-failures.json", nil
 }
 
-func (p *pkg) variantKey(o options) string {
-	return fmt.Sprintf("%s %s/%s goflags=%s race=%t short=%t tags=%s", p.ImportPath, o.identity.GOOS, o.identity.GOARCH, o.identity.GoFlagsDigest, o.race, o.short, o.tags)
+func (p *pkg) variantKey(o Options) string {
+	return fmt.Sprintf("%s %s/%s goflags=%s race=%t short=%t tags=%s", p.ImportPath, o.identity.GOOS, o.identity.GOARCH, o.identity.GoFlagsDigest, o.Race, o.Short, o.Tags)
 }
 
 func loadFailures(path string, required bool) (FailureStore, error) {
@@ -92,12 +93,12 @@ func readFailures(ctx context.Context, path string, required bool) (FailureStore
 }
 
 // Bind the immutable pre-run generations to packages after positional filtering.
-func (s FailureStore) selectPackages(pkgs []*pkg, o options) []*pkg {
+func (s FailureStore) selectPackages(pkgs []*pkg, o Options) []*pkg {
 	var selected []*pkg
 	other := false
 	for _, p := range pkgs {
 		p.previous = s.Packages[p.variantKey(o)]
-		if !o.failed || len(p.previous) > 0 {
+		if !o.Failed || len(p.previous) > 0 {
 			selected = append(selected, p)
 			continue
 		}
@@ -108,17 +109,17 @@ func (s FailureStore) selectPackages(pkgs []*pkg, o options) []*pkg {
 			}
 		}
 	}
-	if o.failed && len(selected) == 0 {
+	if o.Failed && len(selected) == 0 {
 		msg := "testfast: no recorded failures for selected packages and current variant"
 		if other {
 			msg += " (failures exist under other race/short/tags or platform variants)"
 		}
-		fmt.Println(msg)
+		fmt.Fprintln(o.Stdout, msg)
 	}
 	return selected
 }
 
-func (p *pkg) selectFailed() ([]string, bool) {
+func (p *pkg) selectFailed(stderr io.Writer) ([]string, bool) {
 	if _, all := p.previous["*"]; all {
 		return p.discovered, false
 	}
@@ -132,24 +133,27 @@ func (p *pkg) selectFailed() ([]string, bool) {
 	}
 	p.removed = slices.Sorted(maps.Keys(missing))
 	for _, name := range p.removed {
-		fmt.Fprintf(os.Stderr, "testfast: %s: dropping removed test %s\n", p.ImportPath, name)
+		fmt.Fprintf(stderr, "testfast: %s: dropping removed test %s\n", p.ImportPath, name)
 	}
 	if len(selected) == 0 {
-		fmt.Fprintf(os.Stderr, "testfast: %s: rechecking entire package after test removal\n", p.ImportPath)
+		fmt.Fprintf(stderr, "testfast: %s: rechecking entire package after test removal\n", p.ImportPath)
 		return p.discovered, false
 	}
 	return selected, true
 }
 
-func (s *FailureStore) apply(p *pkg, o options) error {
+func (s *FailureStore) apply(p *pkg, o Options) error {
 	key := p.variantKey(o)
 	entries := s.Packages[key]
+	// A partial run cannot retire any generation, including removed names
+	// and the implicit replacement of the entire map on wildcard failure.
+	partial := slices.ContainsFunc(p.tests, func(n string) bool { return p.partial[n] || p.outcomes[n].partial }) || o.filterHasTail && len(p.tests) == 0
 	record := func(name string) error {
 		if s.NextGen == math.MaxUint64 {
 			return errors.New("failure generation overflow")
 		}
 		s.NextGen++
-		if entries == nil || name == "*" {
+		if entries == nil || name == "*" && !partial {
 			entries = map[string]FailureEntry{}
 			s.Packages[key] = entries
 		}
@@ -157,7 +161,7 @@ func (s *FailureStore) apply(p *pkg, o options) error {
 		return nil
 	}
 	clearOld := func(name string) {
-		if e, ok := entries[name]; ok && e.Gen <= p.previous[name].Gen {
+		if e, ok := entries[name]; !partial && ok && e.Gen <= p.previous[name].Gen {
 			delete(entries, name)
 		}
 	}
@@ -165,8 +169,8 @@ func (s *FailureStore) apply(p *pkg, o options) error {
 		return record("*")
 	}
 	_, wild := entries["*"]
-	slash, _ := runSeparators(o.run)
-	complete := o.run == "" && !p.filtered && p.planMode == "all" && (len(p.tests) > 0 || p.emptyVerified)
+
+	complete := o.Run == "" && !p.filtered && p.planMode == "all" && (len(p.tests) > 0 || p.emptyVerified)
 	for _, name := range p.tests {
 		v := p.outcomes[name]
 		switch {
@@ -178,7 +182,7 @@ func (s *FailureStore) apply(p *pkg, o options) error {
 				return err
 			}
 			complete = false
-		case v.unclean || v.passes != planfmt.ExpectedTestRuns(name, o.count) || slash >= 0:
+		case v.unclean || v.passes != planfmt.ExpectedTestRuns(name, o.Count) || v.partial:
 			complete = false
 		default:
 			clearOld(name)
@@ -192,15 +196,15 @@ func (s *FailureStore) apply(p *pkg, o options) error {
 			clearOld(name)
 		}
 	}
-	if len(entries) == 0 {
+	if !partial && len(entries) == 0 {
 		delete(s.Packages, key)
 	}
 	return nil
 }
 
-func writeFailures(ctx context.Context, path string, pkgs []*pkg, o options) error {
+func writeFailures(ctx context.Context, path string, pkgs []*pkg, o Options) error {
 	return cachelock.WithLock(ctx, path, func() error {
-		store, err := loadFailures(path, o.failed)
+		store, err := loadFailures(path, o.Failed)
 		if err != nil {
 			return err
 		}

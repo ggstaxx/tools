@@ -12,857 +12,103 @@
 package main
 
 import (
-	"cmp"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"maps"
 	"os"
-	"os/exec"
 	"os/signal"
-	"path/filepath"
-	"regexp"
 	"runtime"
-	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/ggstaxx/tools/internal/config"
-	"github.com/ggstaxx/tools/internal/indexfmt"
 	"github.com/ggstaxx/tools/internal/planfmt"
+	"github.com/ggstaxx/tools/internal/runner"
 	"github.com/ggstaxx/tools/internal/verdict"
-	"github.com/ggstaxx/tools/internal/worktree"
 )
 
 // version is stamped at build time via -ldflags "-X main.version=...".
 var version = "dev"
 
-type options struct {
-	verdicts       verdictOptions
-	useVerdicts    bool
-	identity       indexfmt.BuildIdentity
-	jobs           int
-	buildJobs      int
-	part           time.Duration
-	partSet        bool
-	race           bool
-	short          bool
-	count          int
-	tags           string
-	run            string
-	timeout        time.Duration
-	slowest        int
-	summary        string
-	title          string
-	planPath       string
-	eventsPath     string
-	junitPath      string
-	cachePath      string
-	noCache        bool
-	failed         bool
-	configPath     string
-	noConfig       bool
-	noSplit        string
-	strictWait     bool
-	strictWaitSet  bool
-	retry          int
-	retrySet       bool
-	failFast       bool
-	ghaAnnotations bool
-}
-
 func main() {
-	var o options
-	o.verdicts.flags(flag.CommandLine)
+	o := runner.Options{Stdout: os.Stdout, Stderr: os.Stderr}
+	v := &o.Verdicts
+
+	flag.BoolVar(&v.Enabled, "verdict-cache", false, "enable experimental pass-only verdict cache (default from tests.verdict_cache)")
+	flag.BoolVar(&v.Disable, "no-verdict-cache", false, "only revoke failed verdicts, never reuse or record passes")
+	flag.StringVar(&v.Dir, "verdict-dir", os.Getenv("GGSTAXX_VERDICT_DIR"), "verdict store directory")
+	flag.StringVar(&v.In, "verdicts-in", "", "import a trusted verdict bundle (checksum detects corruption only, never use untrusted PR artifacts)")
+	flag.StringVar(&v.Out, "verdicts-out", "", "export only newly executed clean passes")
+	flag.StringVar(&v.Check, "verdict-check", "shadow", "verify cache hits with shadow, spot or trust")
+	flag.IntVar(&v.Percent, "verdict-spot-percent", 5, "percentage of verdict hits to verify in spot mode (0..100)")
+	flag.StringVar(&v.Seed, "verdict-spot-seed", "", "verdict sampling seed (defaults to build identity)")
+
 	defaultJobs := max(runtime.NumCPU()/2, 2)
-	flag.IntVar(&o.jobs, "j", defaultJobs, "test processes to run at a time")
-	flag.IntVar(&o.buildJobs, "build-jobs", min(defaultJobs, 8), "concurrent go test -c build processes")
-	flag.DurationVar(&o.part, "part", 8*time.Second, "target duration for each part of a package")
-	flag.BoolVar(&o.race, "race", false, "build with the race detector")
-	flag.BoolVar(&o.short, "short", false, "pass -short to the tests")
-	flag.IntVar(&o.count, "count", 1, "run each test this many times")
-	flag.StringVar(&o.tags, "tags", "", "build tags")
-	flag.StringVar(&o.run, "run", "", "run only tests matching this regular expression")
-	flag.DurationVar(&o.timeout, "timeout", verdict.DefaultTestTimeout, "limit of each process")
-	flag.IntVar(&o.slowest, "slowest", 10, "how many of the slowest tests to list")
-	flag.StringVar(&o.summary, "summary", "", "append a Markdown summary (e.g. $GITHUB_STEP_SUMMARY) to this file")
-	flag.StringVar(&o.title, "title", "", "heading label used in the Markdown summary")
-	flag.StringVar(&o.planPath, "plan", "", "path to a testimpact plan.json file")
-	flag.StringVar(&o.eventsPath, "events", "", "write structured per-test execution events as JSONL")
-	flag.StringVar(&o.junitPath, "junit", "", "write JUnit XML test report to this path")
-	flag.StringVar(&o.cachePath, "cache", "", "custom path for the timing cache JSON file")
-	flag.BoolVar(&o.failed, "failed", false, "rerun recorded failures for this checkout and build variant")
-	flag.BoolVar(&o.noCache, "no-cache", false, "disable timing and failure caches")
-	flag.StringVar(&o.configPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
-	flag.BoolVar(&o.noConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
-	flag.StringVar(&o.noSplit, "no-split", "", "regexp matching package import paths that should stay in a single process")
-	flag.BoolVar(&o.strictWait, "strict-wait", false, "fail when a test leaves subprocesses holding stdio open past WaitDelay")
-	flag.IntVar(&o.retry, "retry", 0, "automatically retry failing tests up to N times and mark passing retries as flaky")
-	flag.BoolVar(&o.failFast, "failfast", false, "stop starting new builds and test parts after the first failure")
-	flag.BoolVar(&o.ghaAnnotations, "gha-annotations", false, "emit GitHub Actions ::error/::warning workflow annotations")
+	flag.IntVar(&o.Jobs, "j", defaultJobs, "test processes to run at a time")
+	flag.IntVar(&o.BuildJobs, "build-jobs", min(defaultJobs, 8), "concurrent go test -c build processes")
+	flag.DurationVar(&o.Part, "part", 8*time.Second, "target duration for each part of a package")
+	flag.BoolVar(&o.Race, "race", false, "build with the race detector")
+	flag.BoolVar(&o.Short, "short", false, "pass -short to the tests")
+	flag.IntVar(&o.Count, "count", 1, "run each test this many times")
+	flag.StringVar(&o.Tags, "tags", "", "build tags")
+	flag.StringVar(&o.Run, "run", "", "run only tests matching this regular expression")
+	flag.DurationVar(&o.Timeout, "timeout", verdict.DefaultTestTimeout, "limit of each process")
+	flag.IntVar(&o.Slowest, "slowest", 10, "how many of the slowest tests to list")
+	flag.StringVar(&o.Summary, "summary", "", "append a Markdown summary (e.g. $GITHUB_STEP_SUMMARY) to this file")
+	flag.StringVar(&o.Title, "title", "", "heading label used in the Markdown summary")
+	flag.StringVar(&o.PlanPath, "plan", "", "path to a testimpact plan.json file")
+	flag.StringVar(&o.EventsPath, "events", "", "write structured per-test execution events as JSONL")
+	flag.StringVar(&o.JunitPath, "junit", "", "write JUnit XML test report to this path")
+	flag.StringVar(&o.CachePath, "cache", "", "custom path for the timing cache JSON file")
+	flag.BoolVar(&o.Failed, "failed", false, "rerun recorded failures for this checkout and build variant")
+	flag.BoolVar(&o.NoCache, "no-cache", false, "disable timing and failure caches")
+	flag.StringVar(&o.ConfigPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
+	flag.BoolVar(&o.NoConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
+	flag.StringVar(&o.NoSplit, "no-split", "", "regexp matching package import paths that should stay in a single process")
+	flag.BoolVar(&o.StrictWait, "strict-wait", false, "fail when a test leaves subprocesses holding stdio open past WaitDelay")
+	flag.IntVar(&o.Retry, "retry", 0, "automatically retry failing tests up to N times and mark passing retries as flaky")
+	flag.BoolVar(&o.FailFast, "failfast", false, "stop starting new builds and test parts after the first failure")
+	flag.BoolVar(&o.GhaAnnotations, "gha-annotations", false, "emit GitHub Actions ::error/::warning workflow annotations")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("testfast %s\n", version)
 		return
 	}
-	if mode := o.verdicts.check; mode != "shadow" && mode != "spot" && mode != "trust" {
+	if mode := o.Verdicts.Check; mode != "shadow" && mode != "spot" && mode != "trust" {
 		fmt.Fprintln(os.Stderr, "invalid -verdict-check (want shadow, spot or trust)")
 		os.Exit(2)
 	}
-	if n := o.verdicts.percent; n < 0 || n > 100 {
+	if n := o.Verdicts.Percent; n < 0 || n > 100 {
 		fmt.Fprintln(os.Stderr, "invalid -verdict-spot-percent (want 0..100)")
 		os.Exit(2)
 	}
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "verdict-cache":
-			o.verdicts.explicit = true
+			o.Verdicts.Explicit = true
 		case "part":
-			o.partSet = true
+			o.PartSet = true
 		case "strict-wait":
-			o.strictWaitSet = true
+			o.StrictWaitSet = true
 		case "retry":
-			o.retrySet = true
+			o.RetrySet = true
 		}
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ok, err := run(ctx, o, flag.Args())
+	if o.PlanPath != "" {
+		o.HasPlan = true
+		o.Plan, o.PlanLoadErr = planfmt.ReadPlan(o.PlanPath)
+	}
+	result, err := runner.Run(ctx, o, flag.Args())
+	if result.EffectiveMode != "" {
+		runner.Report(o, result)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "testfast:", err)
 	}
-	if err != nil || !ok {
+	if err != nil || !result.OK {
 		stop()
 		os.Exit(1)
 	}
-}
-
-type flakyRecord struct {
-	pkg  string
-	test string
-}
-
-type runStats struct {
-	verdictSummary        string
-	verdictContradictions []planfmt.TestEvent
-	ok                    bool
-	packages              int
-	parts                 int
-	elapsed               time.Duration
-	built                 time.Duration
-	failedPkgs            []string
-	flakyTests            []flakyRecord
-	contradictions        []planfmt.TestEvent
-	results               map[string]map[string]time.Duration
-	modPrefix             string
-}
-
-func (o *options) normalize() {
-	o.jobs = max(o.jobs, 1)
-	if o.buildJobs <= 0 {
-		o.buildJobs = min(o.jobs, 8)
-	}
-	o.buildJobs = max(o.buildJobs, 1)
-	o.part = max(o.part, time.Millisecond)
-	o.count = max(o.count, 1)
-	o.slowest = max(o.slowest, 0)
-	o.retry = max(o.retry, 0)
-}
-
-func run(ctx context.Context, o options, patterns []string) (bool, error) {
-	if o.failed && (o.noCache || o.planPath != "") {
-		return false, errors.New("-failed cannot be combined with -no-cache or -plan")
-	}
-	slash, alternative := runSeparators(o.run)
-	mixed := slash >= 0 && alternative
-	if mixed && o.failed {
-		return false, errors.New("-failed does not support -run with both top-level | and /")
-	}
-	repoRoot, modRoot := discoverRoots(ctx)
-	cfg, err := config.Load(o.configPath, repoRoot, o.noConfig, modRoot)
-	if err != nil {
-		return false, err
-	}
-	vr, err := o.verdicts.start(cfg, modRoot)
-	if err != nil {
-		return false, err
-	}
-	if !o.partSet {
-		if d, ok := cfg.PartDuration(); ok {
-			o.part = d
-		}
-	}
-	if !o.strictWaitSet {
-		if sw, ok := cfg.StrictWait(); ok {
-			o.strictWait = sw
-		}
-	}
-	if !o.retrySet {
-		if r, ok := cfg.RetryCount(); ok {
-			o.retry = r
-		}
-	}
-	var noSplitRe *regexp.Regexp
-	if o.noSplit != "" {
-		re, err := regexp.Compile(o.noSplit)
-		if err != nil {
-			return false, fmt.Errorf("invalid -no-split regexp: %w", err)
-		}
-		noSplitRe = re
-	}
-
-	began := time.Now()
-	if len(patterns) == 0 {
-		patterns = []string{"./..."}
-	}
-	pkgs, err := list(ctx, o, patterns)
-	if err != nil {
-		return false, err
-	}
-	modPrefix := modulePath(ctx)
-	dir, err := os.MkdirTemp("", "testfast-")
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
-
-	binExt := ".test"
-	if runtime.GOOS == "windows" {
-		binExt = ".test.exe"
-	}
-	for i, p := range pkgs {
-		p.bin = filepath.Join(dir, fmt.Sprintf("pkg_%04d%s", i, binExt))
-	}
-
-	var plan *planfmt.Plan
-	if o.planPath != "" {
-		loaded, err := planfmt.ReadPlan(o.planPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "testfast: invalid plan %s (%v); failing open to full run\n", o.planPath, err)
-		} else {
-			plan = loaded
-		}
-	}
-	if vr != nil || plan.Selective() || !o.noCache || o.eventsPath != "" {
-		o.identity, err = indexfmt.CurrentBuildIdentity(ctx, modRoot, o.tags)
-		if err != nil {
-			if o.failed {
-				return false, err
-			}
-			fmt.Fprintln(os.Stderr, "testfast: cannot identify build, disabling cache:", err)
-			o.noCache = true
-		}
-	}
-	if plan.Selective() {
-		if mixed {
-			return false, errors.New("selective plans do not support -run with both top-level | and /")
-		}
-		if reason := o.planMismatch(ctx, repoRoot, modPrefix, cfg, plan); reason != "" {
-			fmt.Fprintf(os.Stderr, "testfast: cannot use plan %s (%s); failing open to full run\n", o.planPath, reason)
-			plan = nil
-		}
-	}
-	if o.planPath != "" && plan == nil {
-		o.noCache = true
-	}
-	if vr != nil {
-		vr.identity, vr.module = o.identity, modPrefix
-		o.useVerdicts = o.timeout == verdict.DefaultTestTimeout && !o.short && !o.race && o.count == 1 && !o.failed && slash < 0 &&
-			(o.planPath == "" || plan != nil && plan.Mode == "impact") &&
-			o.identity.GOOS != "" && !o.identity.HasUnsafeGoFlags() && uninstrumentedBuild(ctx, modRoot)
-	}
-	// Verify the requested count before normalization clamps it to one.
-	o.normalize()
-	var manifest planfmt.RunManifest
-	if o.eventsPath != "" {
-		manifest = planfmt.RunManifest{PlanMode: "full", Count: o.count, Filtered: o.run != "" || o.failed, DiscoveredInventory: make(map[string][]string)}
-		if plan != nil {
-			manifest.PlanMode, manifest.PlanDigest = plan.Mode, plan.PlanDigest
-		}
-		if o.identity.GOOS != "" {
-			manifest.BuildIdentityDigest = o.identity.Digest()
-		}
-		manifest.Incompatible = o.short || o.race || o.identity.HasUnsafeGoFlags() || manifest.BuildIdentityDigest == ""
-		if plan != nil && (plan.Mode == "shadow" || plan.Selective()) {
-			digest, reason := checkoutIdentity(ctx, repoRoot, plan)
-			manifest.CheckoutDigest = digest
-			manifest.Incompatible = manifest.Incompatible || reason != "" || manifest.BuildIdentityDigest != plan.BuildIdentityDigest
-		} else if head, err := exec.CommandContext(ctx, "git", "rev-parse", "HEAD").Output(); err == nil {
-			manifest.CheckoutDigest = strings.TrimSpace(string(head))
-		}
-	}
-	hasImpactPlan := plan.Selective()
-	topRunExpr, subSuffix := splitRunFilter(o.run)
-
-	var took timingCache
-	var timingPath, failurePath string
-	if !o.noCache {
-		failurePath, err = failuresPath(o.cachePath, modPrefix, repoRoot)
-		var store FailureStore
-		if err == nil {
-			store, err = readFailures(ctx, failurePath, o.failed)
-		}
-		if err != nil {
-			if o.failed {
-				return false, fmt.Errorf("-failed: reading failure store: %w", err)
-			}
-			fmt.Fprintln(os.Stderr, "testfast: failure store disabled:", err)
-			failurePath = ""
-		} else {
-			pkgs = store.selectPackages(pkgs, o)
-		}
-		timingPath, err = resolveTimesPath(o.cachePath, modPrefix)
-		if err == nil {
-			took, err = readTimes(ctx, timingPath)
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "testfast: timing cache disabled:", err)
-			timingPath = ""
-		}
-	}
-
-	orderedPkgs := orderedPackages(pkgs, took, o)
-
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-
-	q := newPartQueue()
-	stopWake := context.AfterFunc(runCtx, q.Wake)
-	defer stopWake()
-
-	var runErr error
-	ok := true
-	failedSet := map[string]struct{}{}
-	flakySet := map[flakyRecord]struct{}{}
-	var allEvents, contradictions, verdictContradictions []planfmt.TestEvent
-	var passes []verdict.PassRow
-	var hits, cached, recorded int
-	results := map[string]map[string]time.Duration{}
-	var totalParts atomic.Int64
-	var mu sync.Mutex
-
-	triggerFailFast := func() {
-		if o.failFast {
-			cancelRun()
-		}
-	}
-
-	// Start execution workers immediately so parts run as soon as each package builds.
-	var execWg sync.WaitGroup
-	for range o.jobs {
-		execWg.Go(func() {
-			for {
-				p, popped := q.Pop(runCtx)
-				if !popped {
-					return
-				}
-				obs, events, out, flakies, execErr := executePartWithRetry(runCtx, p, o)
-				if ctx.Err() != nil {
-					return
-				}
-				if runCtx.Err() != nil && o.failFast && execErr != nil && (p.match == nil || errors.Is(execErr, context.Canceled)) {
-					return
-				}
-				mu.Lock()
-				if m := p.match; m != nil {
-					if m.probe.Hit {
-						hits++
-					}
-					if m.probe.Skip {
-						cached += len(p.tests)
-					}
-					if m.pass != nil {
-						recorded++
-						if vr.out != "" {
-							passes = append(passes, *m.pass)
-						}
-					}
-				}
-				for _, ev := range events {
-					if ev.VerdictContradiction {
-						verdictContradictions = append(verdictContradictions, ev)
-						fmt.Printf("VERDICT CONTRADICTION: %s %s (%s)\n", ev.Package, cmp.Or(ev.Test, strings.Join(p.tests, ",")), ev.Status)
-					} else if ev.Contradiction && ev.Test == ev.Parent {
-						contradictions = append(contradictions, ev)
-						fmt.Printf("SOUNDNESS CONTRADICTION (possible TIA miss): %s %s\n", ev.Package, ev.Test)
-						fmt.Println("  This test was skipped by the TIA plan but failed during spot check.")
-						fmt.Println("  Check for unconfigured deps.assets, deps.binaries, tests.uncertain, or external state.")
-					}
-					if ev.SpotCheck && ev.Status == "skip" {
-						fmt.Printf("SPOT unverified (skipped): %s %s\n", ev.Package, ev.Test)
-					}
-				}
-				if execErr != nil {
-					ok = false
-					failedSet[p.ImportPath] = struct{}{}
-					fmt.Printf("%s\nFAIL\t%s: %v\n", out, p.ImportPath, execErr)
-					if o.ghaAnnotations {
-						emitFailureAnnotations(repoRoot, p.pkg, events, execErr)
-					}
-					triggerFailFast()
-				}
-				for _, fl := range flakies {
-					flakySet[fl] = struct{}{}
-					if o.ghaAnnotations {
-						title := "FLAKY"
-						if p.spotSet[fl.test] {
-							title = "SPOT FLAKY"
-						}
-						emitGHAAnnotation("warning", "", 0, fmt.Sprintf("%s %s %s", title, fl.pkg, fl.test), "passed after retry")
-					}
-				}
-				allEvents = append(allEvents, events...)
-				p.pkg.collect(obs)
-				mu.Unlock()
-			}
-		})
-	}
-
-	// Stream package builds into the priority queue.
-	eachCtx(runCtx, o.buildJobs, orderedPkgs, func(p *pkg) {
-		if runCtx.Err() != nil {
-			return
-		}
-		var pp planfmt.PackagePlan
-		if hasImpactPlan {
-			pp = plan.Packages[p.ImportPath]
-		}
-		buildOnly := hasImpactPlan && pp.Mode == "build_only" && len(pp.SpotTests) == 0
-		var matches []*verdictMatch
-		if o.useVerdicts && (!hasImpactPlan || pp.Mode == "select" && len(pp.SpotTests) == 0) {
-			matches = vr.beforeBuild(runCtx, p.ImportPath)
-		}
-		if err := p.build(runCtx, o, buildOnly, hasImpactPlan, topRunExpr); err != nil {
-			if ctx.Err() != nil || (o.failFast && runCtx.Err() != nil) {
-				return
-			}
-			mu.Lock()
-			ok = false
-			failedSet[p.ImportPath] = struct{}{}
-			p.wildcard = true
-			allEvents = append(allEvents, planfmt.TestEvent{
-				Package: p.ImportPath,
-				Status:  "build_fail",
-				Detail:  err.Error(),
-			})
-			fmt.Printf("FAIL\t%s [build failed]\n%v\n", p.ImportPath, err)
-			if o.ghaAnnotations {
-				emitGHAAnnotation("error", "", 0, "Build failed: "+p.ImportPath, err.Error())
-			}
-			triggerFailFast()
-			mu.Unlock()
-			return
-		}
-		p.discovered = slices.Clone(p.tests)
-		selection := planfmt.ApplyPackagePlanV4(plan, p.ImportPath, p.tests)
-		if selection.Warning != "" {
-			mu.Lock()
-			fmt.Fprintf(os.Stderr, "testfast: %s\n", selection.Warning)
-			mu.Unlock()
-		}
-		if o.failed {
-			selection.Impacted, selection.Filtered = p.selectFailed()
-		}
-		if (o.useVerdicts || o.failed || hasImpactPlan || o.eventsPath != "") && o.run != "" && len(selection.Impacted)+len(selection.Spot) > 0 {
-			matched, err := p.listTests(runCtx, cmp.Or(topRunExpr, "."))
-			if err != nil {
-				if ctx.Err() != nil || (o.failFast && runCtx.Err() != nil) {
-					return
-				}
-				mu.Lock()
-				ok = false
-				failedSet[p.ImportPath] = struct{}{}
-				p.wildcard = true
-				allEvents = append(allEvents, planfmt.TestEvent{
-					Package: p.ImportPath,
-					Status:  "build_fail",
-					Detail:  err.Error(),
-				})
-				fmt.Printf("FAIL\t%s [list failed]\n%v\n", p.ImportPath, err)
-				triggerFailFast()
-				mu.Unlock()
-				return
-			}
-			selection.Impacted = intersectTests(selection.Impacted, matched)
-			selection.Spot = intersectTests(selection.Spot, matched)
-		}
-		p.planMode = selection.Mode
-		p.tests = slices.Concat(selection.Impacted, selection.Spot)
-		p.filtered = selection.Filtered || o.run != ""
-		if len(selection.Spot) > 0 {
-			p.spotSet = make(map[string]bool, len(selection.Spot))
-			for _, test := range selection.Spot {
-				p.spotSet[test] = true
-			}
-		}
-
-		if p.planMode == "build_only" {
-			return
-		}
-		keepSingle := (noSplitRe != nil && noSplitRe.MatchString(p.ImportPath)) || cfg.IsNoSplitPackage(p.ImportPath, modPrefix)
-		if keepSingle {
-			if err := p.prepareSingle(o, subSuffix); err != nil {
-				mu.Lock()
-				runErr = errors.Join(runErr, err)
-				ok = false
-				triggerFailFast()
-				mu.Unlock()
-				return
-			}
-		}
-		if hasImpactPlan && p.planMode != "select" {
-			matches = nil
-		}
-		times := took[p.key(o)]
-		pkgParts, remaining := p.verdictParts(matches, times, keepSingle)
-		if len(pkgParts) == 0 {
-			pkgParts = p.schedule(times, o.part, keepSingle, subSuffix)
-		} else if len(remaining) > 0 {
-			pkgParts = append(pkgParts, p.scheduleNames(remaining, times, o.part, true, subSuffix)...)
-		}
-		if o.failFast && plan != nil {
-			pp := plan.Packages[p.ImportPath]
-			if pp.Mode != "build_only" {
-				prioritizeDirect(pkgParts, pp.Depth)
-			}
-		}
-		if len(pkgParts) > 0 {
-			totalParts.Add(int64(len(pkgParts)))
-			q.Push(pkgParts...)
-		}
-	})
-	built := time.Since(began)
-	q.Close()
-	execWg.Wait()
-
-	if o.eventsPath != "" {
-		manifest.Completed = runCtx.Err() == nil && runErr == nil
-		for _, p := range pkgs {
-			manifest.DiscoveredInventory[p.ImportPath] = p.discovered
-		}
-		if plan != nil {
-			for name := range plan.Packages {
-				if _, built := manifest.DiscoveredInventory[name]; !built {
-					// Package patterns omitted a target. Never attest to an empty inventory.
-					manifest.DiscoveredInventory[name] = nil
-					manifest.Completed = false
-				}
-			}
-		}
-		if err := planfmt.WriteEventsJSONLWithManifest(o.eventsPath, allEvents, manifest); err != nil {
-			ok = false
-			runErr = errors.Join(runErr, fmt.Errorf("writing events: %w", err))
-		}
-	}
-	if ctx.Err() != nil {
-		return false, ctx.Err()
-	}
-	if vr != nil && vr.out != "" {
-		if err := verdict.SavePortable(vr.out, vr.in, passes); err != nil {
-			ok = false
-			runErr = errors.Join(runErr, fmt.Errorf("writing -verdicts-out: %w", err))
-		}
-	}
-	if o.junitPath != "" {
-		if err := planfmt.WriteJUnitXML(o.junitPath, allEvents); err != nil {
-			fmt.Fprintln(os.Stderr, "testfast: writing junit xml:", err)
-		}
-	}
-	for _, p := range pkgs {
-		if len(p.setups) > 0 {
-			p.samples[planfmt.SetupTimingKey] = timingSample{Duration: medianSetup(p.setups)}
-		}
-		if len(p.samples) > 0 {
-			times := map[string]time.Duration{}
-			for name, s := range p.samples {
-				times[name] = s.Duration
-			}
-			results[p.key(o)] = times
-		}
-	}
-	if failurePath != "" {
-		if err := writeFailures(ctx, failurePath, pkgs, o); err != nil {
-			if o.failed {
-				return false, fmt.Errorf("-failed: saving failure store: %w", err)
-			}
-			fmt.Fprintln(os.Stderr, "testfast: failure store not saved:", err)
-		}
-	}
-	if timingPath != "" {
-		if err := writeTimes(ctx, timingPath, took, pkgs, o); err != nil {
-			fmt.Fprintln(os.Stderr, "testfast: timing cache not saved:", err)
-		}
-	}
-
-	failedPkgs := slices.Sorted(maps.Keys(failedSet))
-	flakyTests := make([]flakyRecord, 0, len(flakySet))
-	for fl := range flakySet {
-		flakyTests = append(flakyTests, fl)
-	}
-	slices.SortFunc(flakyTests, func(a, b flakyRecord) int {
-		return cmp.Or(strings.Compare(a.pkg, b.pkg), strings.Compare(a.test, b.test))
-	})
-
-	stats := runStats{
-		ok:             ok,
-		packages:       len(pkgs),
-		parts:          int(totalParts.Load()),
-		elapsed:        time.Since(began),
-		built:          built,
-		failedPkgs:     failedPkgs,
-		flakyTests:     flakyTests,
-		contradictions: contradictions,
-		results:        results,
-		modPrefix:      modPrefix,
-	}
-	if vr != nil {
-		stats.verdictSummary = fmt.Sprintf("Verdict cache: %d cohort hits, %d cached tests, %d recorded passes", hits, cached, recorded)
-		stats.verdictContradictions = verdictContradictions
-		fmt.Println(stats.verdictSummary)
-	}
-	report(o, results)
-	for _, fl := range flakyTests {
-		fmt.Printf("FLAKY\t%s %s (passed on retry)\n", fl.pkg, fl.test)
-	}
-	verdict := "ok"
-	if !ok {
-		verdict = "FAIL"
-	}
-	fmt.Printf("%s\t%d packages in %d parts, %.1fs (%.1fs build wall)\n", verdict, stats.packages, stats.parts, stats.elapsed.Seconds(), stats.built.Seconds())
-	if o.summary != "" {
-		if err := appendSummary(o.summary, o, stats); err != nil {
-			fmt.Fprintln(os.Stderr, "testfast: writing summary:", err)
-		}
-	}
-	return ok, runErr
-}
-
-// planMismatch runs before any package can skip discovery or execution.
-func (o options) planMismatch(ctx context.Context, repoRoot, modPath string, cfg *config.Config, plan *planfmt.Plan) string {
-	if o.race || o.short || o.count != 1 {
-		return "selective execution requires -count=1 without -race or -short"
-	}
-	if _, reason := checkoutIdentity(ctx, repoRoot, plan); reason != "" {
-		return reason
-	}
-	if modPath == "" || plan.ModulePath != modPath {
-		return "missing or mismatched module path"
-	}
-	if plan.ConfigDigest != cfg.PlanDigest(modPath) {
-		return "planning configuration changed"
-	}
-	id := o.identity
-	if id.GOOS == "" {
-		return "cannot determine build identity"
-	}
-	if id.HasUnsafeGoFlags() {
-		return "unsafe GOFLAGS"
-	}
-	if plan.BuildIdentityDigest != id.Digest() {
-		return "build identity mismatch"
-	}
-	if plan.PlanDigest != "" && plan.PlanDigest != planfmt.ComputePlanDigest(plan) {
-		return "plan digest mismatch"
-	}
-	return ""
-}
-
-func checkoutIdentity(ctx context.Context, repoRoot string, plan *planfmt.Plan) (digest, reason string) {
-	if !plan.Selective() && plan.Mode != "shadow" {
-		return digest, ""
-	}
-	if plan.HeadCommit == "" {
-		return digest, "missing head commit"
-	}
-	git := func(args ...string) (string, error) {
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = repoRoot
-		out, err := cmd.Output()
-		return strings.TrimSpace(string(out)), err
-	}
-	head, err := git("rev-parse", "HEAD")
-	if err != nil {
-		return digest, fmt.Sprintf("cannot resolve HEAD: %v", err)
-	}
-	digest = head
-	if head != plan.HeadCommit {
-		return digest, fmt.Sprintf("planned for commit %.12s, HEAD is %.12s", plan.HeadCommit, head)
-	}
-	if plan.WorktreeTree != "" {
-		snap, err := worktree.Take(ctx, repoRoot, plan.WorktreeExclude)
-		if err != nil {
-			return digest, fmt.Sprintf("cannot snapshot the working tree: %v", err)
-		}
-		defer snap.Close()
-		digest = snap.Tree
-		if snap.Tree != plan.WorktreeTree {
-			return digest, "the working tree changed since the plan was made"
-		}
-		return digest, ""
-	}
-	if len(plan.WorktreeExclude) > 0 {
-		return digest, "unexpected worktree exclusions"
-	}
-	if err := worktree.CheckIgnored(ctx, repoRoot); err != nil {
-		return digest, err.Error()
-	}
-	dirty, err := git("status", "--porcelain", "--untracked-files=all")
-	if err != nil {
-		return digest, fmt.Sprintf("cannot check working tree: %v", err)
-	}
-	if dirty != "" {
-		return digest, "dirty working tree, use testimpact plan -worktree to include changes"
-	}
-	return digest, ""
-}
-
-func (o options) build() []string {
-	var args []string
-	if o.race {
-		args = append(args, "-race")
-	}
-	if o.tags != "" {
-		args = append(args, "-tags", o.tags)
-	}
-	return args
-}
-
-func discoverRoots(ctx context.Context) (repoRoot, modRoot string) {
-	if out, err := exec.CommandContext(ctx, "git", "rev-parse", "--show-toplevel").Output(); err == nil {
-		repoRoot = strings.TrimSpace(string(out))
-	}
-	cmd := exec.CommandContext(ctx, "go", "env", "GOMOD")
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	if out, err := cmd.Output(); err == nil {
-		if gomod := strings.TrimSpace(string(out)); gomod != "" && gomod != os.DevNull {
-			modRoot = filepath.Dir(gomod)
-		}
-	}
-	if modRoot == "" {
-		modRoot = repoRoot
-	}
-	if repoRoot == "" {
-		repoRoot = modRoot
-	}
-	if repoRoot == "" {
-		wd, _ := os.Getwd()
-		repoRoot, modRoot = wd, wd
-	}
-	return repoRoot, modRoot
-}
-
-func modulePath(ctx context.Context) string {
-	cmd := exec.CommandContext(ctx, "go", "list", "-m")
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
-type timingRow struct {
-	pkg  string
-	test string
-	took time.Duration
-}
-
-func slowestRows(results map[string]map[string]time.Duration, limit int) []timingRow {
-	if limit <= 0 {
-		return nil
-	}
-	var all []timingRow
-	for k, times := range results {
-		pkgName, _, _ := strings.Cut(k, " ")
-		for test, d := range times {
-			if test == planfmt.SetupTimingKey {
-				continue
-			}
-			all = append(all, timingRow{pkg: pkgName, test: test, took: d})
-		}
-	}
-	slices.SortFunc(all, func(a, b timingRow) int {
-		return cmp.Or(cmp.Compare(b.took, a.took), strings.Compare(a.pkg, b.pkg), strings.Compare(a.test, b.test))
-	})
-	return all[:min(limit, len(all))]
-}
-
-func report(o options, results map[string]map[string]time.Duration) {
-	for _, r := range slowestRows(results, o.slowest) {
-		fmt.Printf("%7.2fs %s %s\n", r.took.Seconds(), r.pkg, r.test)
-	}
-}
-
-func writeSummary(w io.Writer, o options, s runStats) error {
-	heading := cmp.Or(strings.TrimSpace(o.title), "Slowest tests")
-	verdict := "ok"
-	if !s.ok {
-		verdict = "FAIL"
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "### %s\n\n", heading)
-	fmt.Fprintf(&b, "`%s` — %d packages in %d parts, %.1fs (%.1fs building)\n", verdict, s.packages, s.parts, s.elapsed.Seconds(), s.built.Seconds())
-	if s.verdictSummary != "" {
-		fmt.Fprintf(&b, "\n%s\n", s.verdictSummary)
-	}
-	if len(s.verdictContradictions) > 0 {
-		b.WriteString("\n#### VERDICT CONTRADICTION\n\n")
-		for _, ev := range s.verdictContradictions {
-			fmt.Fprintf(&b, "- `%s` `%s` (%s)\n", ev.Package, cmp.Or(ev.Test, "(package)"), ev.Status)
-		}
-	}
-	if len(s.failedPkgs) > 0 {
-		b.WriteString("\nFailed packages:\n")
-		for _, fp := range s.failedPkgs {
-			fmt.Fprintf(&b, "- `%s`\n", trimModPrefix(fp, s.modPrefix))
-		}
-	}
-	if len(s.contradictions) > 0 {
-		b.WriteString("\n#### Soundness Contradictions\n\n| Package | Test | Status |\n| --- | --- | --- |\n")
-		for _, ev := range s.contradictions {
-			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` |\n", ev.Package, ev.Test, ev.Status)
-		}
-	}
-	if len(s.flakyTests) > 0 {
-		b.WriteString("\nFlaky tests (passed on retry):\n")
-		for _, fl := range s.flakyTests {
-			fmt.Fprintf(&b, "- `%s` `%s`\n", trimModPrefix(fl.pkg, s.modPrefix), fl.test)
-		}
-	}
-	rows := slowestRows(s.results, o.slowest)
-	if len(rows) > 0 {
-		b.WriteString("\n| Seconds | Package | Test |\n")
-		b.WriteString("| ---: | --- | --- |\n")
-		for _, r := range rows {
-			fmt.Fprintf(&b, "| %.2f | `%s` | `%s` |\n", r.took.Seconds(), trimModPrefix(r.pkg, s.modPrefix), r.test)
-		}
-	}
-	b.WriteString("\n")
-	_, err := io.WriteString(w, b.String())
-	return err
-}
-
-func trimModPrefix(importPath, modPrefix string) string {
-	if modPrefix == "" {
-		return importPath
-	}
-	if importPath == modPrefix {
-		return "."
-	}
-	return strings.TrimPrefix(importPath, modPrefix+"/")
-}
-
-func appendSummary(path string, o options, s runStats) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return writeSummary(f, o, s)
 }

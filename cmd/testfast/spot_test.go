@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ggstaxx/tools/internal/planfmt"
 )
@@ -67,7 +66,8 @@ func TestOther(t *testing.T) { F() }
 	})
 	t.Setenv("PROBE", "")
 	t.Setenv("MARKER", filepath.Join(tmp, "marker"))
-	plan := committedPlan(t, dir)
+	commitFixture(t, dir)
+	var plan planfmt.Plan
 	index, path, log := filepath.Join(tmp, "index.gz"), filepath.Join(tmp, "plan.json"), filepath.Join(tmp, "events.jsonl")
 	junit, summary := filepath.Join(tmp, "report.xml"), filepath.Join(tmp, "summary.md")
 	cli(true, impact, "index", "-out", index)
@@ -93,6 +93,7 @@ func TestOther(t *testing.T) { F() }
 		if err != nil || generated.Mode != mode || generated.Packages[pkg].Mode != "build_only" {
 			t.Fatalf("generated plan: %+v %v", generated, err)
 		}
+		plan = *generated
 		t.Setenv("PROBE", "miss")
 		if mode == "spot" {
 			// The build-only shortcut must also be disabled without -events.
@@ -150,7 +151,7 @@ func TestOther(t *testing.T) { F() }
 		{"skip", true, nil, "unverified", "skip"},
 		{"early", false, nil, "SOUNDNESS CONTRADICTION", "no_event"},
 		{"miss", false, []string{"-no-split", "."}, "SOUNDNESS CONTRADICTION", "fail"},
-		{"filtered", true, []string{"-run", "^TestSpot$/child"}, "", "pass"},
+		{"filtered", true, []string{"-run", "^TestSpot$/child"}, "unverified", "skip"},
 	} {
 		t.Run(tc.scenario, func(t *testing.T) {
 			t.Setenv("PROBE", tc.scenario)
@@ -189,7 +190,11 @@ func TestOther(t *testing.T) { F() }
 	}
 
 	t.Setenv("PROBE", "")
-	if out := runFast(false, "-run", "TestImpacted/x|TestSpot/y"); !strings.Contains(out, "both top-level | and /") {
+	runFast(true, "-run", "TestImpacted/x|TestSpot/y")
+	if ev := read(); len(ev) != 2 || !slices.ContainsFunc(ev, func(e planfmt.TestEvent) bool { return e.Test == "TestSpot" && e.SpotCheck && e.Status == "skip" }) {
+		t.Fatal(ev)
+	}
+	if out := cli(false, impact, "shadow", "-plan", path, "-events", log); !strings.Contains(out, `"spot_verified": 0`) {
 		t.Fatal(out)
 	}
 	runFast(true, ".")
@@ -211,20 +216,4 @@ func TestOther(t *testing.T) { F() }
 		t.Fatal("missing all-package result")
 	}
 	cli(true, impact, "shadow", "-plan", path, "-events", log)
-}
-
-func TestSpotPriority(t *testing.T) {
-	p := &pkg{tests: []string{"TestFailed", "TestSpot"}, previous: map[string]FailureEntry{"TestFailed": {}}, spotSet: map[string]bool{"TestSpot": true}, filtered: true}
-	parts := p.schedule(nil, time.Hour, false, "")
-	if len(parts) != 2 || parts[0].priority != 2 || parts[0].spot || parts[1].priority != 0 || !parts[1].spot || parts[0].allTests || parts[1].allTests {
-		t.Fatal(parts)
-	}
-}
-
-func TestExpectedResultsForExamples(t *testing.T) {
-	p := part{pkg: &pkg{ImportPath: "p"}, tests: []string{"Example"}}
-	events, err := p.checkAttempt([]planfmt.TestEvent{{Package: "p", Test: "Example", Parent: "Example", Status: "pass"}}, 2, nil)
-	if err != nil || len(unsettledTests(p.tests, events, 2)) != 0 {
-		t.Fatalf("expected one example result: %v %v", events, err)
-	}
 }

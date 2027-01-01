@@ -1,6 +1,8 @@
-package main
+package runner
 
 import (
+	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -17,7 +19,7 @@ func TestFailureGeneration(t *testing.T) {
 	for _, name := range []string{"TestA", "*"} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "store")
-			o := options{count: 2}
+			o := Options{Count: 2}
 			p := &pkg{ImportPath: "p", planMode: "all", tests: []string{"TestA"}}
 			read := func() map[string]FailureEntry {
 				store, err := readFailures(t.Context(), path, true)
@@ -50,12 +52,12 @@ func TestFailureGeneration(t *testing.T) {
 				}
 			}
 			p.outcomes["TestA"] = outcome{passes: 2}
-			o.run = "TestA/sub"
+			p.outcomes["TestA"] = outcome{passes: 2, partial: true}
 			save()
 			if read()[name].Gen != 2 {
 				t.Fatal("subtest cleared failure")
 			}
-			o.run = ""
+			p.outcomes["TestA"] = outcome{passes: 2}
 			save()
 			if len(read()) != 0 {
 				t.Fatal("clean pass retained failure")
@@ -77,8 +79,8 @@ func TestFailureScope(t *testing.T) {
 		}
 	}
 	p := &pkg{ImportPath: "p"}
-	for _, o := range []options{{race: true}, {short: true}, {tags: "tag"}} {
-		if p.variantKey(o) == p.variantKey(options{}) {
+	for _, o := range []Options{{Race: true}, {Short: true}, {Tags: "tag"}} {
+		if p.variantKey(o) == p.variantKey(Options{}) {
 			t.Fatal("shared variant")
 		}
 	}
@@ -88,10 +90,10 @@ func TestFailurePriority(t *testing.T) {
 	p := &pkg{ImportPath: "z", tests: []string{"TestSlow", "TestBad"}, previous: map[string]FailureEntry{"TestBad": {Gen: 1}}}
 	other := &pkg{ImportPath: "a"}
 	took := timingCache{"a": {"TestA": time.Hour}, "z": {"TestSlow": time.Second}}
-	if orderedPackages([]*pkg{other, p}, took, options{})[0] != p {
+	if orderedPackages([]*pkg{other, p}, took, Options{})[0] != p {
 		t.Fatal("wrong build order")
 	}
-	parts := p.schedule(took["z"], time.Hour, false, "")
+	parts := p.schedule(took["z"], time.Hour, false)
 	if len(parts) != 2 || parts[0].allTests || parts[1].allTests || !slices.Equal(parts[0].tests, []string{"TestBad"}) || !slices.Equal(parts[1].tests, []string{"TestSlow"}) {
 		t.Fatalf("%+v", parts)
 	}
@@ -101,12 +103,12 @@ func TestFailurePriority(t *testing.T) {
 	if first.priority != 2 || first.tests[0] != "TestBad" {
 		t.Fatal(first)
 	}
-	parts = p.schedule(took["z"], time.Hour, true, "")
+	parts = p.schedule(took["z"], time.Hour, true)
 	if len(parts) != 1 || !parts[0].allTests || parts[0].priority != 2 {
 		t.Fatal(parts)
 	}
 	p.discovered = []string{"TestNew"}
-	if names, filtered := p.selectFailed(); filtered || !slices.Equal(names, p.discovered) {
+	if names, filtered := p.selectFailed(io.Discard); filtered || !slices.Equal(names, p.discovered) {
 		t.Fatal(names)
 	}
 }
@@ -121,7 +123,7 @@ func TestFailedWorkflow(t *testing.T) {
  func TestA(t *testing.T){t.Run("bad",func(t *testing.T){t.Fail()})}
  func TestB(t *testing.T){t.Fail()}`,
 	})
-	o := options{failed: true, cachePath: filepath.Join(dir, "times"), count: 2, timeout: time.Minute}
+	o := Options{Failed: true, CachePath: filepath.Join(dir, "times"), Count: 2, Timeout: time.Minute}
 	check := func(want, invalid bool) {
 		t.Helper()
 		ok, err := run(t.Context(), o, nil)
@@ -130,17 +132,17 @@ func TestFailedWorkflow(t *testing.T) {
 		}
 	}
 	check(false, true)
-	o.failed = false
-	o.run = "TestA"
+	o.Failed = false
+	o.Run = "TestA"
 	check(false, false)
 	writeFiles(t, dir, map[string]string{"f_test.go": `package f
  import "testing"
  func TestA(t *testing.T){t.Run("ok",func(t *testing.T){})}
  func TestB(t *testing.T){t.Fail()}`})
-	o.failed = true
-	o.run = "TestA/ok"
+	o.Failed = true
+	o.Run = "TestA/ok"
 	check(true, false)
-	path, err := failuresPath(o.cachePath, "", dir)
+	path, err := failuresPath(o.CachePath, "", dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,29 +150,47 @@ func TestFailedWorkflow(t *testing.T) {
 	if err != nil || len(store.Packages) != 1 {
 		t.Fatal(store, err)
 	}
-	o.run = ""
+	o.Run = ""
 	check(true, false)
 	store, err = readFailures(t.Context(), path, true)
 	if err != nil || len(store.Packages) != 0 {
 		t.Fatal(store, err)
 	}
-	o.eventsPath = filepath.Join(dir, "events")
-	if err := os.WriteFile(o.eventsPath, []byte("stale"), 0600); err != nil {
+	o.EventsPath = filepath.Join(dir, "events")
+	if err := os.WriteFile(o.EventsPath, []byte("stale"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	check(true, false)
-	events, m, err := planfmt.ReadEventsAndManifest(o.eventsPath)
+	events, m, err := planfmt.ReadEventsAndManifest(o.EventsPath)
 	if err != nil || len(events) != 0 || m == nil || !m.Completed || !m.Filtered || len(m.DiscoveredInventory) != 0 {
 		t.Fatal(events, m, err)
 	}
-	o.eventsPath = dir
+	// Seed two parent failures and check the exact -failed intersection.
+	o.Failed = false
+	writeFiles(t, dir, map[string]string{"f_test.go": `package f
+ import "testing"
+ func TestA(t *testing.T){t.Run("x",func(t *testing.T){});t.Run("y",func(t *testing.T){t.Fail()})}
+ func TestB(t *testing.T){t.Run("y",func(t *testing.T){});t.Run("x",func(t *testing.T){t.Fail()})}
+ func TestC(t *testing.T){}
+ `})
+	o.Count = 1
+	check(false, false)
+	o.Failed = true
+	o.Run = "TestA/x|TestB/y|TestC"
+	check(true, false)
+	got, _, err := planfmt.ReadEventsAndManifest(o.EventsPath)
+	if err != nil || !slices.Equal(eventNames(got), []string{"TestA", "TestA/x", "TestB", "TestB/y"}) {
+		t.Fatal(got, err)
+	}
+	o.Run = ""
+	o.EventsPath = dir
 	check(false, true)
-	o.eventsPath = ""
+	o.EventsPath = ""
 	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	check(false, true)
-	for _, bad := range []options{{failed: true, planPath: "x"}, {failed: true, noCache: true}, {failed: true, run: "TestA/x|TestB/y"}} {
+	for _, bad := range []Options{{Failed: true, PlanPath: "x"}, {Failed: true, NoCache: true}} {
 		o = bad
 		check(false, true)
 	}
@@ -194,7 +214,7 @@ func TestTimingReplay(t *testing.T) {
 	}
 	p := &pkg{ImportPath: "p", planMode: "all", discovered: []string{"old"}}
 	p.samples = map[string]timingSample{"old": {}}
-	if err := writeTimes(t.Context(), path, timingCache{"p": {"old": 10, "gone": 10}}, []*pkg{p}, options{}); err != nil {
+	if err := writeTimes(t.Context(), path, timingCache{"p": {"old": 10, "gone": 10}}, []*pkg{p}, Options{}); err != nil {
 		t.Fatal(err)
 	}
 	m, err := readTimes(t.Context(), path)
@@ -229,7 +249,7 @@ func TestFailurePriorityByteLimit(t *testing.T) {
 		p.tests = append(p.tests, name)
 		p.previous[name] = FailureEntry{Gen: 1}
 	}
-	parts := p.schedule(nil, time.Hour, false, "")
+	parts := p.schedule(nil, time.Hour, false)
 	if len(parts) != 3 {
 		t.Fatal(len(parts))
 	}
@@ -251,9 +271,9 @@ func TestSuppressedDiscovery(t *testing.T) {
  import("testing";"os")
  func TestMain(m *testing.M){if os.Getenv("SUPPRESS_LIST")=="yes"{os.Exit(0)};os.Exit(m.Run())}
  func TestLive(t *testing.T){t.Fail()}`})
-	o := options{cachePath: filepath.Join(dir, "times"), eventsPath: filepath.Join(dir, "events"), timeout: time.Minute}
+	o := Options{CachePath: filepath.Join(dir, "times"), EventsPath: filepath.Join(dir, "events"), Timeout: time.Minute}
 	for _, failed := range []bool{false, true, true} {
-		o.failed = failed
+		o.Failed = failed
 		if failed {
 			t.Setenv("SUPPRESS_LIST", "yes")
 		}
@@ -261,7 +281,7 @@ func TestSuppressedDiscovery(t *testing.T) {
 		if ok || err != nil {
 			t.Fatalf("ok=%v err=%v", ok, err)
 		}
-		events, err := planfmt.ReadEventsJSONL(o.eventsPath)
+		events, err := planfmt.ReadEventsJSONL(o.EventsPath)
 		if err != nil || len(events) != 1 || (failed && !strings.Contains(events[0].Detail, "empty -test.list")) {
 			t.Fatal(events, err)
 		}
@@ -269,7 +289,7 @@ func TestSuppressedDiscovery(t *testing.T) {
 }
 
 func TestFailureExamplesAndEmptySetup(t *testing.T) {
-	o := options{count: 2}
+	o := Options{Count: 2}
 	p := &pkg{ImportPath: "p", planMode: "all", setups: []time.Duration{time.Second}, previous: map[string]FailureEntry{"*": {Gen: 1}}}
 	s := FailureStore{Packages: map[string]map[string]FailureEntry{p.variantKey(o): p.previous}}
 	if err := s.apply(p, o); err != nil || len(s.Packages) == 0 {
@@ -293,7 +313,7 @@ func TestFailureEffectiveVariant(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		key := p.variantKey(options{identity: id})
+		key := p.variantKey(Options{identity: id})
 		if seen[key] {
 			t.Fatalf("shared key for %v", env)
 		}
@@ -333,4 +353,24 @@ func FuzzFailureStoreDecode(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestPartialKeepsAllFailureGenerations(t *testing.T) {
+	o := Options{Count: 1, Run: "TestA/x|TestB", Failed: true}
+	for _, crash := range []bool{false, true} {
+		p := &pkg{ImportPath: "p", filtered: true, tests: []string{"TestA", "TestB"}, removed: []string{"TestGone"}}
+		p.previous = map[string]FailureEntry{"TestA": {Gen: 1}, "TestB": {Gen: 2}, "TestGone": {Gen: 3}, "*": {Gen: 4}}
+		p.wildcard = crash
+		p.outcomes = map[string]outcome{"TestA": {passes: 1, partial: true}, "TestB": {passes: 1}}
+		entries := maps.Clone(p.previous)
+		store := FailureStore{SchemaVersion: 1, NextGen: 4, Packages: map[string]map[string]FailureEntry{p.variantKey(o): entries}}
+		if err := store.apply(p, o); err != nil {
+			t.Fatal(err)
+		}
+		for n, old := range p.previous {
+			if got := store.Packages[p.variantKey(o)][n]; got.Gen < old.Gen {
+				t.Fatal(n, old, got)
+			}
+		}
+	}
 }

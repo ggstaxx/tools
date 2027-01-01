@@ -141,24 +141,35 @@ func ReadPlan(path string) (*Plan, error) {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, fmt.Errorf("decode plan: %w", err)
 	}
+	if err := ValidatePlan(&p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// ValidatePlan checks the same invariants for decoded and in-memory plans.
+func ValidatePlan(p *Plan) error {
+	if p == nil {
+		return fmt.Errorf("missing plan")
+	}
 	if p.SchemaVersion != SchemaVersion {
-		return nil, fmt.Errorf("unsupported plan schema_version %d (want %d)", p.SchemaVersion, SchemaVersion)
+		return fmt.Errorf("unsupported plan schema_version %d (want %d)", p.SchemaVersion, SchemaVersion)
 	}
 	if !p.Selective() && p.Mode != "full" && p.Mode != "shadow" {
-		return nil, fmt.Errorf("unknown plan mode %q", p.Mode)
+		return fmt.Errorf("unknown plan mode %q", p.Mode)
 	}
 	if p.Selective() && len(p.Packages) == 0 {
-		return nil, fmt.Errorf("%s plan has empty packages map", p.Mode)
+		return fmt.Errorf("%s plan has empty packages map", p.Mode)
 	}
 	for pkg, pp := range p.Packages {
 		if pkg == "" {
-			return nil, fmt.Errorf("empty package name")
+			return fmt.Errorf("empty package name")
 		}
 		if err := pp.validate(p.Mode); err != nil {
-			return nil, fmt.Errorf("package %s: %w", pkg, err)
+			return fmt.Errorf("package %s: %w", pkg, err)
 		}
 	}
-	return &p, nil
+	return nil
 }
 
 func (pp PackagePlan) validate(mode string) error {
