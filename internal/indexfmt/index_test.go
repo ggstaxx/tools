@@ -18,7 +18,7 @@ import (
 )
 
 func validIndex() *Index {
-	return &Index{
+	return &Index{Scope: "single",
 		AnalysisVersion: CurrentAnalysisVersion, CapabilityRulesVersion: CurrentCapabilityRulesVersion,
 		SchemaVersion: SchemaVersion, SymbolKeyVersion: CurrentSymbolKeyVersion, BaseCommit: "abc", ModulePath: "m",
 		CoverPkg: "./...", CoverMode: "count", MaxCohortTests: 10, Shards: []string{"a"}, Packages: []string{"m/pkg"},
@@ -274,4 +274,25 @@ func FuzzDecodeIndex(f *testing.F) {
 			assertDecodedIndex(t, idx)
 		}
 	})
+}
+
+func TestConcurrentWriteIndex(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "index.gz")
+	idx := validIndex()
+	errs := make(chan error, 8)
+	for range cap(errs) {
+		go func() { errs <- WriteIndex(path, idx) }()
+	}
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := ReadIndex(path); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal(entries, err)
+	}
 }

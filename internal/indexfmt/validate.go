@@ -19,6 +19,12 @@ func ValidateIndex(idx *Index, opts ValidateOptions) error {
 	if idx.SchemaVersion != SchemaVersion || idx.SymbolKeyVersion != CurrentSymbolKeyVersion || idx.AnalysisVersion != CurrentAnalysisVersion || idx.CapabilityRulesVersion != CurrentCapabilityRulesVersion {
 		return fmt.Errorf("unsupported index versions (schema=%d symbol=%d analysis=%d capability=%d)", idx.SchemaVersion, idx.SymbolKeyVersion, idx.AnalysisVersion, idx.CapabilityRulesVersion)
 	}
+	if idx.Scope != "" && idx.Scope != "single" {
+		return fmt.Errorf("unsupported index scope %q", idx.Scope)
+	}
+	if err := validateGraph(idx); err != nil {
+		return fmt.Errorf("invalid base graph: %w", err)
+	}
 	if strings.TrimSpace(idx.BaseCommit) == "" || strings.TrimSpace(idx.ModulePath) == "" || idx.Symbols == nil {
 		return fmt.Errorf("index requires base_commit, module_path and symbols")
 	}

@@ -112,8 +112,8 @@ func TestReadWritePlan(t *testing.T) {
 	for name, body := range map[string]string{
 		"bad_json":    `{`,
 		"bad_version": `{"schema_version":2,"mode":"full"}`,
-		"bad_mode":    `{"schema_version":4,"mode":"bogus"}`,
-		"empty_pkgs":  `{"schema_version":4,"mode":"impact","packages":{}}`,
+		"bad_mode":    `{"schema_version":5,"mode":"bogus"}`,
+		"empty_pkgs":  `{"schema_version":5,"mode":"impact","packages":{}}`,
 	} {
 		if _, err := ReadPlan(write(name+".json", body)); err == nil {
 			t.Fatalf("ReadPlan(%s) unexpectedly succeeded", name)
@@ -193,7 +193,7 @@ func TestV4PlanStructure(t *testing.T) {
 		`{"mode":"build_only","tests":["A"]}`, `{"mode":"select"}`, `{"mode":"run"}`,
 		`{"mode":"select","tests":["A"],"spot_tests":["A"]}`,
 	} {
-		if err := os.WriteFile(path, []byte(`{"schema_version":4,"mode":"spot","packages":{"p":`+body+`}}`), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(`{"schema_version":5,"mode":"spot","packages":{"p":`+body+`}}`), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := ReadPlan(path); err == nil {
@@ -217,7 +217,7 @@ func TestV4PlanStructure(t *testing.T) {
 	if _, err := ReadPlan(path); err == nil {
 		t.Fatal("accepted impact with spot tests")
 	}
-	if err := os.WriteFile(path, []byte(`{"schema_version":4,"mode":"full"} {}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"schema_version":5,"mode":"full"} {}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ReadPlan(path); err == nil {
@@ -263,9 +263,9 @@ func TestJUnitContradictionOverridesStatus(t *testing.T) {
 }
 
 func FuzzReadPlan(f *testing.F) {
-	f.Add([]byte(`{"schema_version":4,"mode":"full"}`))
-	f.Add([]byte(`{"schema_version":4,"mode":"spot","packages":{"p":{"mode":"select","tests":["TestA"],"spot_tests":["TestB"]}}}`))
-	f.Add([]byte(`{"schema_version":4,"mode":"impact","packages":{}}`))
+	f.Add([]byte(`{"schema_version":5,"mode":"full"}`))
+	f.Add([]byte(`{"schema_version":5,"mode":"spot","packages":{"p":{"mode":"select","tests":["TestA"],"spot_tests":["TestB"]}}}`))
+	f.Add([]byte(`{"schema_version":5,"mode":"impact","packages":{}}`))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > 64<<10 {
 			return
@@ -289,4 +289,43 @@ func FuzzReadPlan(f *testing.F) {
 			t.Fatal("plan changed on round trip")
 		}
 	})
+}
+
+func TestSingleScope(t *testing.T) {
+	p := &Plan{SchemaVersion: SchemaVersion, Mode: "full"}
+	path := filepath.Join(t.TempDir(), "plan")
+	if err := WritePlan(path, p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadPlan(path)
+	if err != nil || got.Scope != "single" || ComputePlanDigest(got) != ComputePlanDigest(p) {
+		t.Fatal(got, err)
+	}
+	p.Scope = "workspace"
+	if ValidatePlan(p) == nil || ComputePlanDigest(got) == ComputePlanDigest(p) {
+		t.Fatal("workspace accepted or not bound to digest")
+	}
+	if err := WriteEventsJSONLWithManifest(path, nil, RunManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	_, m, err := ReadEventsAndManifest(path)
+	if err != nil || m.Scope != "single" {
+		t.Fatal(m, err)
+	}
+	if err := WriteEventsJSONLWithManifest(path, nil, RunManifest{Scope: "workspace"}); err == nil {
+		t.Fatal("workspace accepted")
+	}
+}
+
+func TestLegacyFullArtifact(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(path, []byte(`{"schema_version":4,"mode":"full"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !IsPlanArtifact(path) {
+		t.Fatal("legacy output was not recognized")
+	}
+	if _, err := ReadPlan(path); err == nil {
+		t.Fatal("legacy plan accepted for execution")
+	}
 }

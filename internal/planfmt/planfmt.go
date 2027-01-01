@@ -18,7 +18,7 @@ import (
 
 const (
 	// SchemaVersion is the on-disk schema version for plans and run manifests.
-	SchemaVersion = 4
+	SchemaVersion = 5
 
 	// MaxRunArgBytes keeps each process's -test.run regular expression well
 	// below Linux's 128 KiB MAX_ARG_STRLEN and Windows' 32 KiB CreateProcess limit.
@@ -30,6 +30,7 @@ const (
 
 // Plan describes how testfast should compile or execute each package.
 type Plan struct {
+	Scope                   string                 `json:"scope,omitempty"`
 	SchemaVersion           int                    `json:"schema_version"`
 	Mode                    string                 `json:"mode"` // "spot" | "impact" | "full" | "shadow"
 	BaseCommit              string                 `json:"base_commit,omitempty"`
@@ -98,6 +99,7 @@ type TestEvent struct {
 
 // RunManifest is the final events.jsonl record (status "run_manifest").
 type RunManifest struct {
+	Scope               string              `json:"scope,omitempty"`
 	Status              string              `json:"status"`
 	SchemaVersion       int                 `json:"schema_version"`
 	PlanDigest          string              `json:"plan_digest"`
@@ -119,12 +121,40 @@ func (p *Plan) Selective() bool { return p != nil && (p.Mode == "impact" || p.Mo
 func ComputePlanDigest(p *Plan) string {
 	copyPlan := *p
 	copyPlan.PlanDigest = ""
+	if copyPlan.Scope == "" {
+		copyPlan.Scope = "single"
+	}
 	data, _ := json.Marshal(copyPlan)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
 // ReadPlan loads and validates a Plan JSON file.
 func ReadPlan(path string) (*Plan, error) {
+	p, err := readPlanFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidatePlan(p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// IsPlanArtifact lets worktree snapshots exclude a previous full-run
+// report left in the output path after an upgrade. No legacy plan can be
+// loaded for execution through ReadPlan.
+func IsPlanArtifact(path string) bool {
+	p, err := readPlanFile(path)
+	if err != nil {
+		return false
+	}
+	if p.SchemaVersion == 4 && p.Scope == "single" && p.Mode == "full" {
+		return p.validatePackages() == nil
+	}
+	return ValidatePlan(p) == nil
+}
+
+func readPlanFile(path string) (*Plan, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open plan: %w", err)
@@ -142,8 +172,8 @@ func ReadPlan(path string) (*Plan, error) {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, fmt.Errorf("decode plan: %w", err)
 	}
-	if err := ValidatePlan(&p); err != nil {
-		return nil, err
+	if p.Scope == "" {
+		p.Scope = "single"
 	}
 	return &p, nil
 }
@@ -152,6 +182,9 @@ func ReadPlan(path string) (*Plan, error) {
 func ValidatePlan(p *Plan) error {
 	if p == nil {
 		return fmt.Errorf("missing plan")
+	}
+	if p.Scope != "" && p.Scope != "single" {
+		return fmt.Errorf("unsupported plan scope %q", p.Scope)
 	}
 	if p.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("unsupported plan schema_version %d (want %d)", p.SchemaVersion, SchemaVersion)
@@ -162,6 +195,10 @@ func ValidatePlan(p *Plan) error {
 	if p.Selective() && len(p.Packages) == 0 {
 		return fmt.Errorf("%s plan has empty packages map", p.Mode)
 	}
+	return p.validatePackages()
+}
+
+func (p *Plan) validatePackages() error {
 	for pkg, pp := range p.Packages {
 		if pkg == "" {
 			return fmt.Errorf("empty package name")
@@ -210,7 +247,11 @@ func WritePlan(path string, p *Plan) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(p, "", "  ")
+	copyPlan := *p
+	if copyPlan.Scope == "" {
+		copyPlan.Scope = "single"
+	}
+	data, err := json.MarshalIndent(copyPlan, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -293,6 +334,12 @@ func WriteEventsJSONL(path string, events []TestEvent) error {
 // WriteEventsJSONLWithManifest appends a single terminal inventory record.
 func WriteEventsJSONLWithManifest(path string, events []TestEvent, m RunManifest) error {
 	m.Status = "run_manifest"
+	if m.Scope == "" {
+		m.Scope = "single"
+	}
+	if m.Scope != "single" {
+		return fmt.Errorf("unsupported manifest scope %q", m.Scope)
+	}
 	m.SchemaVersion = SchemaVersion
 	m.EventCount = len(events)
 	m.CachedCount = 0
@@ -373,6 +420,12 @@ func ReadEventsAndManifest(path string) ([]TestEvent, *RunManifest, error) {
 		if ev.Status == "run_manifest" {
 			if err := json.Unmarshal(raw, &manifest); err != nil {
 				return nil, nil, err
+			}
+			if manifest.Scope == "" {
+				manifest.Scope = "single"
+			}
+			if manifest.Scope != "single" {
+				return nil, nil, fmt.Errorf("unsupported manifest scope %q", manifest.Scope)
 			}
 			continue
 		}

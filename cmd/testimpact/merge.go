@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -85,9 +86,23 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 	pkgAllTests := make(map[string][]string)
 	symSets := make(map[string]map[int]struct{})
 
+	var graph *indexfmt.GraphSnapshot
+	missingGraph := false
 	for si, in := range inputs {
 		if err := indexfmt.ValidateIndex(in, policy); err != nil {
 			return nil, fmt.Errorf("shard %d: %w", si, err)
+		}
+		switch {
+		case in.BaseGraph == nil:
+			missingGraph = true
+		case graph == nil:
+			graph = in.BaseGraph
+		default:
+			a, ad := hydrateGraph(graph, ref.ModulePath, ref.ModuleRel)
+			b, bd := hydrateGraph(in.BaseGraph, ref.ModulePath, ref.ModuleRel)
+			if !slices.Equal(graph.Binaries, in.BaseGraph.Binaries) || !reflect.DeepEqual(a.nodes, b.nodes) || !reflect.DeepEqual(ad.raw, bd.raw) {
+				return nil, fmt.Errorf("shard %d base graph mismatch", si)
+			}
 		}
 		if in.ModulePath != ref.ModulePath || in.ModuleRel != ref.ModuleRel {
 			return nil, fmt.Errorf("shard %d module mismatch", si)
@@ -188,5 +203,12 @@ func mergeIndexes(inputs []*Index) (*Index, error) {
 	merged.Shards, merged.Packages, merged.Cohorts = shardNames, mergedPkgs, mergedCohorts
 	merged.Symbols, merged.PkgAllTests, merged.UnindexedPackages = symbols, pkgAllTests, unindexed
 	merged.ReuseGen = reuseGen
+	if missingGraph {
+		merged.BaseGraph = nil
+		merged.GraphSnapshotVersion = 0
+	}
+	if err := indexfmt.ValidateIndex(&merged, policy); err != nil {
+		return nil, err
+	}
 	return &merged, nil
 }

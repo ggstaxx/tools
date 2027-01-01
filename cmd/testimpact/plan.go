@@ -26,6 +26,8 @@ import (
 const defaultMaxStaleCommits = 20
 
 type planOptions struct {
+	counts                  *comparisonCounts
+	noBaseGraph             bool
 	indexPath               string
 	configPath              string
 	noConfig                bool
@@ -47,6 +49,7 @@ type planOptions struct {
 func runPlanCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	var o planOptions
+	fs.BoolVar(&o.noBaseGraph, "no-base-graph", false, "use a BASE checkout instead of the index graph")
 	fs.StringVar(&o.indexPath, "index", "", "path to gzipped tia-index.json.gz")
 	fs.StringVar(&o.configPath, "config", "", "repository config path (auto-discovers .github/testtools.yaml if omitted)")
 	fs.BoolVar(&o.noConfig, "no-config", false, "disable config auto-discovery and use built-in defaults")
@@ -109,7 +112,7 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		}
 	}
 	// Whatever goes wrong from here on, the answer is a plan that runs all.
-	plan := &planfmt.Plan{SchemaVersion: planfmt.SchemaVersion, Mode: o.mode}
+	plan := &planfmt.Plan{Scope: "single", SchemaVersion: planfmt.SchemaVersion, Mode: o.mode}
 	fallback := func(reason string) error {
 		plan.Mode = "full"
 		plan.FallbackReason = reason
@@ -178,17 +181,6 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 		return fallback(fmt.Sprintf("cannot resolve base ref %q: %v", o.baseRef, err))
 	}
 	plan.BaseCommit = baseSHA
-	if o.baseDir != "" {
-		if sha, err := gitOutput(ctx, o.baseDir, "rev-parse", "HEAD"); err != nil || sha != baseSHA {
-			return fallback("-base-dir does not match base commit")
-		}
-		if prefix, err := gitOutput(ctx, o.baseDir, "rev-parse", "--show-prefix"); err != nil || prefix != "" {
-			return fallback("-base-dir must be a checkout root")
-		}
-		if err := requireCleanCheckout(ctx, o.baseDir); err != nil {
-			return fallback("-base-dir: " + err.Error())
-		}
-	}
 	headSHA, err := gitOutput(ctx, repoRoot, "rev-parse", "--verify", o.headRef+"^{commit}")
 	if err != nil {
 		return fallback(fmt.Sprintf("cannot resolve head ref %q: %v", o.headRef, err))
@@ -223,10 +215,21 @@ func generatePlan(ctx context.Context, o planOptions, patterns []string) error {
 	plan.IndexCommit = idx.BaseCommit
 	plan.StaleCommits = staleCommits
 
+	if staleCommits == 0 && o.baseDir != "" {
+		if sha, err := gitOutput(ctx, o.baseDir, "rev-parse", "HEAD"); err != nil || sha != baseSHA {
+			return fallback("-base-dir does not match base commit")
+		}
+		if prefix, err := gitOutput(ctx, o.baseDir, "rev-parse", "--show-prefix"); err != nil || prefix != "" {
+			return fallback("-base-dir must be a checkout root")
+		}
+		if err := requireCleanCheckout(ctx, o.baseDir); err != nil {
+			return fallback("-base-dir: " + err.Error())
+		}
+	}
 	// Changes are judged from the commit the index describes.
 	copts := comparisonOptions{
 		cfg: cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
-		baseRev: idx.BaseCommit, headRev: headSHA,
+		counts: o.counts, noBaseGraph: o.noBaseGraph, baseGraph: idx.BaseGraph, baseRev: idx.BaseCommit, headRev: headSHA,
 		headInPlace: headSHA == currentSHA && (o.worktree || requireCleanCheckout(ctx, repoRoot) == nil),
 	}
 	if staleCommits == 0 {
@@ -346,7 +349,8 @@ func repoRelFiles(repoRoot string, files ...string) []string {
 			out = append(out, filepath.ToSlash(rel))
 		}
 	}
-	return out
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // indexLookup answers per-package questions about an index.

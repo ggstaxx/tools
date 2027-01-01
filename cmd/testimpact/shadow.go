@@ -74,6 +74,8 @@ func validateShadowRun(plan *planfmt.Plan, events []planfmt.TestEvent, m *planfm
 	switch {
 	case m == nil:
 		return fmt.Errorf("missing final run_manifest")
+	case cmp.Or(plan.Scope, "single") != "single" || cmp.Or(m.Scope, "single") != "single":
+		return fmt.Errorf("unsupported plan or manifest scope")
 	case m.SchemaVersion != planfmt.SchemaVersion:
 		return fmt.Errorf("unsupported manifest schema %d", m.SchemaVersion)
 	case plan.PlanDigest != planfmt.ComputePlanDigest(plan) || m.PlanDigest != plan.PlanDigest:

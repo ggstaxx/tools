@@ -153,6 +153,19 @@ func TestKind(t *testing.T){if fmt.Sprint(F(1.9))!="1"{t.Fail()}}
 			path := filepath.Join(t.TempDir(), "plan.json")
 			p := r.plan(func(o *planOptions) { o.outPath = path })
 			m.checkPlan(t, p, files["native/native.go"] != "")
+			switch m.name {
+			case "move", "shadow", "astra", "opus":
+				t.Run("relocated", func(t *testing.T) {
+					clone := t.TempDir()
+					r.git("clone", "-q", r.dir, clone)
+					t.Chdir(clone)
+					other := filepath.Join(t.TempDir(), "relocated.json")
+					assertPlanParity(t, planOptions{indexPath: r.index, baseRef: r.base, headRef: "HEAD", mode: "impact", outPath: other}, 0)
+					if string(readPlanBytes(t, path)) != string(readPlanBytes(t, other)) {
+						t.Fatal("plan changed on relocation")
+					}
+				})
+			}
 			m.checkFast(t, bin, path, p, false)
 			if m.name == "body" {
 				pkg := "ex.test/m/" + m.pkg

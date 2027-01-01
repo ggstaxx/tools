@@ -15,11 +15,19 @@ import (
 	"github.com/ggstaxx/tools/internal/indexfmt"
 )
 
+type rawDependency struct {
+	name, module, dir, owner string
+	standard                 bool
+	imports                  []string
+}
+
 // depGraph is the full build graph of one checkout: module packages plus every
 // standard library and external package their builds and tests link. It is
 // slower to load than pkgGraph and answers questions pkgGraph cannot: which
 // module version provides a package, and what a package already links.
 type depGraph struct {
+	raw     map[string]rawDependency
+	outside string
 	modules map[string]string   // module identities by exact go list ID
 	forward map[string][]string // exact go list IDs, including test variants
 	pkgs    map[string]*depNode
@@ -34,7 +42,7 @@ type depNode struct {
 	imports  []string // non-test imports
 }
 
-const mainModule = "main"
+const mainModule = "main:"
 
 type listedModule struct {
 	Path    string
@@ -44,6 +52,7 @@ type listedModule struct {
 	Replace *struct {
 		Path    string
 		Version string
+		Sum     string
 	}
 }
 
@@ -52,13 +61,16 @@ func (m *listedModule) identity() string {
 		return ""
 	}
 	if m.Main {
-		return mainModule
+		return mainModule + m.Path
 	}
 	id := m.Path + "@" + m.Version
 	if m.Replace != nil {
 		id += " => " + m.Replace.Path
 		if m.Replace.Version != "" {
 			id += "@" + m.Replace.Version
+			if m.Replace.Sum != "" {
+				id += " " + m.Replace.Sum
+			}
 		}
 	}
 	if m.Sum != "" {
@@ -81,8 +93,9 @@ func listDepGraph(ctx context.Context, root, modDir, tags string, packages []str
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved
 	}
-	g := &depGraph{modules: map[string]string{}, forward: map[string][]string{}, pkgs: make(map[string]*depNode), rev: make(map[string]map[string]struct{})}
+	g := newDepGraph()
 	for _, batch := range indexfmt.GoListBatches(packages) {
+		countList(ctx)
 		cmd := exec.CommandContext(ctx, "go", append(args, batch...)...)
 		cmd.Dir = modDir
 		out, err := indexfmt.GoOutput(cmd)
@@ -107,38 +120,65 @@ func (g *depGraph) mergeList(root string, out []byte) error {
 		if err := dec.Decode(&p); err != nil {
 			return err
 		}
-		g.modules[p.ImportPath] = p.Module.identity()
-		g.forward[p.ImportPath] = slices.Clone(p.Imports)
-		for i, imp := range p.Imports {
-			p.Imports[i] = stripTestVariant(imp)
-		}
-		// A test variant ("p [q.test]", "q_test [q.test]") only exists to
-		// test q, so q's tests are what depends on its imports.
-		importer := p.ImportPath
-		if p.ForTest != "" {
-			importer = p.ForTest
-		} else {
-			n := &depNode{name: p.Name, module: p.Module.identity(), standard: p.Standard, imports: p.Imports}
-			if dir, err := filepath.EvalSymlinks(p.Dir); err == nil {
-				if rel, err := filepath.Rel(root, dir); err == nil && filepath.IsLocal(rel) {
-					n.relDir = filepath.ToSlash(rel)
-				}
+		dir := resolvedRel(root, p.Dir)
+		if dir == "" && !p.Standard && (p.Module == nil || p.Module.Version == "" || p.Module.Replace != nil && p.Module.Replace.Version == "") {
+			if g.outside == "" || p.ImportPath < g.outside {
+				g.outside = p.ImportPath
 			}
-			g.pkgs[p.ImportPath] = n
 		}
-		for _, imp := range p.Imports {
-			if imp == importer {
-				continue
-			}
-			m := g.rev[imp]
-			if m == nil {
-				m = make(map[string]struct{})
-				g.rev[imp] = m
-			}
-			m[importer] = struct{}{}
-		}
+		g.add(p.ImportPath, rawDependency{p.Name, p.Module.identity(), dir, p.ForTest, p.Standard, p.Imports})
 	}
 	return nil
+}
+
+func newDepGraph() *depGraph {
+	return &depGraph{
+		raw:     make(map[string]rawDependency),
+		modules: make(map[string]string),
+		forward: make(map[string][]string),
+		pkgs:    make(map[string]*depNode),
+		rev:     make(map[string]map[string]struct{}),
+	}
+}
+
+// root has already been resolved. Versioned vendor packages keep their
+// checkout location just like packages supplied by a local replacement.
+func resolvedRel(root, dir string) string {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(root, real)
+	if err != nil || !filepath.IsLocal(rel) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+// Preserve exact forward IDs. Only the reverse and ordinary package
+// projections collapse test variants, identically on disk and at hydration.
+func (g *depGraph) add(id string, d rawDependency) {
+	g.raw[id] = d
+	g.modules[id] = d.module
+	g.forward[id] = d.imports
+	imports := make([]string, len(d.imports))
+	for i, imp := range d.imports {
+		imports[i] = stripTestVariant(imp)
+	}
+	importer := d.owner
+	if importer == "" {
+		importer = id
+		g.pkgs[id] = &depNode{name: d.name, module: d.module, relDir: d.dir, standard: d.standard, imports: imports}
+	}
+	for _, imp := range imports {
+		if imp == importer {
+			continue
+		}
+		if g.rev[imp] == nil {
+			g.rev[imp] = map[string]struct{}{}
+		}
+		g.rev[imp][importer] = struct{}{}
+	}
 }
 
 // Variants of dependencies may have no ordinary node in this listing.
@@ -150,12 +190,11 @@ func (g *depGraph) linkedMainPackages(pkg string) []string {
 		if id == pkg+".test" || id != name && (name == pkg || name == pkg+"_test") {
 			continue
 		}
-		if g.modules[id] == mainModule {
+		if strings.HasPrefix(g.modules[id], mainModule) {
 			main[name] = true
 		}
 	}
 	return slices.Sorted(maps.Keys(main))
-
 }
 
 // linkedPackages follows the synthetic binary's imports before the reverse
@@ -234,14 +273,21 @@ func (g *depGraph) links(pkg, dep string) bool {
 // inDir returns the packages whose source directory is relDir.
 func (g *depGraph) inDir(relDir string) []string {
 	relDir = path.Clean(relDir)
+	// Some dependencies exist only as test variants. Their imports have
+	// already been collapsed onto the package under test in the reverse graph.
 	var out []string
-	for p, n := range g.pkgs {
+	for id, n := range g.pkgs {
 		if n.relDir == relDir {
-			out = append(out, p)
+			out = append(out, id)
+		}
+	}
+	for id, d := range g.raw {
+		if d.owner != "" && d.dir == relDir {
+			out = append(out, stripTestVariant(id))
 		}
 	}
 	slices.Sort(out)
-	return out
+	return slices.Compact(out)
 }
 
 // changedModulePackages groups the external packages that base and head get
@@ -271,7 +317,7 @@ func changedModulePackages(base, head *depGraph) map[string][]string {
 	for p, b := range base.pkgs {
 		h := head.pkgs[p]
 		if h == nil {
-			if !b.standard && b.module != mainModule {
+			if !b.standard && !strings.HasPrefix(b.module, mainModule) {
 				add(p, b.module, "")
 			}
 			continue
@@ -281,9 +327,90 @@ func changedModulePackages(base, head *depGraph) map[string][]string {
 		}
 	}
 	for p, h := range head.pkgs {
-		if base.pkgs[p] == nil && !h.standard && h.module != mainModule {
+		if base.pkgs[p] == nil && !h.standard && !strings.HasPrefix(h.module, mainModule) {
 			add(p, "", h.module)
 		}
 	}
 	return out
+}
+
+func snapshotGraph(pg *pkgGraph, dg *depGraph, bins []string) *indexfmt.GraphSnapshot {
+	paths, mods := map[string]int{}, map[string]int{}
+	collect := func(list []string) {
+		for _, p := range list {
+			paths[p] = 0
+		}
+	}
+	for id, d := range dg.raw {
+		paths[id] = 0
+		if d.owner != "" {
+			paths[d.owner] = 0
+		}
+		if d.module != "" {
+			mods[d.module] = 0
+		}
+		collect(d.imports)
+	}
+	for id, n := range pg.nodes {
+		paths[id] = 0
+		collect(n.Imports)
+		collect(n.TestImports)
+		collect(n.XTestImports)
+	}
+	intern := func(m map[string]int) []string {
+		names := slices.Sorted(maps.Keys(m))
+		for i, name := range names {
+			m[name] = i + 1
+		}
+		return names
+	}
+	g := &indexfmt.GraphSnapshot{Paths: intern(paths), Modules: intern(mods), Binaries: bins}
+	ids := func(names []string) []int {
+		var list []int
+		for _, s := range names {
+			list = append(list, paths[s])
+		}
+		return list
+	}
+	for _, id := range g.Paths {
+		if n := pg.nodes[id]; n != nil {
+			g.PkgNodes = append(g.PkgNodes, indexfmt.PkgNodeSnap{
+				ImportPath: paths[id], RelDir: n.RelDir, TestGoFiles: n.TestGoFiles, XTestGoFiles: n.XTestGoFiles,
+				Imports: ids(n.Imports), TestImports: ids(n.TestImports), XTestImports: ids(n.XTestImports),
+				EmbedFiles: n.EmbedFiles, TestEmbedFiles: n.TestEmbedFiles, XTestEmbedFiles: n.XTestEmbedFiles})
+		}
+		if d, ok := dg.raw[id]; ok {
+			g.DepNodes = append(g.DepNodes, indexfmt.DepNodeSnap{ID: paths[id], Name: d.name, ForTest: paths[d.owner], Module: mods[d.module], RelDir: d.dir, Standard: d.standard, Imports: ids(d.imports)})
+		}
+	}
+	g.Digest = g.ComputeDigest()
+	return g
+}
+
+// hydrateGraph requires a validated snapshot.
+func hydrateGraph(g *indexfmt.GraphSnapshot, modPath, modRel string) (*pkgGraph, *depGraph) {
+	lookup := func(table []string, id int) string {
+		if id == 0 {
+			return ""
+		}
+		return table[id-1]
+	}
+	names := func(ids []int) []string {
+		var list []string
+		for _, id := range ids {
+			list = append(list, g.Paths[id-1])
+		}
+		return list
+	}
+	dg := newDepGraph()
+	for _, d := range g.DepNodes {
+		dg.add(g.Paths[d.ID-1], rawDependency{d.Name, lookup(g.Modules, d.Module), d.RelDir, lookup(g.Paths, d.ForTest), d.Standard, names(d.Imports)})
+	}
+	var nodes []pkgGraphNode
+	for _, n := range g.PkgNodes {
+		nodes = append(nodes, pkgGraphNode{ImportPath: g.Paths[n.ImportPath-1], RelDir: n.RelDir, TestGoFiles: n.TestGoFiles, XTestGoFiles: n.XTestGoFiles,
+			Imports: names(n.Imports), TestImports: names(n.TestImports), XTestImports: names(n.XTestImports),
+			EmbedFiles: n.EmbedFiles, TestEmbedFiles: n.TestEmbedFiles, XTestEmbedFiles: n.XTestEmbedFiles})
+	}
+	return buildPkgGraphWithModRel(modPath, modRel, nodes), dg
 }

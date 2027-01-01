@@ -28,6 +28,8 @@ import (
 )
 
 type indexOptions struct {
+	counts         *comparisonCounts
+	noBaseGraph    bool
 	recordTraces   bool
 	verdictDir     string
 	maxReuseGen    int
@@ -78,6 +80,7 @@ type cohortResult struct {
 func runIndexCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("index", flag.ContinueOnError)
 	var o indexOptions
+	fs.BoolVar(&o.noBaseGraph, "no-base-graph", false, "use a BASE checkout instead of the index graph")
 	fs.BoolVar(&o.recordTraces, "record-traces", false, "record experimental verdict traces for eligible cohorts")
 	fs.StringVar(&o.verdictDir, "verdict-dir", os.Getenv("GGSTAXX_VERDICT_DIR"), "verdict store directory (enables trace recording)")
 	fs.StringVar(&o.outPath, "out", "tia-index.json.gz", "output path for gzipped JSON index")
@@ -149,7 +152,7 @@ func preparePrevReuse(ctx context.Context, o indexOptions, repoRoot, modRoot, mo
 	if prev.BaseCommit != headCommit {
 		c, err := openComparison(ctx, comparisonOptions{
 			cfg: cfg, repoRoot: repoRoot, modPath: modPath, modRel: modRel, tags: o.tags,
-			baseRev: prev.BaseCommit, headRev: headCommit, headInPlace: true,
+			counts: o.counts, noBaseGraph: o.noBaseGraph, baseGraph: prev.BaseGraph, baseRev: prev.BaseCommit, headRev: headCommit, headInPlace: true,
 		})
 		if err != nil {
 			return fail(err.Error())
@@ -273,7 +276,14 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	if err := screenLineDirectives(modRoot); err != nil {
 		return err
 	}
-	reuse := preparePrevReuse(ctx, o, repoRoot, modRoot, modRel, modPath, baseCommit, ident, cfg, cfgDigest)
+	snapshot, mutable, err := captureGraph(ctx, repoRoot, modRoot, modPath, modRel, baseCommit, o.tags, cfg)
+	if err != nil {
+		return err
+	}
+	var reuse *prevReuseState
+	if !mutable {
+		reuse = preparePrevReuse(ctx, o, repoRoot, modRoot, modRel, modPath, baseCommit, ident, cfg, cfgDigest)
+	}
 
 	workDir, err := os.MkdirTemp("", "testimpact-index-")
 	if err != nil {
@@ -445,6 +455,7 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 	}
 
 	idx := &Index{
+		Scope:                  "single",
 		SchemaVersion:          indexfmt.SchemaVersion,
 		ModulePath:             modPath,
 		ModuleRel:              modRel,
@@ -465,6 +476,10 @@ func buildIndex(ctx context.Context, o indexOptions, patterns []string) error {
 		Symbols:                symbols,
 		PkgAllTests:            pkgAllTests,
 		UnindexedPackages:      unindexedPkgs,
+	}
+	if snapshot != nil {
+		idx.BaseGraph = snapshot
+		idx.GraphSnapshotVersion = indexfmt.CurrentGraphSnapshotVersion
 	}
 	sameCommit := reuse != nil && reuse.reusable && reuse.prev.BaseCommit == baseCommit
 	if err := analyzeIndex(ctx, idx, cfg, repoRoot, modRoot, o.tags, o.jobs, sameCommit); err != nil {
@@ -1015,4 +1030,52 @@ func recordFreshTraces(ctx context.Context, store *verdict.Store, root string, c
 		}
 	}
 	return ctx.Err()
+}
+
+// captureGraph is independent of the shard's target patterns and any reuse.
+// Run it inside the clean-checkout window, before trusting previous hits.
+func captureGraph(ctx context.Context, root, modDir, modPath, modRel, rev, tags string, cfg *config.Config) (*indexfmt.GraphSnapshot, bool, error) {
+	v := &treeView{repoRoot: root, rev: rev, modRel: modRel}
+	if err := v.inspectTree(ctx, modPath, cfg, nil); err != nil {
+		return nil, false, err
+	}
+	pg, err := listPkgGraph(ctx, root, modDir, modPath, modRel, tags, v.binaries)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(pg.embedOwner) > 0 {
+		if err := worktree.CheckIgnored(ctx, root, slices.Sorted(maps.Keys(pg.embedOwner))...); err != nil {
+			return nil, false, err
+		}
+	}
+	dg, err := loadDepGraph(ctx, root, modDir, tags, v.binaries)
+	if err != nil {
+		return nil, false, err
+	}
+	if dg.outside != "" {
+		return nil, true, nil
+	}
+	cmd := exec.CommandContext(ctx, "go", "env", "GOMODCACHE")
+	cmd.Dir = modDir
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, false, err
+	}
+	cache := strings.TrimSpace(string(out))
+	// A new module cache need not exist yet. Resolve its closest existing parent.
+	for cache != "" {
+		if _, err := filepath.EvalSymlinks(cache); err == nil {
+			if resolvedRel(root, cache) != "" {
+				return nil, false, nil
+			}
+			break
+		} else if !os.IsNotExist(err) || filepath.Dir(cache) == cache {
+			return nil, false, nil
+		}
+		cache = filepath.Dir(cache)
+	}
+	if len(pg.nodes) == 0 {
+		return nil, false, nil
+	}
+	return snapshotGraph(pg, dg, v.binaries), false, nil
 }

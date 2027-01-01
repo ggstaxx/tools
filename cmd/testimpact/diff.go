@@ -12,8 +12,10 @@ import (
 	"go/token"
 	"go/types"
 	"maps"
+	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -271,7 +273,8 @@ func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 			changed = append(changed, bf.symbolKey)
 		}
 	}
-	for sig, bf := range baseBySig {
+	for _, sig := range slices.Sorted(maps.Keys(baseBySig)) {
+		bf := baseBySig[sig]
 		if _, ok := seen[sig]; ok {
 			continue
 		}
@@ -353,7 +356,8 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 		}
 	}
 	var removedTests []string
-	for sig, bf := range baseBySig {
+	for _, sig := range slices.Sorted(maps.Keys(baseBySig)) {
+		bf := baseBySig[sig]
 		if _, ok := seen[sig]; ok {
 			continue
 		}
@@ -730,6 +734,9 @@ func isTestSymbolReferencedElsewhere(testFileSources map[string][]byte, editedTe
 }
 
 type pkgGraphNode struct {
+	RelDir          string
+	ForTest         string
+	Name            string
 	ImportPath      string   `json:"ImportPath"`
 	Dir             string   `json:"Dir"`
 	TestGoFiles     []string `json:"TestGoFiles"`
@@ -751,63 +758,66 @@ type pkgGraph struct {
 }
 
 func loadPkgGraph(ctx context.Context, modDir, modPath, modRel, tags string, cfg *config.Config) (*pkgGraph, error) {
-	args := []string{
-		"list",
-		"-json=ImportPath,Dir,TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports,EmbedFiles,TestEmbedFiles,XTestEmbedFiles",
+	root := modDir
+	for _, part := range strings.Split(modRel, "/") {
+		if part != "" && part != "." {
+			root = filepath.Dir(root)
+		}
 	}
+	var bins []string
+	for _, bc := range cfg.BinaryConsumers() {
+		bin := config.ResolvePkgSpec(modPath, bc.Binary)
+		rel := strings.TrimPrefix(strings.TrimPrefix(bin, modPath), "/")
+		fi, err := os.Stat(filepath.Join(modDir, filepath.FromSlash(rel)))
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		if err == nil && fi.IsDir() {
+			bins = append(bins, bin)
+		}
+	}
+	return listPkgGraph(ctx, root, modDir, modPath, modRel, tags, bins)
+}
+
+func listPkgGraph(ctx context.Context, root, modDir, modPath, modRel, tags string, bins []string) (*pkgGraph, error) {
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"list", "-test", "-json=ImportPath,Name,ForTest,Dir,TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports,EmbedFiles,TestEmbedFiles,XTestEmbedFiles"}
 	if tags != "" {
 		args = append(args, "-tags", tags)
 	}
-	args = append(args, "./...")
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = modDir
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("go list package graph: %w", err)
-	}
 	var nodes []pkgGraphNode
-	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
-		var n pkgGraphNode
-		if err := dec.Decode(&n); err != nil {
-			return nil, err
+	for _, batch := range indexfmt.GoListBatches(append([]string{"./..."}, bins...)) {
+		countList(ctx)
+		cmd := exec.CommandContext(ctx, "go", append(args, batch...)...)
+		cmd.Dir = modDir
+		out, err := indexfmt.GoOutput(cmd)
+		if err != nil {
+			return nil, fmt.Errorf("go list -test package graph: %w", err)
 		}
-		nodes = append(nodes, n)
-	}
-	g := buildPkgGraphWithModRel(modPath, modRel, nodes)
-
-	if cfg != nil {
-		for _, bc := range cfg.BinaryConsumers() {
-			binPkg := config.ResolvePkgSpec(modPath, bc.Binary)
-			if g.nodes[binPkg] != nil {
+		for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
+			var n pkgGraphNode
+			if err := dec.Decode(&n); err != nil {
+				return nil, err
+			}
+			if n.ForTest != "" {
 				continue
 			}
-			rel := strings.TrimPrefix(binPkg, modPath+"/")
-			if binPkg == modPath {
-				rel = "."
+			n.RelDir = resolvedRel(root, n.Dir)
+			// A real command can itself have a path ending in ".test".
+			// Only the synthetic main's ID differs from its source directory.
+			if n.Name == "main" && strings.HasSuffix(n.ImportPath, ".test") && n.RelDir != path.Join(".", modRel, strings.TrimPrefix(n.ImportPath, modPath)) {
+				continue
 			}
-			extraArgs := []string{
-				"list",
-				"-json=ImportPath,Dir,TestGoFiles,XTestGoFiles,Imports,TestImports,XTestImports,EmbedFiles,TestEmbedFiles,XTestEmbedFiles",
+			if n.RelDir == "" {
+				return nil, fmt.Errorf("package %s outside checkout", n.ImportPath)
 			}
-			if tags != "" {
-				extraArgs = append(extraArgs, "-tags", tags)
-			}
-			extraArgs = append(extraArgs, "./"+strings.TrimPrefix(rel, "./"))
-			extraCmd := exec.CommandContext(ctx, "go", extraArgs...)
-			extraCmd.Dir = modDir
-			if extraOut, err := extraCmd.Output(); err == nil {
-				var extraNodes []pkgGraphNode
-				for dec := json.NewDecoder(bytes.NewReader(extraOut)); dec.More(); {
-					var n pkgGraphNode
-					if err := dec.Decode(&n); err == nil {
-						extraNodes = append(extraNodes, n)
-					}
-				}
-				g.mergeNodes(extraNodes)
-			}
+			nodes = append(nodes, n)
 		}
 	}
-	return g, nil
+	return buildPkgGraphWithModRel(modPath, modRel, nodes), nil
 }
 
 func (g *pkgGraph) knownPackages() []string {
@@ -859,12 +869,13 @@ func (g *pkgGraph) mergeNodes(nodes []pkgGraphNode) {
 		addEdges(n.TestImports)
 		addEdges(n.XTestImports)
 
-		pkgRel := strings.TrimPrefix(n.ImportPath, g.modPath)
-		pkgRel = strings.TrimPrefix(pkgRel, "/")
+		pkgRel := n.RelDir
+		if pkgRel == "" {
+			pkgRel = path.Join(g.modRel, strings.TrimPrefix(n.ImportPath, g.modPath))
+		}
 		addEmbeds := func(files []string) {
 			for _, ef := range files {
-				modFileRel := path.Clean(path.Join(pkgRel, ef))
-				repoRel := repoRelFromMod(g.modRel, modFileRel)
+				repoRel := path.Join(pkgRel, ef)
 				m := g.embedOwner[repoRel]
 				if m == nil {
 					m = make(map[string]struct{})

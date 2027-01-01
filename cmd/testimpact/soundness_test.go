@@ -16,19 +16,19 @@ import (
 )
 
 type demoRepo struct {
-	t     *testing.T
+	t     testing.TB
 	dir   string
 	base  string
 	index string
 }
 
 // newDemoRepo commits files, enters the repository, and indexes patterns.
-func newDemoRepo(t *testing.T, files map[string]string, patterns ...string) *demoRepo {
+func newDemoRepo(t testing.TB, files map[string]string, patterns ...string) *demoRepo {
 	t.Helper()
 	return newDemoRepoWithCover(t, files, "./...", patterns...)
 }
 
-func newDemoRepoWithCover(t *testing.T, files map[string]string, cover string, patterns ...string) *demoRepo {
+func newDemoRepoWithCover(t testing.TB, files map[string]string, cover string, patterns ...string) *demoRepo {
 	t.Helper()
 	r := &demoRepo{t: t, dir: t.TempDir(), index: filepath.Join(t.TempDir(), "index.json.gz")}
 	r.git("init", "-q", "-b", "main")
@@ -85,9 +85,7 @@ func (r *demoRepo) plan(edit func(*planOptions)) *planfmt.Plan {
 	if edit != nil {
 		edit(&o)
 	}
-	if err := generatePlan(context.Background(), o, []string{"./..."}); err != nil {
-		r.t.Fatalf("generatePlan: %v", err)
-	}
+	assertPlanParity(r.t, o, 0)
 	p, err := planfmt.ReadPlan(o.outPath)
 	if err != nil {
 		r.t.Fatal(err)

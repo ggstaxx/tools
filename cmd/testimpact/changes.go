@@ -16,15 +16,32 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ggstaxx/tools/internal/config"
 	"github.com/ggstaxx/tools/internal/indexfmt"
+	"github.com/ggstaxx/tools/internal/worktree"
 )
 
-// treeView is one side of a comparison: a git revision and a directory it is
-// checked out in.
+// A NUL cannot name a filesystem path. Passing this sentinel to os.Stat
+// or os.ReadDir fails even if a caller forgets to check the view mode.
+const noCheckout = "\x00"
+
+type comparisonCounts struct{ checkouts, lists int }
+type baseListKey struct{}
+
+func countList(ctx context.Context) {
+	if n, _ := ctx.Value(baseListKey{}).(*comparisonCounts); n != nil {
+		n.lists++
+	}
+}
+
+// treeView is a revision backed by either a checkout or prefetched blobs.
 type treeView struct {
+	modRel   string
+	checkout func(context.Context) (string, error)
+	sources  map[string]map[string][]byte
 	rev      string // commit or tree object
 	root     string // checkout root
 	repoRoot string // repository git commands run in
@@ -35,6 +52,139 @@ type treeView struct {
 
 	deps    *depGraph
 	depsErr error
+}
+
+func (v *treeView) ensureDir(ctx context.Context) error {
+	if v.root != noCheckout {
+		return nil
+	}
+	if v.checkout == nil {
+		return errors.New("no checkout available")
+	}
+	dir, err := v.checkout(ctx)
+	if err != nil {
+		return err
+	}
+	v.root, v.modDir = dir, joinModDir(dir, v.modRel)
+	return nil
+}
+
+// inspectTree probes binary roots and optionally reads every Go file in
+// changed directories. Use exact names (no pathspec expansion), even for
+// hidden directories, and never confuse a missing entry with a git failure.
+func (v *treeView) inspectTree(ctx context.Context, modPath string, cfg *config.Config, dirs map[string]bool) error {
+	bins := cfg.BinaryConsumers()
+	if dirs == nil && len(bins) == 0 {
+		return nil
+	}
+	data, err := v.git(ctx, "ls-tree", "-r", "-t", "-z", "--full-tree", v.rev)
+	if err != nil {
+		return fmt.Errorf("list git tree %s: %w", shortSHA(v.rev), err)
+	}
+	trees := map[string]bool{".": true}
+	var names []string
+	var requests strings.Builder
+	ambiguous := false
+	for record := range strings.SplitSeq(string(data), "\x00") {
+		if record == "" {
+			continue
+		}
+		header, name, ok := strings.Cut(record, "\t")
+		fields := strings.Fields(header)
+		if !ok || len(fields) != 3 {
+			return errors.New("invalid git tree entry")
+		}
+		if fields[1] == "tree" {
+			trees[name] = true
+			continue
+		}
+		if fields[1] != "blob" || fields[0] == "120000" || path.Base(name) == ".gitattributes" {
+			ambiguous = true
+			continue
+		}
+		if dirs[path.Dir(name)] && strings.HasSuffix(name, ".go") {
+			names = append(names, name)
+			requests.WriteString(fields[2] + "\n")
+		}
+	}
+	v.binaries = nil
+	for _, bc := range bins {
+		bin := config.ResolvePkgSpec(modPath, bc.Binary)
+		rel := strings.TrimPrefix(strings.TrimPrefix(bin, modPath), "/")
+		if trees[path.Join(".", v.modRel, rel)] {
+			v.binaries = append(v.binaries, bin)
+		}
+	}
+	slices.Sort(v.binaries)
+	v.binaries = slices.Compact(v.binaries)
+	if dirs == nil {
+		return nil
+	}
+	if ambiguous {
+		return errors.New("git tree requires checkout")
+	}
+	v.sources = map[string]map[string][]byte{}
+	for dir := range dirs {
+		v.sources[dir] = map[string][]byte{}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch")
+	cmd.Dir, cmd.Env, cmd.Stdin = v.repoRoot, v.gitEnv, strings.NewReader(requests.String())
+	out, err := cmd.Output()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		header, rest, ok := bytes.Cut(out, []byte{'\n'})
+		fields := strings.Fields(string(header))
+		if !ok || len(fields) != 3 || fields[1] != "blob" {
+			return fmt.Errorf("missing blob %q", name)
+		}
+		size, err := strconv.Atoi(fields[2])
+		if err != nil || size < 0 || size >= len(rest) || rest[size] != '\n' {
+			return fmt.Errorf("invalid blob %q", name)
+		}
+		v.sources[path.Dir(name)][path.Base(name)] = rest[:size]
+		out = rest[size+1:]
+	}
+	return nil
+}
+
+func (v *treeView) packageFiles(dir string) (map[string][]byte, error) {
+	if v.root == noCheckout {
+		files, ok := v.sources[path.Join(".", v.modRel, dir)]
+		if !ok {
+			return nil, fmt.Errorf("unread git directory %q", dir)
+		}
+		return files, nil
+	}
+	abs := filepath.Join(v.modDir, filepath.FromSlash(dir))
+	entries, err := os.ReadDir(abs)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read directory %q: %w", dir, unwrapPath(err))
+	}
+	files := map[string][]byte{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(abs, e.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("read %q: %w", path.Join(dir, e.Name()), unwrapPath(err))
+		}
+		files[e.Name()] = data
+	}
+	return files, nil
+}
+
+func unwrapPath(err error) error {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	return err
 }
 
 func (v *treeView) git(ctx context.Context, args ...string) ([]byte, error) {
@@ -73,6 +223,9 @@ type comparison struct {
 }
 
 type comparisonOptions struct {
+	counts          *comparisonCounts
+	baseGraph       *indexfmt.GraphSnapshot
+	noBaseGraph     bool
 	cfg             *config.Config
 	repoRoot        string
 	modPath, modRel string
@@ -101,11 +254,11 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 	}()
 	view := func(rev, dir string) *treeView {
 		return &treeView{
-			rev: rev, root: dir, repoRoot: o.repoRoot, gitEnv: o.gitEnv,
+			modRel: o.modRel, rev: rev, root: dir, repoRoot: o.repoRoot, gitEnv: o.gitEnv,
 			modDir: joinModDir(dir, o.modRel), tags: o.tags,
 		}
 	}
-	checkout := func(rev, prefix string) (string, error) {
+	checkout := func(ctx context.Context, rev, prefix string) (string, error) {
 		dir, cleanup, err := checkoutWorktree(ctx, o.repoRoot, rev, prefix)
 		if err != nil {
 			return "", err
@@ -116,39 +269,11 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 
 	headDir := o.repoRoot
 	if !o.headInPlace {
-		if headDir, err = checkout(o.headRev, "testimpact-head-"); err != nil {
+		if headDir, err = checkout(ctx, o.headRev, "testimpact-head-"); err != nil {
 			return nil, fmt.Errorf("checkout HEAD worktree: %w", err)
 		}
 	}
 	c.head = view(o.headRev, headDir)
-	if c.graph, err = loadPkgGraph(ctx, c.head.modDir, o.modPath, o.modRel, o.tags, o.cfg); err != nil {
-		return nil, fmt.Errorf("load HEAD package graph: %w", err)
-	}
-	c.base = c.head
-	if o.baseRev != o.headRev {
-		baseDir := o.baseDir
-		if baseDir == "" {
-			if baseDir, err = checkout(o.baseRev, "testimpact-base-"); err != nil {
-				return nil, fmt.Errorf("checkout BASE worktree: %w", err)
-			}
-		}
-		c.base = view(o.baseRev, baseDir)
-		baseGraph, err := loadPkgGraph(ctx, c.base.modDir, o.modPath, o.modRel, o.tags, o.cfg)
-		if err != nil {
-			return nil, fmt.Errorf("load BASE package graph: %w", err)
-		}
-		c.graph.union(baseGraph)
-	}
-	for _, bc := range o.cfg.BinaryConsumers() {
-		bin := config.ResolvePkgSpec(o.modPath, bc.Binary)
-		for _, v := range []*treeView{c.base, c.head} {
-			rel := strings.TrimPrefix(strings.TrimPrefix(bin, o.modPath), "/")
-			if fi, err := os.Stat(filepath.Join(v.modDir, filepath.FromSlash(rel))); err == nil && fi.IsDir() && !slices.Contains(v.binaries, bin) {
-				v.binaries = append(v.binaries, bin)
-			}
-		}
-	}
-
 	diff, err := c.head.git(ctx, "diff", "-z", "--name-status", "--no-renames", o.baseRev, o.headRev)
 	if err != nil {
 		return nil, fmt.Errorf("git diff failed: %w", err)
@@ -156,6 +281,71 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 	if c.changes, err = parseNameStatusZ(diff); err != nil {
 		return nil, fmt.Errorf("parse git diff: %w", err)
 	}
+	if err = c.head.inspectTree(ctx, o.modPath, o.cfg, nil); err != nil {
+		return nil, err
+	}
+	live := func(ctx context.Context, v *treeView) (*pkgGraph, error) {
+		pg, err := listPkgGraph(ctx, v.root, v.modDir, o.modPath, o.modRel, o.tags, v.binaries)
+		if err != nil {
+			return nil, err
+		}
+		if len(pg.embedOwner) > 0 {
+			if err := worktree.CheckIgnored(ctx, v.root, slices.Sorted(maps.Keys(pg.embedOwner))...); err != nil {
+				return nil, err
+			}
+		}
+		dg, err := v.depGraph(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("linked dependencies (check for local replacements outside checkout): %w", err)
+		}
+		if dg.outside != "" {
+			return nil, fmt.Errorf("mutable dependency %s outside checkout", dg.outside)
+		}
+		return pg, nil
+	}
+	c.graph, err = live(ctx, c.head)
+	if err != nil {
+		return nil, fmt.Errorf("load HEAD package graph: %w", err)
+	}
+	c.base = c.head
+	if o.baseRev == o.headRev {
+		return c, nil
+	}
+	c.base = view(o.baseRev, o.baseDir)
+	if o.baseDir == "" {
+		c.base.root, c.base.modDir = noCheckout, noCheckout
+		c.base.checkout = func(ctx context.Context) (string, error) {
+			if o.counts != nil {
+				o.counts.checkouts++
+			}
+			return checkout(ctx, o.baseRev, "testimpact-base-")
+		}
+		if o.baseGraph != nil && !o.noBaseGraph {
+			dirs := map[string]bool{}
+			for _, ch := range c.changes {
+				if strings.HasSuffix(ch.Path, ".go") {
+					dirs[path.Dir(ch.Path)] = true
+				}
+			}
+			if e := c.base.inspectTree(ctx, o.modPath, o.cfg, dirs); e == nil && slices.Equal(c.base.binaries, o.baseGraph.Binaries) {
+				var pg *pkgGraph
+				pg, c.base.deps = hydrateGraph(o.baseGraph, o.modPath, o.modRel)
+				c.graph.union(pg)
+				return c, nil
+			}
+		}
+		if err = c.base.ensureDir(ctx); err != nil {
+			return nil, fmt.Errorf("checkout BASE worktree: %w", err)
+		}
+	}
+	if err = c.base.inspectTree(ctx, o.modPath, o.cfg, nil); err != nil {
+		return nil, err
+	}
+	pg, err := live(context.WithValue(ctx, baseListKey{}, o.counts), c.base)
+	if err != nil {
+		return nil, fmt.Errorf("load BASE package graph: %w", err)
+	}
+	c.graph.union(pg)
 	return c, nil
 }
 
@@ -202,7 +392,7 @@ func (c *comparison) classify(ctx context.Context) (*changeSet, error) {
 		for _, consumer := range consumers {
 			addWide(consumer, repoRel, "non-import asset changed: "+repoRel)
 		}
-		for owner := range c.graph.embedOwner[repoRel] {
+		for _, owner := range slices.Sorted(maps.Keys(c.graph.embedOwner[repoRel])) {
 			matchedAsset = true
 			addWide(owner, repoRel, "embedded file changed: "+repoRel)
 		}
@@ -499,7 +689,8 @@ func (c *comparison) importChangeReason(ctx context.Context, pkg string, baseImp
 	if !ok1 || !ok2 {
 		return "imports changed"
 	}
-	for name, p := range headNames {
+	for _, name := range slices.Sorted(maps.Keys(headNames)) {
+		p := headNames[name]
 		old, existed := baseNames[name]
 		if existed && old != p {
 			return fmt.Sprintf("import name %s now means %s", name, p)
@@ -508,17 +699,18 @@ func (c *comparison) importChangeReason(ctx context.Context, pkg string, baseImp
 			return "import changes the meaning of existing names: " + p
 		}
 	}
-	for name, p := range baseNames {
+	for _, name := range slices.Sorted(maps.Keys(baseNames)) {
+		p := baseNames[name]
 		if _, kept := headNames[name]; !kept && (strings.HasPrefix(name, ".") || isPredeclared(name)) {
 			return "import changes the meaning of existing names: " + p
 		}
 	}
-	for p := range headPaths {
+	for _, p := range slices.Sorted(maps.Keys(headPaths)) {
 		if _, had := basePaths[p]; !had && p != "unsafe" && !base.links(pkg, p) {
 			return "import newly links " + p
 		}
 	}
-	for p := range basePaths {
+	for _, p := range slices.Sorted(maps.Keys(basePaths)) {
 		if _, kept := headPaths[p]; !kept && p != "unsafe" && !head.links(pkg, p) {
 			return "import no longer links " + p
 		}
@@ -538,20 +730,16 @@ type packageSyntax struct {
 func readPackage(v *treeView, dir string) (packageSyntax, error) {
 	p := packageSyntax{bindings: map[string]map[string]bool{}}
 	files := map[string]*ast.File{}
-	abs := filepath.Join(v.modDir, filepath.FromSlash(dir))
-	entries, err := os.ReadDir(abs)
-	if err != nil && !os.IsNotExist(err) {
+	sources, err := v.packageFiles(dir)
+	if err != nil {
 		return p, err
 	}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
-			continue
-		}
-		file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(abs, e.Name()), nil, parser.SkipObjectResolution)
+	for _, filename := range slices.Sorted(maps.Keys(sources)) {
+		file, err := parser.ParseFile(token.NewFileSet(), path.Join(dir, filename), sources[filename], parser.SkipObjectResolution)
 		if err != nil {
 			return p, err
 		}
-		files[path.Join(dir, e.Name())] = file
+		files[path.Join(dir, filename)] = file
 		bind := func(name, kind string) {
 			if name == "_" {
 				return
@@ -559,7 +747,7 @@ func readPackage(v *treeView, dir string) (packageSyntax, error) {
 			if p.bindings[name] == nil {
 				p.bindings[name] = map[string]bool{}
 			}
-			p.bindings[name][e.Name()+":"+kind] = true
+			p.bindings[name][filename+":"+kind] = true
 		}
 		for _, imp := range fileImports(file) {
 			name := imp.name

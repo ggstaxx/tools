@@ -51,7 +51,11 @@ func buildInput(name string) bool {
 
 // CheckIgnored rejects build inputs git add and ordinary status omit.
 // Scan individual files, including those below ignored directories.
-func CheckIgnored(ctx context.Context, root string) error {
+func CheckIgnored(ctx context.Context, root string, embeds ...string) error {
+	resolved := make(map[string]bool, len(embeds))
+	for _, file := range embeds {
+		resolved[file] = true
+	}
 	cmd := exec.CommandContext(ctx, "git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
 	cmd.Dir = root
 	data, err := cmd.Output()
@@ -59,7 +63,7 @@ func CheckIgnored(ctx context.Context, root string) error {
 		return fmt.Errorf("check ignored inputs: %w", err)
 	}
 	for name := range strings.SplitSeq(string(data), "\x00") {
-		if !strings.HasPrefix(name, ".tia/") && buildInput(name) {
+		if resolved[name] || !strings.HasPrefix(name, ".tia/") && buildInput(name) {
 			return fmt.Errorf("dirty checkout: ignored build input %q", name)
 		}
 	}
@@ -132,7 +136,7 @@ func CheckExclusion(ctx context.Context, root, name string) error {
 		if _, err := indexfmt.ReadIndex(full); err == nil {
 			return nil
 		}
-	} else if _, err := planfmt.ReadPlan(full); err == nil {
+	} else if planfmt.IsPlanArtifact(full) {
 		return nil
 	}
 	return fmt.Errorf("unrecognized tool artifact %q", name)

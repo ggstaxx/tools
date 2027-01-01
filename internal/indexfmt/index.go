@@ -8,13 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 
 	"github.com/ggstaxx/tools/internal/capability"
 )
 
 const (
-	SchemaVersion                 = 4
+	SchemaVersion                 = 5
 	CurrentSymbolKeyVersion       = 2
 	CurrentAnalysisVersion        = 1
 	CurrentCapabilityRulesVersion = capability.CurrentRulesVersion
@@ -35,6 +34,9 @@ type Cohort struct {
 
 // Index stores the cohort-level dynamic coverage inverted index.
 type Index struct {
+	Scope                  string              `json:"scope,omitempty"`
+	BaseGraph              *GraphSnapshot      `json:"base_graph,omitempty"`
+	GraphSnapshotVersion   int                 `json:"graph_snapshot_version,omitempty"`
 	ModulePath             string              `json:"module_path"`
 	ModuleRel              string              `json:"module_rel,omitempty"`
 	SymbolKeyVersion       int                 `json:"symbol_key_version"`
@@ -58,14 +60,17 @@ type Index struct {
 }
 
 func WriteIndex(path string, idx *Index) error {
+	if idx == nil {
+		return fmt.Errorf("missing index")
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp." + strconv.Itoa(os.Getpid())
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(filepath.Dir(path), ".index-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	gz, err := gzip.NewWriterLevel(f, gzip.BestCompression)
 	if err != nil {
 		_ = f.Close()
@@ -74,7 +79,11 @@ func WriteIndex(path string, idx *Index) error {
 	}
 	enc := json.NewEncoder(gz)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(idx); err != nil {
+	payload := *idx
+	if payload.Scope == "" {
+		payload.Scope = "single"
+	}
+	if err := enc.Encode(payload); err != nil {
 		_ = gz.Close()
 		_ = f.Close()
 		_ = os.Remove(tmp)
@@ -122,6 +131,9 @@ func decodeIndex(r io.Reader, limit int64) (*Index, error) {
 	var idx Index
 	if err := json.Unmarshal(data, &idx); err != nil {
 		return nil, fmt.Errorf("decode index: %w", err)
+	}
+	if idx.Scope == "" {
+		idx.Scope = "single"
 	}
 	if err := ValidateIndex(&idx, ValidateOptions{}); err != nil {
 		return nil, err
