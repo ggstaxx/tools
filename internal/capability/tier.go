@@ -49,7 +49,7 @@ func Worst(a, b Tier) Tier {
 }
 
 // CurrentRulesVersion changes whenever the eligibility rules change.
-const CurrentRulesVersion = 1
+const CurrentRulesVersion = 2
 
 // PackageInput identifies one test binary. ModuleDir anchors coverage
 // symbols. Root anchors audit paths (default ModuleDir). LinkedPackages can supplement

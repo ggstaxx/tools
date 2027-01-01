@@ -202,7 +202,7 @@ func TestAudit(t *testing.T) {
  }`})
 	a := load(t, in)
 	r := a.Analyze(CohortInput{})
-	if len(r.Reasons) != 8 || len(r.AllReasons) <= 8 || !slices.IsSorted(r.AllReasons) || len(r.AuditFindings) != 5 {
+	if len(r.Reasons) <= 8 || !slices.Equal(r.Reasons, r.AllReasons) || !slices.IsSorted(r.Reasons) || len(slices.Compact(slices.Clone(r.Reasons))) != len(r.Reasons) || len(r.AuditFindings) != 5 {
 		t.Fatal(r)
 	}
 	for i, f := range r.AuditFindings {
@@ -328,5 +328,146 @@ func TestModuleSymbols(t *testing.T) {
 	}
 	if r := a.Analyze(CohortInput{CoveredSymbols: []string{"p.go::Read"}}); r.Tier != TierHostEffectful || len(r.AuditFindings) != 1 || r.AuditFindings[0].File != "nested/p.go" || r.AuditFindings[0].Detail != "os.ReadFile nested/x" {
 		t.Fatal(r)
+	}
+}
+
+func TestAuditedCalls(t *testing.T) {
+	src := `package m
+import ("time";"net/netip";"errors";"context";"maps";"io";"encoding/json";"fmt";"slices";"bufio";"compress/gzip")
+type Problem int
+func (Problem) Error() string {return "e"}
+func (*Problem) Is(error) bool {return false}
+func (*Problem) As(any) bool {return false}
+func (*Problem) Unwrap() error {return nil}
+type Key = struct{N int}
+type Dynamic struct {A [1]any}
+type Addr = netip.Addr
+type Wrapper struct{Addr}
+func args()(error,error){return nil,nil}
+func generic[T comparable](k T){context.WithValue(context.TODO(),k,1)}
+func compare[T comparable](m map[int]T){maps.Equal(m,m)}
+func escape()map[int]int {return maps.Clone(map[int]int{})}
+func alias()map[int]int {m:=maps.Clone(map[int]int{});return m}
+func parameter(m map[int]int){maps.Copy(m,map[int]int{})}
+`
+	cases := []struct {
+		name, body string
+		pure       bool
+	}{
+		{"Duration", `d,_:=time.ParseDuration("1s");d.Hours();d.Minutes();d.Seconds();d.Milliseconds();d.Microseconds();d.Nanoseconds();d.Round(1).Truncate(1).Abs().String()`, true},
+		{"Date", `a:=time.Date(2000,1,1,0,0,0,0,time.UTC);b:=time.Unix(0,0).UTC();a.Add(1).Sub(b);a.Before(b);a.After(b);a.Equal(b);a.Compare(b);a.Unix();a.UnixMilli();a.UnixMicro();a.UnixNano();a.IsZero();a.Round(1).Truncate(1).Format(time.RFC3339);a.String();time.UnixMilli(1).UTC();time.UnixMicro(1).UTC()`, true},
+		{"Parse", `time.Parse("","")`, false},
+		{"ParseLocation", `time.ParseInLocation("","",nil)`, false},
+		{"Shadow", `var UTC *time.Location;time.Date(1,1,1,0,0,0,0,UTC)`, false},
+		{"Bare", `time.Unix(0,0)`, false},
+		{"Later", `v:=time.UnixMicro(0);v.UTC()`, false},
+		{"Method", `time.Time.UTC(time.UnixMilli(0))`, false},
+		{"In", `time.Time{}.In(nil)`, false},
+		{"Now", `time.Now().UTC()`, false},
+		{"Tick", `time.Tick(1)`, false},
+		{"JSON", `json.Unmarshal(nil,new(time.Time))`, false},
+		{"Nested", `json.Unmarshal(nil,new(struct{X []*time.Time}))`, false},
+		{"Map", `json.Unmarshal(nil,new(map[string]time.Time))`, false},
+		{"Text", `new(time.Time).UnmarshalText(nil)`, false},
+		{"IP", `var a Addr=netip.MustParseAddr("::1");netip.ParseAddr("");netip.AddrFrom4([4]byte{});netip.AddrFrom16([16]byte{});netip.AddrFromSlice(nil);a.IsValid();a.Is4();a.Is6();a.Is4In6();a.IsLoopback();a.IsPrivate();a.IsGlobalUnicast();a.IsMulticast();a.IsUnspecified();a.IsLinkLocalUnicast();a.IsLinkLocalMulticast();a.IsInterfaceLocalMulticast();a.BitLen();a.Zone();a.WithZone("").Unmap().As4();a.As16();a.AsSlice();a.Next().Prev().Compare(a);a.Less(a);a.String();a.AppendTo(nil);a.Prefix(1)`, true},
+		{"Prefix", `a:=netip.Addr{};p:=netip.PrefixFrom(a,1);netip.ParsePrefix("");netip.MustParsePrefix("::/0");p.Addr();p.Bits();p.Masked().Contains(a);p.Overlaps(p);p.IsSingleIP();p.String();netip.ParseAddrPort("");netip.MustParseAddrPort("[::]:0");ap:=netip.AddrPortFrom(a,0);ap.Addr();ap.Port();ap.String()`, true},
+		{"Unlisted", `netip.Addr{}.MarshalBinary()`, false},
+		{"Promoted", `Wrapper{}.String()`, false},
+		{"Expression", `Addr.String(Addr{})`, false},
+		{"Bound", `f:=Addr{}.String;_=f`, false},
+		{"Callback", `slices.SortFunc([]Addr{},Addr.Compare)`, false},
+		{"Errors", `e:=errors.Join(new(Problem),io.EOF);errors.Is(e,io.ErrUnexpectedEOF);errors.Unwrap(e);var p *Problem;errors.As(e,&p);target:=new(Problem);errors.As(e,target)`, true},
+		{"Sentinels", `_=[]error{io.ErrShortWrite,io.ErrShortBuffer,context.Canceled,context.DeadlineExceeded}`, true},
+		{"Indirect", `f:=errors.Is;_=f`, false},
+		{"Tuple", `errors.Is(args())`, false},
+		{"Spread", `errors.Join([]error{}...)`, false},
+		{"Context", `c:=context.WithValue(context.TODO(),Key{},1);context.WithValue(c,1,2);context.WithValue(context.Background(),"x",3)`, true},
+		{"Nil", `context.WithValue(context.TODO(),nil,1)`, false},
+		{"Interface", `context.WithValue(context.TODO(),any(1),1)`, false},
+		{"Struct", `context.WithValue(context.TODO(),Dynamic{},1)`, false},
+		{"Slice", `context.WithValue(context.TODO(),[]int{},1)`, false},
+		{"Generic", `generic(1)`, false},
+		{"Value", `context.Background().Value(1)`, false},
+		{"Timeout", `_,cancel:=context.WithTimeout(context.TODO(),1);defer cancel()`, false},
+		{"Format", `fmt.Sprint(context.Background())`, false},
+		{"Maps", `m:=map[Key]int{};d:=make(map[Key]int);maps.Copy(d,m);c:=maps.Clone(d);maps.Equal(c,m)`, true},
+		{"DiscardClone", `_=maps.Clone(map[int]int{})`, true},
+		{"Rebound", `m:=make(map[int]int);m=map[int]int{};maps.Copy(m,m)`, false},
+		{"Escape", `escape()`, false},
+		{"Alias", `alias()`, false},
+		{"Parameter", `parameter(map[int]int{})`, false},
+		{"Any", `m:=map[int]any{};maps.Equal(m,m)`, false},
+		{"NestedKey", `m:=map[Dynamic]int{};maps.Equal(m,m)`, false},
+		{"GenericMap", `compare(map[int]int{})`, false},
+		{"EqualFunc", `m:=map[int]int{};maps.EqualFunc(m,m,func(a,b int)bool{return true})`, false},
+		{"Buffered", `bufio.NewReader(nil)`, false},
+		{"Compressed", `gzip.NewWriter(nil)`, false},
+		{"Streaming", `json.NewDecoder(nil)`, false},
+	}
+	for _, tc := range cases {
+		src += "func " + tc.name + "(){" + tc.body + "}\n"
+	}
+	in := fixture(t, map[string]string{"p.go": src})
+	for _, zone := range []string{"UTC", "Asia/Seoul"} {
+		t.Setenv("TZ", zone)
+		a := load(t, in)
+		for _, tc := range cases {
+			r := a.Analyze(CohortInput{CoveredSymbols: []string{"p.go::" + tc.name}})
+			if r.CacheEligible != tc.pure || tc.pure && r.Tier != TierPure {
+				t.Errorf("%s %s: %+v", zone, tc.name, r)
+			}
+		}
+	}
+}
+
+func TestAuditedGlobals(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		pure      bool
+	}{
+		{"Local", `import "time";func F(){time.Date(1,1,1,0,0,0,0,time.Local)}`, false},
+		{"Discard", `import "io";func F(){_=io.Discard}`, false},
+		{"GlobalTarget", `import "errors";var G error;func F(){errors.As(nil,&G)}`, false},
+		{"GlobalMap", `import "maps";var G=map[int]int{};func F(){maps.Copy(G,map[int]int{})}`, false},
+		{"AliasTarget", `import "errors";var G error;func F(){p:=&G;errors.As(nil,p)}`, false},
+		{"Sentinel", `import "errors";const msg="x";var ErrX=errors.New(msg);func F()error{return ErrX}`, true},
+		{"NonConst", `import "errors";var msg="x";var ErrX=errors.New(msg);func F()error{return ErrX}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := load(t, fixture(t, map[string]string{"p.go": "package m;" + tc.src}))
+			if r := a.Analyze(CohortInput{CoveredSymbols: []string{"p.go::F"}}); r.CacheEligible != tc.pure {
+				t.Fatal(r)
+			}
+		})
+	}
+}
+
+func TestLinkedProofs(t *testing.T) {
+	for _, tc := range []struct{ name, extra string }{
+		{"Immutable", ""},
+		{"Reassigned", `import "example.org/m/dep";func unused(){dep.ErrX=nil}`},
+		{"Address", `import "example.org/m/dep";func unused(){_=&dep.ErrX}`},
+		{"EOFWrite", `import "io";func unused(){io.EOF=nil}`},
+		{"EOFAddress", `import "io";func unused(){_=&io.EOF}`},
+		{"UTCWrite", `import "time";func unused(){time.UTC=nil}`},
+		{"UTCAddress", `import "time";func unused(){_=&time.UTC}`},
+		{"UTCAlias", `import "time";func unused(){p:=time.UTC;_=p}`},
+		{"Error", `import "os";type E int;func(E)Error()string{return os.Getenv("X")}`},
+		{"Is", `import "os";type E int;func(*E)Is(error)bool{return os.Getenv("X")==""}`},
+		{"As", `import "os";type E int;func(E)As(any)bool{return os.Getenv("X")==""}`},
+		{"Unwrap", `import "os";type E int;func(*E)Unwrap()error{return os.Chdir(".")}`},
+		{"Embedded", `type E struct{error}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := load(t, fixture(t, map[string]string{
+				"dep/p.go": `package dep;import "errors";var ErrX=errors.New("x")`,
+				"p.go": `package m;import("example.org/m/dep";"io";"time";"errors";_ "example.org/m/other")
+func F(){errors.Is(dep.ErrX,io.EOF);time.Date(1,1,1,0,0,0,0,time.UTC)}`,
+				"other/p.go": "package other;" + tc.extra,
+			}))
+			if r := a.Analyze(CohortInput{CoveredSymbols: []string{"p.go::F"}}); r.CacheEligible != (tc.extra == "") {
+				t.Fatal(r)
+			}
+		})
 	}
 }

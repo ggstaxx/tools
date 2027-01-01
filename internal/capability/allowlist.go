@@ -3,6 +3,7 @@ package capability
 import (
 	"go/ast"
 	"go/constant"
+	"go/token"
 	"go/types"
 	"strings"
 )
@@ -280,6 +281,211 @@ func (s *scan) inspectType(t types.Type, mode string, seen map[types.Type]bool) 
 			}
 		}
 		return true
+	}
+	return false
+}
+
+// These grants apply only to direct calls. In particular, callback and
+// function-value checks must never consult this table.
+var directOnly = map[string]string{
+	"time":               "ParseDuration",
+	"time.Duration":      "Hours Minutes Seconds Milliseconds Microseconds Nanoseconds Round Truncate Abs String",
+	"time.Time":          "Add Sub Before After Equal Compare Unix UnixMilli UnixMicro UnixNano UTC IsZero Round Truncate Format String",
+	"net/netip":          "ParseAddr MustParseAddr AddrFrom4 AddrFrom16 AddrFromSlice ParsePrefix MustParsePrefix PrefixFrom ParseAddrPort MustParseAddrPort AddrPortFrom",
+	"net/netip.Addr":     "IsValid Is4 Is6 Is4In6 IsLoopback IsPrivate IsGlobalUnicast IsMulticast IsUnspecified IsLinkLocalUnicast IsLinkLocalMulticast IsInterfaceLocalMulticast BitLen Zone WithZone Unmap As4 As16 AsSlice Next Prev Compare Less String AppendTo Prefix",
+	"net/netip.Prefix":   "IsValid Addr Bits Masked Contains Overlaps IsSingleIP Compare String AppendTo",
+	"net/netip.AddrPort": "IsValid Addr Port Compare String AppendTo",
+	"context":            "Background TODO",
+}
+
+// audited handles only v2 candidates. Other calls retain their previous
+// classification (including nondeterministic timers and map iterators).
+func (s *scan) audited(c *ast.CallExpr, fn *types.Func, recv string) bool {
+	key := fn.Pkg().Path()
+	if recv != "" {
+		key += "." + recv
+	}
+	name := fn.Name()
+	tag := key + "." + name
+	if !contains(directOnly[key], name) {
+		switch tag {
+		case "time.Date", "time.Unix", "time.UnixMilli", "time.UnixMicro",
+			"errors.Is", "errors.As", "errors.Unwrap", "errors.Join",
+			"context.WithValue", "maps.Clone", "maps.Copy", "maps.Equal":
+		default:
+			return false
+		}
+	}
+	if !s.provenCall(c, fn, tag) {
+		s.mark(TierHostEffectful, tag)
+	}
+	return true
+}
+
+func (s *scan) provenCall(c *ast.CallExpr, fn *types.Func, tag string) bool {
+	if c.Ellipsis.IsValid() {
+		return false
+	}
+	for _, arg := range c.Args {
+		if !concreteArg(s.info.TypeOf(arg), map[types.Type]bool{}) {
+			return false
+		}
+	}
+	if r := fn.Signature().Recv(); r != nil {
+		sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		m := s.info.Selections[sel]
+		if m == nil || m.Kind() != types.MethodVal || m.Obj() != fn || !types.Identical(types.Unalias(m.Recv()), types.Unalias(r.Type())) {
+			return false
+		}
+		// The visitor encounters this outer call before its receiver.
+		if tag == "time.Time.UTC" {
+			if inner, ok := ast.Unparen(sel.X).(*ast.CallExpr); ok {
+				if s.utcUnix == nil {
+					s.utcUnix = map[*ast.CallExpr]bool{}
+				}
+				s.utcUnix[inner] = true
+			}
+		}
+		return true
+	}
+	if !packageObject(fn, fn.Pkg().Path(), fn.Name()) {
+		return false
+	}
+	switch tag {
+	case "time.Date":
+		return len(c.Args) == 8 && s.utcArgs[plainIdent(c.Args[7])]
+	case "time.Unix", "time.UnixMilli", "time.UnixMicro":
+		return s.utcUnix[c]
+	case "context.WithValue":
+		return len(c.Args) == 3 && strictComparable(s.info.TypeOf(c.Args[1]))
+	case "errors.Is", "errors.As", "errors.Join", "errors.Unwrap":
+		if !s.hooksChecked {
+			s.hooksChecked = true
+			for _, d := range s.hooks {
+				s.visit(d)
+			}
+		}
+		return !s.unprovenHook && (tag != "errors.As" || len(c.Args) == 2 && s.freshTarget(c.Args[1]))
+	case "maps.Clone":
+		v, ok := s.cloneLocal[c]
+		return ok && !s.escapes[v] && !s.changed[v]
+	case "maps.Copy":
+		return len(c.Args) == 2 && s.localDestination(c.Args[0])
+	case "maps.Equal":
+		for _, arg := range c.Args {
+			m, ok := s.info.TypeOf(arg).Underlying().(*types.Map)
+			if !ok || !strictComparable(m.Key()) || !strictComparable(m.Elem()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// A type parameter can also hide behind a pointer or in a map whose
+// underlying key and value types are otherwise comparable.
+func concreteArg(t types.Type, seen map[types.Type]bool) bool {
+	t = types.Unalias(t)
+	if seen[t] {
+		return true
+	}
+	seen[t] = true
+	switch x := t.(type) {
+	case *types.Tuple, *types.TypeParam:
+		return false
+	case *types.Named:
+		for arg := range x.TypeArgs().Types() {
+			if !concreteArg(arg, seen) {
+				return false
+			}
+		}
+		if x.Obj().Pkg() != nil && x.Obj().Parent() != x.Obj().Pkg().Scope() {
+			return concreteArg(x.Underlying(), seen)
+		}
+	case *types.Array:
+		return concreteArg(x.Elem(), seen)
+	case *types.Slice:
+		return concreteArg(x.Elem(), seen)
+	case *types.Pointer:
+		return concreteArg(x.Elem(), seen)
+	case *types.Map:
+		return concreteArg(x.Key(), seen) && concreteArg(x.Elem(), seen)
+	case *types.Struct:
+		for f := range x.Fields() {
+			if !concreteArg(f.Type(), seen) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func strictComparable(t types.Type) bool {
+	t = types.Unalias(t)
+	if _, ok := t.(*types.TypeParam); ok || !types.Comparable(t) {
+		return false
+	}
+	switch x := t.Underlying().(type) {
+	case *types.Basic:
+		return x.Kind() != types.UntypedNil && x.Kind() != types.UnsafePointer
+	case *types.Array:
+		return strictComparable(x.Elem())
+	case *types.Struct:
+		for f := range x.Fields() {
+			if !strictComparable(f.Type()) {
+				return false
+			}
+		}
+		return true
+	case *types.Pointer:
+		_, generic := types.Unalias(x.Elem()).(*types.TypeParam)
+		return !generic
+	}
+	return false
+}
+
+func (s *scan) builtinCall(e ast.Expr, name string) bool {
+	c, ok := ast.Unparen(e).(*ast.CallExpr)
+	return ok && s.targetObject(c.Fun) == types.Universe.Lookup(name)
+}
+
+func (s *scan) localVar(e ast.Expr) *types.Var {
+	id, ok := ast.Unparen(e).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	v, ok := s.info.Uses[id].(*types.Var)
+	if !ok || v.Kind() != types.LocalVar {
+		return nil
+	}
+	return v
+}
+
+func (s *scan) freshTarget(e ast.Expr) bool {
+	if u, ok := ast.Unparen(e).(*ast.UnaryExpr); ok && u.Op == token.AND {
+		return s.localVar(u.X) != nil
+	}
+	if v := s.localVar(e); v != nil && !s.changed[v] {
+		e = s.initial[v]
+	}
+	return e != nil && s.builtinCall(e, "new")
+}
+
+func (s *scan) localDestination(e ast.Expr) bool {
+	if v := s.localVar(e); v != nil {
+		if s.changed[v] || s.initial[v] == nil {
+			return false
+		}
+		e = s.initial[v]
+	}
+	switch x := ast.Unparen(e).(type) {
+	case *ast.CompositeLit:
+		return true
+	case *ast.CallExpr:
+		return s.builtinCall(x, "make") || s.cloneLocal[x] != nil
 	}
 	return false
 }
