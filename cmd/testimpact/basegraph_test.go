@@ -29,6 +29,11 @@ func readPlanBytes(t testing.TB, file string) []byte {
 // Keep the same output path for worktree exclusion and digest parity.
 func assertPlanParity(t testing.TB, o planOptions, wantCheckouts int) []byte {
 	t.Helper()
+	return assertPlanOperations(t, o, wantCheckouts, 2*wantCheckouts)
+}
+
+func assertPlanOperations(t testing.TB, o planOptions, wantCheckouts, minLists int) []byte {
+	t.Helper()
 	run := func(disable bool) ([]byte, comparisonCounts) {
 		var n comparisonCounts
 		o.counts = &n
@@ -43,7 +48,7 @@ func assertPlanParity(t testing.TB, o planOptions, wantCheckouts int) []byte {
 	if !bytes.Equal(got, ref) {
 		t.Fatalf("snapshot plan differs\n%s\nreference\n%s", got, ref)
 	}
-	if fast.checkouts != wantCheckouts || wantCheckouts == 0 && fast.lists != 0 || wantCheckouts > 0 && fast.lists < 2 {
+	if fast.checkouts != wantCheckouts || wantCheckouts == 0 && fast.lists != 0 || fast.lists < minLists {
 		t.Fatalf("unexpected BASE operations %+v, reference %+v", fast, slow)
 	}
 	p, err := planfmt.ReadPlan(o.outPath)

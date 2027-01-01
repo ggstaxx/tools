@@ -67,12 +67,13 @@ type WideningCause struct {
 
 // PackagePlan controls compilation and execution of a single Go package.
 type PackagePlan struct {
-	Mode      string   `json:"mode"` // "all" | "select" | "build_only"
-	Tests     []string `json:"tests,omitempty"`
-	Reason    string   `json:"reason,omitempty"`
-	Reasons   []string `json:"reasons,omitempty"`
-	SpotTests []string `json:"spot_tests,omitempty"`
-	Depth     *int     `json:"depth,omitempty"`
+	HelperNarrowed bool     `json:"helper_narrowed,omitempty"`
+	Mode           string   `json:"mode"` // "all" | "select" | "build_only"
+	Tests          []string `json:"tests,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+	Reasons        []string `json:"reasons,omitempty"`
+	SpotTests      []string `json:"spot_tests,omitempty"`
+	Depth          *int     `json:"depth,omitempty"`
 }
 
 // TestEvent is a structured per-test or package-level execution record written

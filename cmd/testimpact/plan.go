@@ -379,6 +379,7 @@ func newIndexLookup(idx *Index) *indexLookup {
 
 // selection accumulates which tests of which packages must run, and why.
 type selection struct {
+	helperNarrowed map[string]bool
 	depth          map[string]int
 	removed, added map[string]map[string]bool
 	uncovered      map[string]bool
@@ -393,15 +394,16 @@ type causeKey struct{ source, reason string }
 
 func newSelection(targets map[string]listedPkg) *selection {
 	return &selection{
-		depth:     map[string]int{},
-		removed:   make(map[string]map[string]bool),
-		added:     make(map[string]map[string]bool),
-		uncovered: make(map[string]bool),
-		targets:   targets,
-		all:       make(map[string][]string),
-		tests:     make(map[string]map[string]struct{}),
-		reasons:   make(map[string][]string),
-		causes:    make(map[causeKey]map[string]struct{}),
+		helperNarrowed: map[string]bool{},
+		depth:          map[string]int{},
+		removed:        make(map[string]map[string]bool),
+		added:          make(map[string]map[string]bool),
+		uncovered:      make(map[string]bool),
+		targets:        targets,
+		all:            make(map[string][]string),
+		tests:          make(map[string]map[string]struct{}),
+		reasons:        make(map[string][]string),
+		causes:         make(map[causeKey]map[string]struct{}),
 	}
 }
 
@@ -488,6 +490,24 @@ func selectImpacted(ctx context.Context, c *comparison, lookup *indexLookup, sel
 				sel.addTests(lookup.idx.Packages[cohort.PkgID], cohort.Tests, "dynamic hit: "+sym)
 			}
 		}
+	}
+	// Check helper callers after collecting additions across every edited file.
+	for _, e := range cs.edits {
+		if len(e.result.ChangedHelpers) == 0 {
+			continue
+		}
+		sel.helperNarrowed[e.pkg] = true
+		for _, name := range e.helperTests {
+			if sel.added[e.pkg][name] {
+				continue
+			}
+			if !slices.ContainsFunc(lookup.cohorts[e.pkg], func(cohort Cohort) bool { return slices.Contains(cohort.Tests, name) }) {
+				sel.addAll(e.pkg, e.repoRel, "helper caller missing from index: "+name)
+				continue
+			}
+			sel.addTests(e.pkg, []string{name}, "shared test helper changed in "+e.repoRel)
+		}
+		selectUncertain(sel, lookup, e.pkg, "uncertain cohort in package with edited helper")
 	}
 	// Group by cause to compute each reverse closure once and attribute it.
 	seeds := make(map[causeKey][]string)
@@ -630,6 +650,7 @@ func fillPlan(plan *planfmt.Plan, sel *selection, lookup *indexLookup, alwaysAll
 		if depth, ok := sel.depth[pkg]; ok && indexed && pp.Mode != "build_only" && !alwaysAll(pkg) && !slices.Contains(lookup.idx.UnindexedPackages, pkg) {
 			pp.Depth = &depth
 		}
+		pp.HelperNarrowed = sel.helperNarrowed[pkg] && pp.Mode != "all"
 		pp.Reason = pp.Reasons[0]
 		plan.Packages[pkg] = pp
 		switch pp.Mode {

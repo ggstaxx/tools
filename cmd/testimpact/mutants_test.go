@@ -211,7 +211,11 @@ func (m mutant) checkFull(t *testing.T) {
 			failed = append(failed, e.Package+"/"+e.Test)
 		}
 	}
-	if err == nil || !slices.Equal(failed, []string{pkg + "/" + m.test, pkg + "/"}) {
+	want := []string{pkg + "/" + m.test, pkg + "/"}
+	if m.test == "TestSub" {
+		want = append([]string{pkg + "/TestSub/sub"}, want...)
+	}
+	if err == nil || !slices.Equal(failed, want) {
 		t.Fatalf("expected only %s/%s to fail, got %v (%v)\n%s", pkg, m.test, failed, err, out)
 	}
 }
@@ -247,7 +251,7 @@ func (m mutant) checkPlan(t *testing.T, p *planfmt.Plan, native bool) {
 	t.Log(modes(p))
 }
 
-func (m mutant) checkFast(t *testing.T, bin, path string, p *planfmt.Plan, control bool) {
+func (m mutant) checkFast(t *testing.T, bin, path string, p *planfmt.Plan, control bool, expected ...string) {
 	t.Helper()
 	events := filepath.Join(t.TempDir(), "events.jsonl")
 	out, err := exec.Command(bin, "-plan", path, "-no-cache", "-retry", "0", "-count", "1", "-events", events).CombinedOutput()
@@ -262,8 +266,9 @@ func (m mutant) checkFast(t *testing.T, bin, path string, p *planfmt.Plan, contr
 		return
 	}
 	evs, readErr := planfmt.ReadEventsJSONL(events)
-	var failed []string
+	var failed, ran []string
 	for _, e := range evs {
+		ran = append(ran, e.Test)
 		if p.Packages[e.Package].Mode == "build_only" {
 			t.Fatalf("unexpected execution in %s", e.Package)
 		}
@@ -271,8 +276,143 @@ func (m mutant) checkFast(t *testing.T, bin, path string, p *planfmt.Plan, contr
 			failed = append(failed, e.Package+"/"+e.Test+":"+e.Status)
 		}
 	}
-	if err == nil || readErr != nil || !slices.Equal(failed, []string{"ex.test/m/" + m.pkg + "/" + m.test + ":fail"}) {
+	want := []string{"ex.test/m/" + m.pkg + "/" + m.test + ":fail"}
+	if m.test == "TestSub" {
+		want = append(want, "ex.test/m/"+m.pkg+"/TestSub/sub:fail")
+	}
+	slices.Sort(failed)
+	slices.Sort(want)
+	slices.Sort(ran)
+	slices.Sort(expected)
+	if len(expected) > 0 && !slices.Equal(ran, expected) {
+		t.Fatalf("ran %v want %v: %s", ran, expected, out)
+	}
+	if err == nil || readErr != nil || !slices.Equal(failed, want) {
 		t.Fatalf("unexpected failures %v (%v, %v)\n%s", failed, err, readErr, out)
 	}
 	t.Log("KILLED", m.test)
+}
+
+// Use independent files and real production counters for both cohorts. A
+// vacuous or uncertain sibling would mask a selection regression.
+func TestHelperMutantGate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real testfast gate")
+	}
+	bin := filepath.Join(t.TempDir(), "testfast.exe")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/testfast")
+	build.Dir = "../.."
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	const direct = "func makeVal() int{return 1}"
+	for _, tc := range []struct {
+		name, test, decl, expr, mutation string
+		all                              bool
+	}{
+		{"direct", "TestUseHelper", direct, "makeVal()", "return 2", false},
+		{"chain", "TestChain", "func h1() int{return h2()}; func h2() int{return 1}", "h1()", "return 2", false},
+		{"sub", "TestSub", direct, "makeVal()", "return 2", false},
+		{"escape", "TestEscape", direct + "; func apply(f func()int)int{return f()}", "apply(makeVal)", "return 2", true},
+		{"initializer", "TestInit", direct + "; var initial=makeVal()", "initial", "return 2", true},
+		{"main", "TestInit", direct + "; var initial int; func TestMain(m *testing.M){initial=makeVal();m.Run()}", "initial", "return 2", true},
+		{"qualified", "TestX", direct + "; func Bridge()int{return makeVal()}", "p.Bridge()", "return 2", false},
+		{"dot", "TestX", direct + "; func Bridge()int{return makeVal()}", "Bridge()", "return 2", false},
+		{"added", "TestUseHelper", direct, "makeVal()", "return 2", false},
+		{"write", "TestGlobal", direct + "; var sharedFlag int", "makeVal()", "sharedFlag=1;return 2", true},
+		{"forward", "TestGlobal", direct + "; var sharedFlag int; func setFlag(){sharedFlag=1}", "makeVal()", "setFlag();return 2", true},
+		{"clear", "TestGlobal", direct + "; var globalMap=map[int]int{1:1}", "makeVal()", "clear(globalMap);return 2", true},
+		{"promoted", "TestOrder", "type Inner struct{}; type Outer struct{Inner}; func(Outer) N(){}; func(Inner) M()int{return 1}; var i interface{M()int;N()}=Outer{}; var result=i.M()", "result", "return 2", true},
+		{"generic", "TestOrder", "type Inner struct{}; func(Inner) M()int{return 1}; func call[T interface{M()int}](v T)int{return v.M()}; var result=call(Inner{})", "result", "return 2", true},
+		{"methodValue", "TestOrder", "type Inner struct{};func(Inner) M()int{return 1}; var f=Inner{}.M; var result=f()", "result", "return 2", true},
+		{"concrete", "TestClose", "type X struct{}; type Y struct{};func(Y) Close()int{return 1};func(X) Close()int{return 3};var x X;var result=x.Close()", "(Y{}).Close()", "return 2", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typed := tc.test == "TestOrder" || tc.test == "TestClose"
+			file := "p/export_test.go"
+			if typed {
+				file = "p/method.go"
+			}
+			prefix := "package p\n"
+			if tc.name == "main" {
+				prefix += "import \"testing\"\n"
+			}
+			testPrefix := "package p\nimport \"testing\"\n"
+			counter := "Count()"
+			if tc.name == "dot" || tc.name == "qualified" {
+				alias := "."
+				if tc.name == "qualified" {
+					alias = "p"
+					counter = "p.Count()"
+				}
+				testPrefix = "package p_test\nimport \"testing\"; import " + alias + " \"ex.test/m/p\"\n"
+			}
+			body := "if " + counter + "!=1 || " + tc.expr + "!=1{t.Fail()}"
+			if tc.name == "sub" {
+				body = "t.Run(\"sub\",func(t *testing.T){" + body + "})"
+			}
+			other := "_=Count()"
+			switch tc.name {
+			case "write", "forward":
+				other += ";_=sharedFlag"
+			case "clear":
+				other += ";_=globalMap[1]"
+			}
+			files := map[string]string{"go.mod": "module ex.test/m\n\ngo 1.25\n", "p/p.go": "package p\nfunc Count()int{return 1}", file: prefix + tc.decl,
+				"p/a_test.go": testPrefix + "func " + tc.test + "(t *testing.T){" + body + "}",
+				"p/z_test.go": "package p\nimport \"testing\"\nfunc TestOther(t *testing.T){" + other + "}"}
+			r := newDemoRepo(t, files)
+			if out, err := exec.Command("go", "test", "-count=1", "./...").CombinedOutput(); err != nil {
+				t.Fatalf("%v %s", err, out)
+			}
+			prev := graphIndexOptions(t)
+			prev.prevPath = r.index
+			if err := buildIndex(t.Context(), prev, []string{"./..."}); err != nil {
+				t.Fatal(err)
+			}
+			if readGraphIndex(t, prev.outPath).ReuseGen["ex.test/m/p"] != 1 {
+				t.Fatal("expected actual reuse")
+			}
+			edit := map[string]string{file: strings.Replace(files[file], "return 1", tc.mutation, 1)}
+			tests := []string{tc.test}
+			if tc.name == "added" {
+				edit["p/a_test.go"] = files["p/a_test.go"] + "\nfunc TestNew(t *testing.T){_=makeVal()}"
+				tests = append(tests, "TestNew")
+			}
+			slices.Sort(tests)
+			ran := slices.Clone(tests)
+			if tc.all {
+				ran = append(ran, "TestOther")
+			}
+			if tc.name == "sub" {
+				ran = append(ran, "TestSub/sub")
+			}
+			r.write(edit)
+			r.commit()
+			m := mutant{tc.name, "p", tc.test, edit}
+			m.checkFull(t)
+			for _, index := range []string{r.index, prev.outPath} {
+				o := graphPlanOptions(r)
+				o.indexPath = index
+				checkouts := 0
+				if tc.name == "concrete" {
+					checkouts = 1
+				}
+				before := r.git("worktree", "list", "--porcelain")
+				assertPlanOperations(t, o, checkouts, checkouts)
+				if r.git("worktree", "list", "--porcelain") != before {
+					t.Fatal("leaked comparison checkout")
+				}
+				p, err := planfmt.ReadPlan(o.outPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pp := p.Packages["ex.test/m/p"]
+				if p.Mode != "impact" || pp.HelperNarrowed != (!typed && !tc.all) || tc.all && pp.Mode != "all" || !tc.all && (pp.Mode != "select" || !slices.Equal(pp.Tests, tests)) {
+					t.Fatalf("%s %+v", modes(p), pp)
+				}
+				m.checkFast(t, bin, o.outPath, p, false, ran...)
+			}
+		})
+	}
 }

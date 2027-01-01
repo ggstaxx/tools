@@ -482,9 +482,11 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 		if hasImpactPlan {
 			pp = plan.Packages[p.ImportPath]
 		}
-		buildOnly := hasImpactPlan && pp.Mode == "build_only" && len(pp.SpotTests) == 0
+		cliSingle := noSplitRe != nil && noSplitRe.MatchString(p.ImportPath)
+		widenHelpers := cliSingle && pp.HelperNarrowed
+		buildOnly := !widenHelpers && hasImpactPlan && pp.Mode == "build_only" && len(pp.SpotTests) == 0
 		var matches []*verdictMatch
-		if o.useVerdicts && (!hasImpactPlan || pp.Mode == "select" && len(pp.SpotTests) == 0) {
+		if !widenHelpers && o.useVerdicts && (!hasImpactPlan || pp.Mode == "select" && len(pp.SpotTests) == 0) {
 			matches = vr.beforeBuild(runCtx, p.ImportPath)
 		}
 		if err := p.build(runCtx, o, buildOnly); err != nil {
@@ -511,6 +513,9 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 		}
 		p.discovered = slices.Clone(p.tests)
 		selection := planfmt.ApplyPackagePlanV4(plan, p.ImportPath, p.tests)
+		if widenHelpers {
+			selection = planfmt.PlanSelection{Mode: "all", Impacted: p.tests}
+		}
 		if selection.Warning != "" {
 			mu.Lock()
 			fmt.Fprintf(o.Stderr, "testfast: %s\n", selection.Warning)
@@ -552,7 +557,7 @@ func Run(ctx context.Context, o Options, patterns []string) (RunResult, error) {
 		if p.planMode == "build_only" {
 			return
 		}
-		keepSingle := (noSplitRe != nil && noSplitRe.MatchString(p.ImportPath)) || cfg.IsNoSplitPackage(p.ImportPath, modPrefix)
+		keepSingle := cliSingle || cfg.IsNoSplitPackage(p.ImportPath, modPrefix)
 		if keepSingle {
 			if err := p.prepareSingle(o); err != nil {
 				mu.Lock()

@@ -38,8 +38,11 @@ func countList(ctx context.Context) {
 
 // treeView is a revision backed by either a checkout or prefetched blobs.
 type treeView struct {
+	typed    varInitCache
+	counts   *comparisonCounts
 	modRel   string
 	checkout func(context.Context) (string, error)
+	nodes    map[string]*pkgGraphNode
 	sources  map[string]map[string][]byte
 	rev      string // commit or tree object
 	root     string // checkout root
@@ -340,6 +343,7 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 		if err := dg.checkInputs(ctx, v.root, outputs); err != nil {
 			return nil, err
 		}
+		v.nodes = pg.nodes
 		dg.addEmbeds(pg)
 		if dg.outside != "" {
 			return nil, fmt.Errorf("mutable dependency %s outside checkout", dg.outside)
@@ -355,6 +359,7 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 		return c, nil
 	}
 	c.base = view(o.baseRev, o.baseDir)
+	c.base.counts = o.counts
 	if o.baseDir == "" {
 		c.base.root, c.base.modDir = noCheckout, noCheckout
 		c.base.checkout = func(ctx context.Context) (string, error) {
@@ -373,6 +378,7 @@ func openComparison(ctx context.Context, o comparisonOptions) (_ *comparison, er
 			if e := c.base.inspectTree(ctx, o.modPath, o.cfg, dirs); e == nil && slices.Equal(c.base.binaries, o.baseGraph.Binaries) {
 				var pg *pkgGraph
 				pg, c.base.deps = hydrateGraph(o.baseGraph, o.modPath, o.modRel)
+				c.base.nodes = pg.nodes
 				c.graph.union(pg)
 				return c, nil
 			}
@@ -402,6 +408,7 @@ type cause struct {
 type goFileEdit struct {
 	pkg, repoRel, modRelPath, status string
 	result                           GoDiffResult
+	helperTests                      []string
 }
 
 // changeSet is the file-level verdict on a comparison.
@@ -776,6 +783,7 @@ func (c *comparison) importChangeReason(ctx context.Context, pkg string, baseImp
 // binding's identity includes its file and kind so moves and replacements
 // cannot disappear when comparing the two sets.
 type packageSyntax struct {
+	files    map[string]*ast.File
 	bindings map[string]map[string]bool
 	dot      bool
 	reached  map[string]bool
@@ -784,12 +792,13 @@ type packageSyntax struct {
 func readPackage(v *treeView, dir string) (packageSyntax, error) {
 	p := packageSyntax{bindings: map[string]map[string]bool{}}
 	files := map[string]*ast.File{}
+	p.files = files
 	sources, err := v.packageFiles(dir)
 	if err != nil {
 		return p, err
 	}
 	for _, filename := range slices.Sorted(maps.Keys(sources)) {
-		file, err := parser.ParseFile(token.NewFileSet(), path.Join(dir, filename), sources[filename], parser.SkipObjectResolution)
+		file, err := parser.ParseFile(token.NewFileSet(), path.Join(dir, filename), sources[filename], parser.ParseComments|parser.SkipObjectResolution)
 		if err != nil {
 			return p, err
 		}
@@ -842,7 +851,7 @@ func readPackage(v *treeView, dir string) (packageSyntax, error) {
 }
 
 func packageGuard(base, head packageSyntax, e goFileEdit) string {
-	// Non-isolated test edits (including shared helpers) do not carry
+	// Non-isolated test edits do not carry
 	// individual changed keys. Conservatively consider the entire file.
 	if !e.result.Isolated {
 		for _, reached := range []map[string]bool{base.reached, head.reached} {
@@ -853,7 +862,7 @@ func packageGuard(base, head packageSyntax, e goFileEdit) string {
 			}
 		}
 	}
-	for _, name := range slices.Concat(e.result.AddedFuncs, e.result.RemovedFuncs, e.result.AddedTests, e.result.RemovedTests) {
+	for _, name := range slices.Concat(e.result.ChangedHelpers, e.result.AddedFuncs, e.result.RemovedFuncs, e.result.AddedTests, e.result.RemovedTests) {
 		sym := e.modRelPath + "::" + name
 		if base.reached[sym] || head.reached[sym] {
 			return "package variable initializer depends on " + sym
@@ -905,6 +914,7 @@ func (c *comparison) analyzeEdits(ctx context.Context, cs *changeSet) error {
 			cs.wide = append(cs.wide, cause{pkg, edits[0].repoRel, "cannot inspect package: " + err.Error()})
 			continue
 		}
+		var helpers *helperGraph
 		for _, e := range edits {
 			test := strings.HasSuffix(e.modRelPath, "_test.go")
 			if e.status == "M" {
@@ -922,6 +932,9 @@ func (c *comparison) analyzeEdits(ctx context.Context, cs *changeSet) error {
 			}
 			r := e.result
 			guard := packageGuard(base, head, e)
+			if guard != "" && r.Isolated && !test && c.disjointInitMethods(ctx, base, head, e) {
+				guard = ""
+			}
 			if guard != "" || !r.Isolated {
 				dst := &cs.wide
 				reason := r.Reason
@@ -934,7 +947,18 @@ func (c *comparison) analyzeEdits(ctx context.Context, cs *changeSet) error {
 				*dst = append(*dst, cause{pkg, e.repoRel, e.repoRel + ": " + reason})
 				continue
 			}
-			if r.Reordered || len(r.ChangedFuncs)+len(r.AddedFuncs)+len(r.RemovedFuncs)+len(r.AddedTests)+len(r.RemovedTests)+len(r.AddedDecls) > 0 {
+			if len(r.ChangedHelpers) > 0 {
+				if helpers == nil {
+					helpers = newHelperGraph(base.files, head.files)
+				}
+				tests, ok := helpers.callers(e, c.base.nodes[pkg], c.head.nodes[pkg])
+				if !ok || c.cfg.IsNoSplitPackage(pkg, c.modPath) {
+					cs.local = append(cs.local, cause{pkg, e.repoRel, "cannot isolate shared test helper in " + e.repoRel})
+					continue
+				}
+				e.helperTests = tests
+			}
+			if r.Reordered || len(r.ChangedHelpers)+len(r.ChangedFuncs)+len(r.AddedFuncs)+len(r.RemovedFuncs)+len(r.AddedTests)+len(r.RemovedTests)+len(r.AddedDecls) > 0 {
 				cs.edits = append(cs.edits, e)
 			}
 		}

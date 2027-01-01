@@ -34,7 +34,7 @@ func TestConfigFieldsDrift(t *testing.T) {
 		"tests.default_uncertain": {index, "tests: {default_uncertain: false}"},
 		"tests.spot_percent":      {plan, "tests: {spot_percent: 7}"},
 		"tests.max_stale_commits": {plan, "tests: {max_stale_commits: 3}"},
-		"tests.no_split":          {execOnly, "tests: {no_split: [./pkg]}"},
+		"tests.no_split":          {plan, "tests: {no_split: [./pkg]}"},
 		"tests.retry":             {execOnly, "tests: {retry: 1}"},
 		"tests.part":              {execOnly, "tests: {part: 3s}"},
 		"tests.verdict_cache":     {execOnly, "tests: {verdict_cache: true}"},

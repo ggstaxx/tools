@@ -1,0 +1,325 @@
+package main
+
+import (
+	"go/ast"
+	"go/doc"
+	"go/token"
+	"maps"
+	"path"
+	"slices"
+	"strings"
+)
+
+// As with coverage selection, tests must be deterministic and independent.
+// We reject visible shared state, but cannot detect undeclared side effects
+// hidden behind external APIs. no_split opts a package out of this inference.
+type helperID struct {
+	external bool
+	name     string
+}
+
+type helperNode struct {
+	callers, callees                   []helperID
+	escaped, varInitRef, mutatesGlobal bool
+	boundary, runnable                 bool
+}
+
+type helperGraph struct {
+	nodes   map[helperID]*helperNode
+	byName  map[string][]helperID
+	files   [2]map[string]*ast.File
+	globals map[string]bool
+	invalid bool
+}
+
+func helperKey(f *ast.File, name string) helperID {
+	return helperID{strings.HasSuffix(f.Name.Name, "_test"), name}
+}
+
+func newHelperGraph(base, head map[string]*ast.File) *helperGraph {
+	g := &helperGraph{nodes: map[helperID]*helperNode{}, byName: map[string][]helperID{}, files: [2]map[string]*ast.File{base, head}, globals: map[string]bool{}}
+	// Collect declarations first so newly introduced and deleted references
+	// both see the union of possible targets.
+	for _, files := range g.files {
+		tests := map[string]bool{}
+		for file, f := range files {
+			for _, group := range f.Comments {
+				for _, c := range group.List {
+					if strings.HasPrefix(c.Text, "//go:linkname") {
+						g.invalid = true
+					}
+				}
+			}
+			for _, d := range f.Decls {
+				switch x := d.(type) {
+				case *ast.GenDecl:
+					if x.Tok == token.VAR {
+						for _, s := range x.Specs {
+							for _, id := range s.(*ast.ValueSpec).Names {
+								if id.Name != "_" {
+									g.globals[id.Name] = true
+								}
+							}
+						}
+					}
+				case *ast.FuncDecl:
+					name := x.Name.Name
+					k := helperKey(f, name)
+					n := g.nodes[k]
+					if n == nil {
+						n = &helperNode{}
+						g.nodes[k] = n
+						g.byName[name] = append(g.byName[name], k)
+					}
+					if x.Recv != nil || name == "TestMain" || name == "init" || x.Body == nil || !strings.HasSuffix(file, "_test.go") {
+						n.boundary = true
+					}
+					if isStandaloneTestDecl(x) {
+						if strings.HasPrefix(name, "Example") && !slices.ContainsFunc(doc.Examples(f), func(ex *doc.Example) bool {
+							return "Example"+ex.Name == name && (ex.Output != "" || ex.EmptyOutput)
+						}) {
+							n.boundary = true
+						}
+						if tests[name] {
+							n.boundary = true
+						}
+						tests[name] = true
+						n.runnable = true
+					} else if hasGoTestPrefix(name, "Test") || hasGoTestPrefix(name, "Fuzz") || strings.HasPrefix(name, "Example") {
+						n.boundary = true
+					}
+				}
+			}
+		}
+	}
+	for _, files := range g.files {
+		for file, f := range files {
+			g.scan(file, f)
+		}
+	}
+	return g
+}
+
+// A selector's Sel is itself an Ident. Mark only that exact occurrence,
+// never the qualifier or a type argument.
+func calleeIdent(expr ast.Expr) *ast.Ident {
+	switch x := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return x
+	case *ast.SelectorExpr:
+		return x.Sel
+	case *ast.IndexExpr:
+		return calleeIdent(x.X)
+	case *ast.IndexListExpr:
+		return calleeIdent(x.X)
+	}
+	return nil
+}
+
+// Do not treat an arbitrary object's Run method as a synchronous callback.
+func inlineTestCallback(sel *ast.SelectorExpr, argc int, stack []ast.Node) bool {
+	id, ok := ast.Unparen(sel.X).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	for _, parent := range slices.Backward(stack) {
+		var sig *ast.FuncType
+		switch x := parent.(type) {
+		case *ast.FuncDecl:
+			sig = x.Type
+		case *ast.FuncLit:
+			sig = x.Type
+		default:
+			continue
+		}
+		for _, param := range sig.Params.List {
+			for _, p := range param.Names {
+				if p.Name != id.Name {
+					continue
+				}
+				field := &ast.FieldList{List: []*ast.Field{param}}
+				switch sel.Sel.Name {
+				case "Run":
+					return argc == 2 && (hasSinglePointerParam(field, "T") || hasSinglePointerParam(field, "B"))
+				case "Fuzz":
+					return argc == 1 && hasSinglePointerParam(field, "F")
+				}
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func (g *helperGraph) scan(file string, f *ast.File) {
+	flags := map[string]bool{}
+	for _, imp := range fileImports(f) {
+		if imp.path == "flag" {
+			name := imp.name
+			if name == "" {
+				name = "flag"
+			}
+			flags[name] = true
+		}
+	}
+	prod := !strings.HasSuffix(file, "_test.go")
+	for _, decl := range f.Decls {
+		fn, isFunc := decl.(*ast.FuncDecl)
+		var caller helperID
+		var node *helperNode
+		if isFunc {
+			caller = helperKey(f, fn.Name.Name)
+			node = g.nodes[caller]
+		}
+		direct := map[*ast.Ident]bool{}
+		inline := map[*ast.FuncLit]bool{}
+		ast.PreorderStack(decl, nil, func(n ast.Node, stack []ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.CallExpr:
+				id := calleeIdent(x.Fun)
+				direct[id] = true
+				if lit, ok := ast.Unparen(x.Fun).(*ast.FuncLit); ok {
+					inline[lit] = true
+				}
+				if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
+					if inlineTestCallback(sel, len(x.Args), stack) {
+						if lit, ok := ast.Unparen(x.Args[len(x.Args)-1]).(*ast.FuncLit); ok {
+							inline[lit] = true
+						}
+					}
+				}
+			case *ast.Ident:
+				if isFunc && x == fn.Name {
+					return true
+				}
+				// Any use includes writes, aliases, addresses, builtin mutations and
+				// arguments to opaque code. Shadowing only makes this more conservative.
+				if node != nil && (g.globals[x.Name] || flags[x.Name] || flags["."] || x.Name == "Setenv" || x.Name == "Unsetenv" || x.Name == "Chdir") {
+					node.mutatesGlobal = true
+				}
+				for _, k := range g.byName[x.Name] {
+					target := g.nodes[k]
+					if prod {
+						target.escaped = true
+					}
+					if !isFunc {
+						if gen, ok := decl.(*ast.GenDecl); ok && gen.Tok == token.VAR {
+							target.varInitRef = true
+						} else {
+							target.escaped = true
+						}
+						continue
+					}
+					target.callers = append(target.callers, caller)
+					node.callees = append(node.callees, k)
+					if !direct[x] {
+						target.escaped = true
+					}
+					for _, parent := range stack {
+						switch p := parent.(type) {
+						case *ast.GoStmt:
+							target.escaped = true
+						case *ast.FuncLit:
+							if !inline[p] {
+								target.escaped = true
+							}
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+}
+
+func (g *helperGraph) root(file, name string, base, head *pkgGraphNode) (helperID, bool) {
+	var key helperID
+	var sig string
+	for i, meta := range []*pkgGraphNode{base, head} {
+		f := g.files[i][file]
+		if meta == nil || f == nil {
+			return key, false
+		}
+		internal, external := slices.Contains(meta.TestGoFiles, path.Base(file)), slices.Contains(meta.XTestGoFiles, path.Base(file))
+		if internal == external {
+			return key, false
+		}
+		k := helperKey(f, name)
+		count := 0
+		for filename, src := range g.files[i] {
+			for _, decl := range src.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Name.Name != name || fn.Recv != nil {
+					continue
+				}
+				count++
+				if filename != file || fn.Body == nil || isStandaloneTestDecl(fn) {
+					return key, false
+				}
+				s := canonicalNode(fn.Type)
+				if i == 1 && (key != k || sig != s || external != slices.Contains(base.XTestGoFiles, path.Base(file))) {
+					return key, false
+				}
+				key, sig = k, s
+			}
+		}
+		if count != 1 {
+			return key, false
+		}
+	}
+	return key, true
+}
+
+func (g *helperGraph) callers(e goFileEdit, base, head *pkgGraphNode) ([]string, bool) {
+	if g.invalid {
+		return nil, false
+	}
+	var queue []helperID
+	for _, name := range e.result.ChangedHelpers {
+		k, ok := g.root(e.modRelPath, name, base, head)
+		if !ok {
+			return nil, false
+		}
+		queue = append(queue, k)
+	}
+	tests := map[string]bool{}
+	reached := map[helperID]bool{}
+	var forward []helperID
+	for len(queue) > 0 {
+		k := queue[0]
+		queue = queue[1:]
+		if reached[k] {
+			continue
+		}
+		reached[k] = true
+		n := g.nodes[k]
+		if n.boundary || n.escaped || n.varInitRef {
+			return nil, false
+		}
+		if n.runnable {
+			if len(g.byName[k.name]) != 1 {
+				return nil, false
+			}
+			tests[k.name] = true
+		}
+		queue = append(queue, n.callers...)
+		forward = append(forward, k)
+	}
+	// Keep the walks separate: other callers of a common pure callee are
+	// unaffected. Production callees can still mutate package state.
+	seen := map[helperID]bool{}
+	for len(forward) > 0 {
+		k := forward[0]
+		forward = forward[1:]
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		n := g.nodes[k]
+		if n.mutatesGlobal {
+			return nil, false
+		}
+		forward = append(forward, n.callees...)
+	}
+	return slices.Sorted(maps.Keys(tests)), true
+}

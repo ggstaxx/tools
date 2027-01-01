@@ -699,11 +699,12 @@ func (c *Config) PlanDigest(modPath string) string {
 	}
 	payload := struct {
 		Module, Index   string
+		NoSplit         []string `json:",omitempty"`
 		Global, Ignore  []string
 		Deps            DepsConfig
 		MaxStaleCommits *int
 		SpotPercent     *int `json:",omitempty"`
-	}{Module: modPath, Index: c.IndexDigest(modPath), Deps: c.Deps, MaxStaleCommits: c.Tests.MaxStaleCommits, SpotPercent: c.Tests.SpotPercent}
+	}{Module: modPath, Index: c.IndexDigest(modPath), NoSplit: c.Tests.NoSplit, Deps: c.Deps, MaxStaleCommits: c.Tests.MaxStaleCommits, SpotPercent: c.Tests.SpotPercent}
 	for _, g := range c.globalGlobs {
 		payload.Global = append(payload.Global, g.raw)
 	}

@@ -76,16 +76,17 @@ func parseNameStatusZ(data []byte) ([]FileChange, error) {
 
 // GoDiffResult classifies the difference between base and head versions of a Go file.
 type GoDiffResult struct {
-	Isolated     bool
-	AddedDecls   []string
-	Reordered    bool
-	Reason       string
-	ChangedFuncs []string
-	AddedTests   []string
-	RemovedTests []string
-	AddedFuncs   []string // new functions nothing unchanged can refer to
-	RemovedFuncs []string // functions gone from this file
-	TestOnly     bool
+	Isolated       bool
+	AddedDecls     []string
+	Reordered      bool
+	Reason         string
+	ChangedFuncs   []string
+	ChangedHelpers []string // isolated test helper bodies, never runnable names
+	AddedTests     []string
+	RemovedTests   []string
+	AddedFuncs     []string // new functions nothing unchanged can refer to
+	RemovedFuncs   []string // functions gone from this file
+	TestOnly       bool
 }
 
 // importSpec is one import; name is "" unless the import is named.
@@ -159,6 +160,9 @@ func classifyGoFileChangeWith(baseSrc, headSrc []byte, relPath string, judge imp
 	var result GoDiffResult
 	if isTest {
 		result = classifyTestFuncs(baseFuncs, headFuncs)
+		if len(result.ChangedHelpers) > 0 && (len(added) > 0 || !slices.Equal(fileImports(base.file), fileImports(head.file))) {
+			return reject("test helper changed with declarations or imports")
+		}
 		result.Reordered = !slices.EqualFunc(baseFuncs, headFuncs, func(a, b funcEntry) bool { return a.symbolKey == b.symbolKey })
 	} else {
 		result = classifyProdFuncs(baseFuncs, headFuncs)
@@ -295,6 +299,14 @@ func classifyProdFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 	}
 }
 
+// Reject test-like names with unrecognized signatures as well. They
+// might be discovered by cmd/go even though we cannot classify them.
+func (f funcEntry) testHelper() bool {
+	return f.hasBody && !f.isMethod && !f.isInit && f.name != "_" &&
+		!hasGoTestPrefix(f.name, "Test") && !hasGoTestPrefix(f.name, "Benchmark") &&
+		!hasGoTestPrefix(f.name, "Fuzz") && !strings.HasPrefix(f.name, "Example")
+}
+
 func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 	baseBySig := make(map[string]funcEntry, len(baseFuncs))
 	var baseInits, headInits []funcEntry
@@ -323,7 +335,7 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 	}
 
 	seen := make(map[string]struct{}, len(baseBySig))
-	var changedTests []string
+	var changedTests, changedHelpers []string
 	var addedTests, addedFuncs []string
 	baseNames := make(map[string]struct{}, len(baseFuncs))
 	for _, bf := range baseFuncs {
@@ -350,6 +362,10 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 		}
 		seen[hf.sig] = struct{}{}
 		if bf.body != hf.body {
+			if hf.testHelper() && bf.hasBody {
+				changedHelpers = append(changedHelpers, hf.name)
+				continue
+			}
 			if !hf.standaloneTest {
 				return GoDiffResult{Isolated: false, Reason: "shared test helper or TestMain body changed: " + hf.name, TestOnly: true}
 			}
@@ -368,17 +384,19 @@ func classifyTestFuncs(baseFuncs, headFuncs []funcEntry) GoDiffResult {
 		removedTests = append(removedTests, bf.name)
 	}
 
+	slices.Sort(changedHelpers)
 	slices.Sort(changedTests)
 	slices.Sort(addedTests)
 	slices.Sort(removedTests)
 	slices.Sort(addedFuncs)
 	return GoDiffResult{
-		Isolated:     true,
-		ChangedFuncs: changedTests,
-		AddedTests:   addedTests,
-		RemovedTests: removedTests,
-		AddedFuncs:   addedFuncs,
-		TestOnly:     true,
+		Isolated:       true,
+		ChangedFuncs:   changedTests,
+		ChangedHelpers: changedHelpers,
+		AddedTests:     addedTests,
+		RemovedTests:   removedTests,
+		AddedFuncs:     addedFuncs,
+		TestOnly:       true,
 	}
 }
 

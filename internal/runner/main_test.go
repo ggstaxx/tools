@@ -638,3 +638,37 @@ func run(ctx context.Context, o Options, patterns []string) (bool, error) {
 	}
 	return result.OK, err
 }
+
+func TestNoSplitWidensHelperPlanBeforeBuild(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"go.mod":    "module example.com/helpers\n\ngo 1.25\n",
+		"x_test.go": "package helpers\nimport \"testing\"\nfunc TestOne(t *testing.T){}\nfunc TestTwo(t *testing.T){}",
+	})
+	p := committedPlan(t, dir)
+	for _, pp := range []planfmt.PackagePlan{
+		{Mode: "build_only", HelperNarrowed: true},
+		{Mode: "select", Tests: []string{"TestOne"}, HelperNarrowed: true},
+		{Mode: "select", Tests: []string{"TestOne"}},
+	} {
+		p.Packages[p.ModulePath] = pp
+		plan := filepath.Join(t.TempDir(), "plan.json")
+		if err := planfmt.WritePlan(plan, &p); err != nil {
+			t.Fatal(err)
+		}
+		events := filepath.Join(t.TempDir(), "events.jsonl")
+		ok, err := run(t.Context(), Options{Jobs: 1, Count: 1, Timeout: time.Minute, Part: time.Second, PlanPath: plan, NoSplit: "helpers$", NoCache: true, EventsPath: events}, []string{"./..."})
+		if err != nil || !ok {
+			t.Fatalf("%v %v", ok, err)
+		}
+		got, err := planfmt.ReadEventsJSONL(events)
+		want := 1
+		if pp.HelperNarrowed {
+			want = 2
+		}
+		if err != nil || len(got) != want {
+			t.Fatalf("%+v: %v %v", pp, got, err)
+		}
+	}
+}
