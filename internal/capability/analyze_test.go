@@ -333,12 +333,17 @@ func TestModuleSymbols(t *testing.T) {
 
 func TestAuditedCalls(t *testing.T) {
 	src := `package m
-import ("time";"net/netip";"errors";"context";"maps";"io";"encoding/json";"fmt";"slices";"bufio";"compress/gzip")
+import ("math";"time";"net/netip";"errors";"context";"maps";"io";"encoding/json";"fmt";"slices";"bufio";"compress/gzip")
 type Problem int
 func (Problem) Error() string {return "e"}
 func (*Problem) Is(error) bool {return false}
 func (*Problem) As(any) bool {return false}
 func (*Problem) Unwrap() error {return nil}
+type M map[int]int
+func (m *M) reset(d M){*m=d}
+func resetDirect(d M){m:=M{};m.reset(d);maps.Copy(m,M{1:1})}
+func resetParen(d M){m:=M{};(m.reset)(d);maps.Copy(m,M{1:1})}
+func copyGeneric[K comparable](src map[K]int){maps.Copy(map[K]int{},src)}
 type Key = struct{N int}
 type Dynamic struct {A [1]any}
 type Addr = netip.Addr
@@ -366,6 +371,7 @@ func parameter(m map[int]int){maps.Copy(m,map[int]int{})}
 		{"Now", `time.Now().UTC()`, false},
 		{"Tick", `time.Tick(1)`, false},
 		{"JSON", `json.Unmarshal(nil,new(time.Time))`, false},
+		{"Embedded", `json.Unmarshal(nil,new(struct{time.Time}))`, false},
 		{"Nested", `json.Unmarshal(nil,new(struct{X []*time.Time}))`, false},
 		{"Map", `json.Unmarshal(nil,new(map[string]time.Time))`, false},
 		{"Text", `new(time.Time).UnmarshalText(nil)`, false},
@@ -391,6 +397,17 @@ func parameter(m map[int]int){maps.Copy(m,map[int]int{})}
 		{"Timeout", `_,cancel:=context.WithTimeout(context.TODO(),1);defer cancel()`, false},
 		{"Format", `fmt.Sprint(context.Background())`, false},
 		{"Maps", `m:=map[Key]int{};d:=make(map[Key]int);maps.Copy(d,m);c:=maps.Clone(d);maps.Equal(c,m)`, true},
+		{"CopyClone", `m:=maps.Clone(map[int]int{});maps.Copy(m,map[int]int{1:1})`, true},
+		{"CopySelf", `m:=map[int]int{};maps.Copy(m,(m))`, false},
+		{"CopyAlias", `m:=make(map[int]int);s:=m;maps.Copy(m,s)`, false},
+		{"CopyNaNSelf", `m:=map[float64]int{math.NaN():1};maps.Copy(m,m);_=len(m)`, false},
+		{"CopyNaNAlias", `m:=map[float64]int{math.NaN():1};s:=m;maps.Copy(m,s);_=len(m)`, false},
+		{"CopyNaNStruct", `type K struct{f float64};maps.Copy(map[K]int{},map[K]int{{math.NaN()}:1})`, false},
+		{"CopyComplex", `type K = [1]complex64;maps.Copy(map[K]int{},map[K]int{})`, false},
+		{"CopyDynamic", `maps.Copy(map[any]int{},map[any]int{math.NaN():1})`, false},
+		{"CopyGeneric", `copyGeneric(map[int]int{})`, false},
+		{"ResetDirect", `resetDirect(M{})`, false},
+		{"ResetParen", `resetParen(M{})`, false},
 		{"DiscardClone", `_=maps.Clone(map[int]int{})`, true},
 		{"Rebound", `m:=make(map[int]int);m=map[int]int{};maps.Copy(m,m)`, false},
 		{"Escape", `escape()`, false},
@@ -417,6 +434,31 @@ func parameter(m map[int]int){maps.Copy(m,map[int]int{})}
 				t.Errorf("%s %s: %+v", zone, tc.name, r)
 			}
 		}
+	}
+}
+
+func TestGlobalPointerReceiver(t *testing.T) {
+	const declarations = `
+type C struct{n int}
+var G C
+func(c *C) Inc(){c.n++}
+func(c *C) M(int) bool {c.n++;return true}
+func(c *C) Generic[T any](){c.n++}
+`
+	for _, tc := range []struct{ name, src string }{
+		{"Direct", "func F(){G.Inc()}"},
+		{"Paren", "func F(){(G.Inc)()}"},
+		{"Bound", `import "slices";func F(){slices.IndexFunc([]int{1},G.M)}`},
+		{"Generic", "func F(){G.Generic[int]()}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "package m;" + tc.src + declarations
+			a := load(t, fixture(t, map[string]string{"p.go": src}))
+			r := a.Analyze(CohortInput{CoveredSymbols: []string{"p.go::F"}})
+			if r.CacheEligible || !slices.Contains(r.AllReasons, "global-write:G") {
+				t.Fatal(r)
+			}
+		})
 	}
 }
 

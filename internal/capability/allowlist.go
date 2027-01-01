@@ -373,7 +373,12 @@ func (s *scan) provenCall(c *ast.CallExpr, fn *types.Func, tag string) bool {
 		v, ok := s.cloneLocal[c]
 		return ok && !s.escapes[v] && !s.changed[v]
 	case "maps.Copy":
-		return len(c.Args) == 2 && s.localDestination(c.Args[0])
+		if len(c.Args) != 2 || !s.localDestination(c.Args[0]) {
+			return false
+		}
+		dst := s.localVar(c.Args[0])
+		m, ok := s.info.TypeOf(c.Args[0]).Underlying().(*types.Map)
+		return ok && (dst == nil || dst != s.localVar(c.Args[1])) && reflexiveKey(m.Key())
 	case "maps.Equal":
 		for _, arg := range c.Args {
 			m, ok := s.info.TypeOf(arg).Underlying().(*types.Map)
@@ -423,6 +428,28 @@ func concreteArg(t types.Type, seen map[types.Type]bool) bool {
 	return true
 }
 
+// Copying a NaN key inserts a new entry even when the key came from
+// the destination. Iteration may then visit the new entry as well.
+// Interfaces (including type parameter constraints) can hide such keys.
+func reflexiveKey(t types.Type) bool {
+	switch x := t.Underlying().(type) {
+	case *types.Basic:
+		return x.Info()&(types.IsFloat|types.IsComplex) == 0
+	case *types.Pointer, *types.Chan:
+		return true
+	case *types.Array:
+		return reflexiveKey(x.Elem())
+	case *types.Struct:
+		for f := range x.Fields() {
+			if !reflexiveKey(f.Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func strictComparable(t types.Type) bool {
 	t = types.Unalias(t)
 	if _, ok := t.(*types.TypeParam); ok || !types.Comparable(t) {
@@ -452,12 +479,12 @@ func (s *scan) builtinCall(e ast.Expr, name string) bool {
 	return ok && s.targetObject(c.Fun) == types.Universe.Lookup(name)
 }
 
-func (s *scan) localVar(e ast.Expr) *types.Var {
+func (a *Analyzer) localVar(e ast.Expr) *types.Var {
 	id, ok := ast.Unparen(e).(*ast.Ident)
 	if !ok {
 		return nil
 	}
-	v, ok := s.info.Uses[id].(*types.Var)
+	v, ok := a.info.Uses[id].(*types.Var)
 	if !ok || v.Kind() != types.LocalVar {
 		return nil
 	}
@@ -476,7 +503,7 @@ func (s *scan) freshTarget(e ast.Expr) bool {
 
 func (s *scan) localDestination(e ast.Expr) bool {
 	if v := s.localVar(e); v != nil {
-		if s.changed[v] || s.initial[v] == nil {
+		if s.escapes[v] || s.changed[v] || s.initial[v] == nil {
 			return false
 		}
 		e = s.initial[v]

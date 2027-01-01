@@ -211,21 +211,23 @@ func (a *Analyzer) index(f *ast.File) {
 			if x.Op == token.AND {
 				a.change(x.X)
 			}
+		case *ast.SelectorExpr:
+			// A method value captures its receiver at selection time, even
+			// when the call is parenthesized, instantiated or deferred.
+			if sel := a.info.Selections[x]; sel != nil && sel.Kind() == types.MethodVal {
+				fn := sel.Obj().(*types.Func)
+				if _, ptr := types.Unalias(fn.Signature().Recv().Type()).(*types.Pointer); ptr {
+					a.escapeReceiver(x.X)
+				} else {
+					a.escape(x.X)
+				}
+			}
 		case *ast.CallExpr:
 			if packageObject(a.info.Uses[targetIdent(x.Fun)], "maps", "Clone") && a.localMapUse(x, stack) {
 				a.cloneLocal[x] = nil
 			}
 			for _, arg := range x.Args {
 				a.escape(arg)
-			}
-			if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
-				if f, ok := a.info.Uses[sel.Sel].(*types.Func); ok && f.Signature().Recv() != nil {
-					if _, ptr := f.Signature().Recv().Type().(*types.Pointer); ptr {
-						a.escapeReceiver(sel.X)
-					} else {
-						a.escape(sel.X)
-					}
-				}
 			}
 			if id := targetIdent(x.Fun); id != nil {
 				a.direct[id] = true
@@ -271,6 +273,14 @@ func mutableReference(t types.Type) bool {
 // Conservatively treat escaping mutable references as possible writes.
 // Following arbitrary pointer aliases requires a whole-program analysis.
 func (a *Analyzer) escapeReceiver(e ast.Expr) {
+	// An implicit &v lets the method replace v itself.
+	if v := a.localVar(e); v != nil && a.info.Types[e].Addressable() {
+		if _, ptr := types.Unalias(v.Type()).(*types.Pointer); !ptr {
+			a.escapes[v] = true
+			a.changed[v] = true
+		}
+		return
+	}
 	if id := targetIdent(e); id != nil {
 		if v, ok := a.info.Uses[id].(*types.Var); ok && global(v) && safeVar(v.Pkg().Path(), v.Name()) {
 			return
